@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/lhp462/CatTV/releases/latest"><img src="https://img.shields.io/github/v/release/lhp462/CatTV?label=%E4%B8%8B%E8%BD%BD&color=B6EE52&labelColor=121720" alt="Release" /></a>
+  <a href="https://github.com/lhp462/CatTV/actions/workflows/build.yml"><img src="https://github.com/lhp462/CatTV/actions/workflows/build.yml/badge.svg" alt="Build" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B-B6EE52?labelColor=121720" alt="Android 8.0+" />
   <img src="https://img.shields.io/badge/Android%20TV-%E9%81%A5%E6%8E%A7%E5%99%A8%E5%8F%8B%E5%A5%BD-B6EE52?labelColor=121720" alt="Android TV" />
   <img src="https://img.shields.io/badge/Kotlin-Compose%20Multiplatform-B6EE52?labelColor=121720" alt="Kotlin" />
@@ -86,6 +87,14 @@ cd CatTV
 ```
 
 使用自己的签名：复制 `androidApp/keystore.properties.example` 为 `androidApp/keystore.properties` 并填写密钥信息；没有这个文件时会使用 debug 签名。
+
+### GitHub Actions 自动构建
+
+[`.github/workflows/build.yml`](.github/workflows/build.yml)：
+
+- 推送到 `main` 或提交 PR：自动编译 release APK，可在 Actions 运行页面的 Artifacts 里下载
+- 推送 `v*` 标签（如 `git tag v1.0.1 && git push origin v1.0.1`）：编译后自动创建 GitHub Release 并上传 APK；如果存在 `.github/release-notes/<标签>.md`，会用它作为发布说明
+- 签名：在仓库 Settings → Secrets and variables → Actions 中配置 `KEYSTORE_BASE64`（jks 文件的 base64）、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`，保证每个版本签名一致、可以覆盖升级
 
 ### 项目结构
 
