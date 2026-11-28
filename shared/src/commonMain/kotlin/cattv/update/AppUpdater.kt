@@ -1,0 +1,344 @@
+package cattv.update
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
+const val GITHUB_REPO = "lhp462/CatTV"
+const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+const val GITHUB_REPO_WEB_URL = "https://github.com/$GITHUB_REPO"
+
+@Immutable
+data class AppReleaseInfo(
+  val tagName: String,
+  val versionName: String,
+  val title: String,
+  val notes: String,
+  val publishedAt: String,
+  val htmlUrl: String,
+  val apkName: String,
+  val apkDownloadUrl: String,
+  val apkSizeBytes: Long,
+  val expectedSha256: String?,
+)
+
+enum class InstallLaunchResult {
+  Launched,
+  PermissionRequested,
+  Failed,
+}
+
+sealed interface AppUpdateState {
+  data object Idle : AppUpdateState
+  data object Checking : AppUpdateState
+  data class UpToDate(
+    val currentVersion: String,
+    val latestTag: String?,
+  ) : AppUpdateState
+
+  data class UpdateAvailable(
+    val release: AppReleaseInfo,
+  ) : AppUpdateState
+
+  data class Downloading(
+    val release: AppReleaseInfo,
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+  ) : AppUpdateState {
+    val fraction: Float
+      get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else -1f
+  }
+
+  data class ReadyToInstall(
+    val release: AppReleaseInfo,
+    val apkPath: String,
+    val needsInstallPermission: Boolean = false,
+    val message: String? = null,
+  ) : AppUpdateState
+
+  data class Error(
+    val message: String,
+    val release: AppReleaseInfo? = null,
+  ) : AppUpdateState
+}
+
+interface AppUpdateController {
+  val currentVersionName: String
+  val packageId: String
+  suspend fun fetchLatestRelease(): AppReleaseInfo?
+  suspend fun downloadApk(
+    release: AppReleaseInfo,
+    onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+  ): String
+
+  suspend fun findCachedApk(release: AppReleaseInfo): String?
+  fun installApk(apkPath: String): InstallLaunchResult
+  suspend fun cleanupStaleApks()
+}
+
+@Composable
+expect fun rememberAppUpdateController(): AppUpdateController
+
+/**
+ * Process-scoped update state holder owned by RootScaffold so startup checks and in-progress APK downloads
+ * survive screen switches between Home / Catalog / Settings.
+ */
+@Stable
+class AppUpdateSession(
+  private val controller: AppUpdateController,
+  private val scope: CoroutineScope,
+) {
+  val currentVersionName: String get() = controller.currentVersionName
+  val packageId: String get() = controller.packageId
+
+  var state: AppUpdateState by mutableStateOf(AppUpdateState.Idle)
+    private set
+
+  /** Non-null briefly after startup when a newer release is discovered. */
+  var startupBannerRelease: AppReleaseInfo? by mutableStateOf(null)
+    private set
+
+  private var startupChecked = false
+  private var checkJob: Job? = null
+  private var downloadJob: Job? = null
+
+  val hasAvailableUpdate: Boolean
+    get() = when (val s = state) {
+      is AppUpdateState.UpdateAvailable,
+      is AppUpdateState.Downloading,
+      is AppUpdateState.ReadyToInstall,
+      -> true
+      is AppUpdateState.Error -> s.release != null
+      else -> false
+    }
+
+  val availableRelease: AppReleaseInfo?
+    get() = when (val s = state) {
+      is AppUpdateState.UpdateAvailable -> s.release
+      is AppUpdateState.Downloading -> s.release
+      is AppUpdateState.ReadyToInstall -> s.release
+      is AppUpdateState.Error -> s.release
+      else -> null
+    }
+
+  fun dismissStartupBanner() {
+    startupBannerRelease = null
+  }
+
+  fun checkOnStartup() {
+    if (startupChecked) return
+    startupChecked = true
+    scope.launch {
+      runCatching { controller.cleanupStaleApks() }
+    }
+    checkForUpdate(manual = false)
+  }
+
+  fun checkForUpdate(manual: Boolean) {
+    if (state is AppUpdateState.Checking || state is AppUpdateState.Downloading) return
+    checkJob?.cancel()
+    checkJob = scope.launch {
+      if (manual) {
+        state = AppUpdateState.Checking
+      }
+      val result = runCatching { controller.fetchLatestRelease() }
+      result.onSuccess { release ->
+        if (release != null && isRemoteVersionNewer(currentVersionName, release.versionName)) {
+          val cached = runCatching { controller.findCachedApk(release) }.getOrNull()
+          state = if (cached != null) {
+            AppUpdateState.ReadyToInstall(release = release, apkPath = cached)
+          } else {
+            AppUpdateState.UpdateAvailable(release = release)
+          }
+          if (!manual) {
+            startupBannerRelease = release
+          }
+        } else {
+          state = AppUpdateState.UpToDate(
+            currentVersion = currentVersionName,
+            latestTag = release?.tagName,
+          )
+        }
+      }.onFailure { err ->
+        if (err is CancellationException) throw err
+        // Startup auto-check stays quiet if GitHub is unreachable so browsing is never interrupted.
+        if (manual) {
+          state = AppUpdateState.Error(
+            message = err.message?.takeIf { it.isNotBlank() } ?: "无法连接 GitHub，请检查网络后重试",
+          )
+        }
+      }
+    }
+  }
+
+  fun startDownload(release: AppReleaseInfo) {
+    if (state is AppUpdateState.Downloading) return
+    startupBannerRelease = null
+    downloadJob?.cancel()
+    downloadJob = scope.launch {
+      val cached = runCatching { controller.findCachedApk(release) }.getOrNull()
+      if (cached != null) {
+        launchInstall(release, cached)
+        return@launch
+      }
+      state = AppUpdateState.Downloading(
+        release = release,
+        downloadedBytes = 0L,
+        totalBytes = release.apkSizeBytes,
+      )
+      runCatching {
+        controller.downloadApk(release) { downloaded, total ->
+          state = AppUpdateState.Downloading(
+            release = release,
+            downloadedBytes = downloaded,
+            totalBytes = if (total > 0L) total else release.apkSizeBytes,
+          )
+        }
+      }.onSuccess { apkPath ->
+        launchInstall(release, apkPath)
+      }.onFailure { err ->
+        if (err is CancellationException) {
+          state = AppUpdateState.UpdateAvailable(release = release)
+          throw err
+        }
+        state = AppUpdateState.Error(
+          message = err.message?.takeIf { it.isNotBlank() } ?: "下载安装包失败，请重试",
+          release = release,
+        )
+      }
+    }
+  }
+
+  fun cancelDownload() {
+    val current = state as? AppUpdateState.Downloading ?: return
+    downloadJob?.cancel()
+    downloadJob = null
+    state = AppUpdateState.UpdateAvailable(release = current.release)
+  }
+
+  fun installReady() {
+    val ready = state as? AppUpdateState.ReadyToInstall ?: return
+    launchInstall(ready.release, ready.apkPath)
+  }
+
+  private fun launchInstall(release: AppReleaseInfo, apkPath: String) {
+    when (controller.installApk(apkPath)) {
+      InstallLaunchResult.Launched -> {
+        state = AppUpdateState.ReadyToInstall(
+          release = release,
+          apkPath = apkPath,
+          needsInstallPermission = false,
+          message = "已调起系统安装程序，请按提示完成更新",
+        )
+      }
+      InstallLaunchResult.PermissionRequested -> {
+        state = AppUpdateState.ReadyToInstall(
+          release = release,
+          apkPath = apkPath,
+          needsInstallPermission = true,
+          message = "已打开「允许安装未知应用」设置，授权后返回点击「立即安装」",
+        )
+      }
+      InstallLaunchResult.Failed -> {
+        state = AppUpdateState.ReadyToInstall(
+          release = release,
+          apkPath = apkPath,
+          needsInstallPermission = false,
+          message = "无法自动调起系统安装器，请稍后重试",
+        )
+      }
+    }
+  }
+}
+
+@Composable
+fun rememberAppUpdateSession(): AppUpdateSession {
+  val controller = rememberAppUpdateController()
+  val scope = rememberCoroutineScope()
+  return remember(controller, scope) { AppUpdateSession(controller, scope) }
+}
+
+fun normalizeVersionName(raw: String): String =
+  raw.trim().removePrefix("v").removePrefix("V")
+
+/**
+ * Semantic version comparison (`1.0.10 > 1.0.9`, `1.1.0 > 1.1.0-beta.1`).
+ */
+fun isRemoteVersionNewer(currentRaw: String, remoteRaw: String): Boolean {
+  val current = normalizeVersionName(currentRaw)
+  val remote = normalizeVersionName(remoteRaw)
+  if (remote.isEmpty() || current.equals(remote, ignoreCase = true)) return false
+
+  val curParts = current.split("-", limit = 2)
+  val remParts = remote.split("-", limit = 2)
+  val curNums = curParts[0].split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+  val remNums = remParts[0].split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+  val maxLen = maxOf(curNums.size, remNums.size)
+  for (i in 0 until maxLen) {
+    val c = curNums.getOrElse(i) { 0 }
+    val r = remNums.getOrElse(i) { 0 }
+    if (r != c) return r > c
+  }
+
+  val curPre = curParts.getOrNull(1)
+  val remPre = remParts.getOrNull(1)
+  return when {
+    curPre == null && remPre == null -> false
+    curPre != null && remPre == null -> true // stable > pre-release
+    curPre == null && remPre != null -> false
+    else -> remPre!! > curPre!!
+  }
+}
+
+private val SHA256_REGEX = Regex("SHA-?256[：:\\s`*]+([0-9a-fA-F]{64})", RegexOption.IGNORE_CASE)
+
+fun extractSha256FromNotes(notes: String): String? =
+  SHA256_REGEX.find(notes)?.groupValues?.getOrNull(1)?.lowercase()
+
+fun formatReleaseDate(isoUtc: String): String {
+  val idx = isoUtc.indexOf('T')
+  return if (idx > 0) isoUtc.substring(0, idx) else isoUtc
+}
+
+fun formatBytesHuman(bytes: Long): String {
+  if (bytes <= 0L) return "未知大小"
+  val mb = bytes / (1024.0 * 1024.0)
+  return if (mb >= 1.0) {
+    val tenths = ((mb * 10.0).toInt()) / 10.0
+    "$tenths MB"
+  } else {
+    "${(bytes / 1024L).coerceAtLeast(1L)} KB"
+  }
+}
+
+/** Strips redundant Markdown decorations and the trailing SHA-256 line for clean TV display. */
+fun cleanReleaseNotesForDisplay(rawNotes: String): String {
+  if (rawNotes.isBlank()) return "优化体验与问题修复。"
+  return rawNotes
+    .lineSequence()
+    .map { it.trimEnd() }
+    .filterNot { it.trim().startsWith("SHA-256", ignoreCase = true) || it.trim().startsWith("```") }
+    .map { line ->
+      val t = line.trimStart()
+      when {
+        t.startsWith("### ") -> t.removePrefix("### ").trim()
+        t.startsWith("## ") -> t.removePrefix("## ").trim()
+        t.startsWith("# ") -> t.removePrefix("# ").trim()
+        t.startsWith("> ") -> t.removePrefix("> ").trim()
+        t.startsWith("- ") -> "• " + t.removePrefix("- ").replace("**", "").trim()
+        else -> line.replace("**", "").replace("`", "")
+      }
+    }
+    .filter { it.isNotBlank() }
+    .take(16)
+    .joinToString("\n")
+}

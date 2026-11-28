@@ -20,9 +20,12 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -33,6 +36,8 @@ import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -73,9 +78,12 @@ import cattv.ui.screens.HomeScreen
 import cattv.ui.screens.PlatformScreen
 import cattv.ui.screens.PlayerScreen
 import cattv.ui.screens.SearchScreen
+import cattv.ui.screens.SettingsScreen
 import cattv.ui.screens.SyncScreen
 import cattv.ui.system.LocalIsTv
 import cattv.ui.system.PlatformBackHandler
+import cattv.update.AppUpdateSession
+import cattv.update.rememberAppUpdateSession
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -88,12 +96,22 @@ fun RootScaffold(appState: AppState) {
   var showDouyuLoginDialog by remember { mutableStateOf(false) }
   var douyuLoggedIn by remember { mutableStateOf(false) }
   val scope = rememberCoroutineScope()
+  val updateSession = rememberAppUpdateSession()
 
   LaunchedEffect(Unit) {
+    // Check GitHub Releases automatically on every app startup (silent if unreachable).
+    updateSession.checkOnStartup()
     bilibiliLoggedIn = !runCatching { appState.repo.getBilibiliCookie() }.getOrNull().isNullOrBlank()
     douyuLoggedIn = !runCatching { appState.repo.getDouyuCookie() }.getOrNull().isNullOrBlank()
     if (appState.followedStreamers.isNotEmpty()) {
       runCatching { appState.refreshFollowedStreamerCards() }
+    }
+  }
+
+  LaunchedEffect(updateSession.startupBannerRelease) {
+    if (updateSession.startupBannerRelease != null) {
+      delay(6_500L)
+      updateSession.dismissStartupBanner()
     }
   }
 
@@ -136,6 +154,7 @@ fun RootScaffold(appState: AppState) {
   if (isTv) {
     TvRootLayout(
       appState = appState,
+      updateSession = updateSession,
       bilibiliLoggedIn = bilibiliLoggedIn,
       onOpenBilibiliLogin = { showBilibiliLoginDialog = true },
       onLogoutBilibili = {
@@ -158,6 +177,7 @@ fun RootScaffold(appState: AppState) {
 
   MobileRootLayout(
     appState = appState,
+    updateSession = updateSession,
     bilibiliLoggedIn = bilibiliLoggedIn,
     onOpenBilibiliLogin = { showBilibiliLoginDialog = true },
     onLogoutBilibili = {
@@ -180,6 +200,7 @@ fun RootScaffold(appState: AppState) {
 @Composable
 private fun TvRootLayout(
   appState: AppState,
+  updateSession: AppUpdateSession,
   bilibiliLoggedIn: Boolean,
   onOpenBilibiliLogin: () -> Unit,
   onLogoutBilibili: () -> Unit,
@@ -273,6 +294,11 @@ private fun TvRootLayout(
             modifier = Modifier.fillMaxSize(),
             appState = appState,
           )
+          Screen.Settings -> SettingsScreen(
+            modifier = Modifier.fillMaxSize(),
+            appState = appState,
+            updateSession = updateSession,
+          )
           Screen.Player -> Unit
         }
       }
@@ -292,9 +318,43 @@ private fun TvRootLayout(
       onPlatformClick = appState::selectPlatform,
       onSearchClick = appState::openSearch,
       onSyncClick = appState::openSync,
+      onSettingsClick = appState::openSettings,
       onThemeToggle = appState::toggleDayNight,
+      hasUpdate = updateSession.hasAvailableUpdate,
       modifier = Modifier.align(Alignment.CenterStart),
     )
+
+    val startupRelease = updateSession.startupBannerRelease
+    AnimatedVisibility(
+      visible = startupRelease != null && appState.currentScreen != Screen.Settings && !exitConfirmPending,
+      enter = fadeIn(tween(180)),
+      exit = fadeOut(tween(180)),
+      modifier = Modifier
+        .align(Alignment.BottomEnd)
+        .padding(end = 30.dp, bottom = 28.dp),
+    ) {
+      if (startupRelease != null) {
+        Row(
+          modifier = Modifier
+            .background(Color(0xE8121722), RoundedCornerShape(999.dp))
+            .padding(horizontal = 18.dp, vertical = 11.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Default.SystemUpdate,
+            contentDescription = null,
+            tint = palette.accent,
+            modifier = Modifier.size(18.dp),
+          )
+          Text(
+            text = "发现新版本 ${startupRelease.tagName} · 可前往「设置」更新",
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = Color.White,
+          )
+        }
+      }
+    }
 
     AnimatedVisibility(
       visible = exitConfirmPending,
@@ -325,6 +385,7 @@ private fun TvRootLayout(
 @Composable
 private fun MobileRootLayout(
   appState: AppState,
+  updateSession: AppUpdateSession,
   bilibiliLoggedIn: Boolean,
   onOpenBilibiliLogin: () -> Unit,
   onLogoutBilibili: () -> Unit,
@@ -387,6 +448,20 @@ private fun MobileRootLayout(
             ),
           )
         }
+        Screen.Settings -> {
+          CenterAlignedTopAppBar(
+            title = { Text(text = "设置") },
+            navigationIcon = {
+              IconButton(onClick = { appState.back() }) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+              }
+            },
+            colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+              containerColor = Color.Transparent,
+              scrolledContainerColor = Color.Transparent,
+            ),
+          )
+        }
         else -> {
           val showPlatformAuth = appState.currentScreen == Screen.Platform &&
             (appState.selectedPlatform == Platform.Bilibili || appState.selectedPlatform == Platform.Douyu)
@@ -399,6 +474,8 @@ private fun MobileRootLayout(
             title = if (appState.currentScreen == Screen.Home) "关注列表" else appState.selectedPlatform.title,
             onSearchClick = appState::openSearch,
             onSyncClick = appState::openSync,
+            onSettingsClick = appState::openSettings,
+            hasUpdate = updateSession.hasAvailableUpdate,
             simpleMode = appState.simpleModeForSelectedPlatform,
             onSimpleModeToggle = appState::toggleSimpleModeForSelectedPlatform,
             simpleModeEnabled = simpleModeEnabled,
@@ -415,7 +492,11 @@ private fun MobileRootLayout(
       }
     },
     bottomBar = {
-      if (appState.currentScreen != Screen.Sync && !(appState.currentScreen == Screen.Player && appState.playerFullscreen)) {
+      if (
+        appState.currentScreen != Screen.Sync &&
+        appState.currentScreen != Screen.Settings &&
+        !(appState.currentScreen == Screen.Player && appState.playerFullscreen)
+      ) {
         PlatformBottomBar(
           selectedScreen = appState.dockSelectedScreen,
           selectedPlatform = appState.selectedPlatform,
@@ -476,6 +557,47 @@ private fun MobileRootLayout(
           modifier = Modifier.padding(padding),
           appState = appState,
         )
+        Screen.Settings -> SettingsScreen(
+          modifier = Modifier.padding(padding),
+          appState = appState,
+          updateSession = updateSession,
+        )
+      }
+    }
+
+    val mobileStartupRelease = updateSession.startupBannerRelease
+    if (mobileStartupRelease != null && appState.currentScreen != Screen.Settings && appState.currentScreen != Screen.Player) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(padding)
+          .padding(horizontal = 16.dp, vertical = 14.dp),
+        contentAlignment = Alignment.BottomCenter,
+      ) {
+        Row(
+          modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xEB121722))
+            .clickable {
+              updateSession.dismissStartupBanner()
+              appState.openSettings()
+            }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Default.SystemUpdate,
+            contentDescription = null,
+            tint = MaterialTheme.catTv.accent,
+            modifier = Modifier.size(17.dp),
+          )
+          Text(
+            text = "发现新版本 ${mobileStartupRelease.tagName} · 点此前往设置更新",
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            color = Color.White,
+          )
+        }
       }
     }
   }
@@ -486,6 +608,8 @@ private fun HubTopBar(
   title: String,
   onSearchClick: () -> Unit,
   onSyncClick: () -> Unit,
+  onSettingsClick: () -> Unit,
+  hasUpdate: Boolean,
   simpleMode: Boolean,
   onSimpleModeToggle: () -> Unit,
   simpleModeEnabled: Boolean,
@@ -560,6 +684,24 @@ private fun HubTopBar(
             contentDescription = "数据同步",
             tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
           )
+        }
+        IconButton(onClick = onSettingsClick) {
+          Box {
+            Icon(
+              imageVector = Icons.Default.Settings,
+              contentDescription = "设置",
+              tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+            )
+            if (hasUpdate) {
+              Box(
+                modifier = Modifier
+                  .align(Alignment.TopEnd)
+                  .offset(x = 2.dp, y = (-2).dp)
+                  .size(7.dp)
+                  .background(MaterialTheme.catTv.live, CircleShape),
+              )
+            }
+          }
         }
       }
 

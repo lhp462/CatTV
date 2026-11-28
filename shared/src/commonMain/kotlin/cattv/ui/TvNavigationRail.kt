@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pets
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -88,7 +89,9 @@ fun TvNavigationRail(
   onPlatformClick: (Platform) -> Unit,
   onSearchClick: () -> Unit,
   onSyncClick: () -> Unit,
+  onSettingsClick: () -> Unit,
   onThemeToggle: () -> Unit,
+  hasUpdate: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
   val p = MaterialTheme.catTv
@@ -115,6 +118,7 @@ fun TvNavigationRail(
   val bilibiliRequester = remember { FocusRequester() }
   val searchRequester = remember { FocusRequester() }
   val syncRequester = remember { FocusRequester() }
+  val settingsRequester = remember { FocusRequester() }
 
   LaunchedEffect(focusActiveItemSignal) {
     if (focusActiveItemSignal <= 0) return@LaunchedEffect
@@ -122,6 +126,7 @@ fun TvNavigationRail(
       Screen.Home -> homeRequester
       Screen.Search -> searchRequester
       Screen.Sync -> syncRequester
+      Screen.Settings -> settingsRequester
       Screen.Platform -> when (selectedPlatform) {
         Platform.Douyu -> douyuRequester
         Platform.Huya -> huyaRequester
@@ -267,6 +272,17 @@ fun TvNavigationRail(
         onClick = onSyncClick,
       )
       RailItem(
+        label = "设置",
+        icon = Icons.Default.Settings,
+        selected = currentScreen == Screen.Settings,
+        showAlertDot = hasUpdate,
+        expandedBadgeText = if (hasUpdate) "新版本" else null,
+        expanded = expanded,
+        labelAlpha = labelAlpha,
+        focusRequester = settingsRequester,
+        onClick = onSettingsClick,
+      )
+      RailItem(
         label = if (p.isDark) "浅色模式" else "深色模式",
         icon = if (p.isDark) Icons.Default.LightMode else Icons.Default.DarkMode,
         selected = false,
@@ -306,6 +322,8 @@ private fun RailItem(
   labelAlpha: () -> Float,
   onClick: () -> Unit,
   badgeCount: Int = 0,
+  showAlertDot: Boolean = false,
+  expandedBadgeText: String? = null,
   brandColor: Color? = null,
   focusRequester: FocusRequester? = null,
 ) {
@@ -332,12 +350,12 @@ private fun RailItem(
   Box(
     modifier = Modifier
       .fillMaxWidth()
-      .padding(vertical = 3.dp)
+      .padding(vertical = 2.dp)
       .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
       .onFocusChanged { isFocused = it.isFocused }
       .background(bg, shape)
       .tvAwareClickable(shape, onClick)
-      .height(52.dp),
+      .height(48.dp),
     contentAlignment = Alignment.CenterStart,
   ) {
     // Active destination indicator (visible even when collapsed)
@@ -389,6 +407,14 @@ private fun RailItem(
               maxLines = 1,
             )
           }
+        } else if (showAlertDot && !expanded) {
+          Box(
+            modifier = Modifier
+              .align(Alignment.TopEnd)
+              .offset(x = 3.dp, y = (-2).dp)
+              .size(8.dp)
+              .background(p.live, CircleShape),
+          )
         }
       }
 
@@ -416,6 +442,20 @@ private fun RailItem(
               color = if (isFocused) p.live else p.live.copy(alpha = 0.95f),
               maxLines = 1,
             )
+          } else if (!expandedBadgeText.isNullOrBlank()) {
+            Box(
+              modifier = Modifier
+                .background(if (isFocused) p.live else p.live.copy(alpha = 0.92f), CircleShape)
+                .padding(horizontal = 7.dp, vertical = 2.dp),
+            ) {
+              Text(
+                text = expandedBadgeText,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+              )
+            }
           }
         }
       }

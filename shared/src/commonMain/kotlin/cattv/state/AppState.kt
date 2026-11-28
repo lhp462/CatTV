@@ -271,6 +271,12 @@ class AppState(
     subscriptionStore.saveThemeMode(themeMode)
   }
 
+  fun updateThemeMode(mode: ThemeMode) {
+    if (themeMode == mode) return
+    themeMode = mode
+    subscriptionStore.saveThemeMode(mode)
+  }
+
   fun toggleDayNight() {
     themeMode = when (themeMode) {
       ThemeMode.Dark -> ThemeMode.Light
@@ -523,6 +529,10 @@ class AppState(
     currentScreen = Screen.Sync
   }
 
+  fun openSettings() {
+    currentScreen = Screen.Settings
+  }
+
   fun back() {
     when (currentScreen) {
       Screen.Home -> Unit
@@ -541,14 +551,14 @@ class AppState(
         currentScreen = searchReturnScreen ?: Screen.Home
         searchReturnScreen = null
       }
-      Screen.Sync -> currentScreen = Screen.Home
+      Screen.Sync, Screen.Settings -> currentScreen = Screen.Home
     }
   }
 }
 
 enum class ThemeMode { System, Light, Dark }
 
-enum class Screen { Home, Platform, Player, Search, Sync }
+enum class Screen { Home, Platform, Player, Search, Sync, Settings }
 
 @Composable
 fun rememberAppState(
