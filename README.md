@@ -1,123 +1,235 @@
-<p align="center"><img src="screenshots/icon.png" width="112" height="112" alt="CatTV" /></p>
+<div align="center">
 
-<h2 align="center">CatTV</h2>
+<img src="screenshots/icon.png" width="108" height="108" alt="CatTV Logo" />
 
-<p align="center">
-  为电视盒子打造的直播聚合客户端 · 斗鱼 / 虎牙 / 抖音 / B站（非官方）
+# CatTV
+
+**专为 Android TV 与客厅大屏打造的轻量级多平台直播聚合客户端**
+
+斗鱼 · 虎牙 · 抖音 · 哔哩哔哩（非官方）
+
+<p>
+  <a href="https://github.com/lhp462/CatTV/releases/latest">
+    <img src="https://img.shields.io/github/v/release/lhp462/CatTV?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=B6EE52&labelColor=121720" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/lhp462/CatTV/actions/workflows/build.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/lhp462/CatTV/build.yml?style=flat-square&label=%E6%9E%84%E5%BB%BA%E7%8A%B6%E6%80%81&labelColor=121720" alt="Build Status" />
+  </a>
+  <img src="https://img.shields.io/badge/Android-8.0%2B-B6EE52?style=flat-square&labelColor=121720" alt="Android 8.0+" />
+  <img src="https://img.shields.io/badge/Android%20TV-%E9%81%A5%E6%8E%A7%E5%99%A8%E4%BC%98%E5%85%88-B6EE52?style=flat-square&labelColor=121720" alt="Android TV" />
+  <img src="https://img.shields.io/badge/Kotlin-Compose%20Multiplatform-B6EE52?style=flat-square&labelColor=121720" alt="Kotlin" />
 </p>
 
-<p align="center">
-  <a href="https://github.com/lhp462/CatTV/releases/latest"><img src="https://img.shields.io/github/v/release/lhp462/CatTV?label=%E4%B8%8B%E8%BD%BD&color=B6EE52&labelColor=121720" alt="Release" /></a>
-  <a href="https://github.com/lhp462/CatTV/actions/workflows/build.yml"><img src="https://github.com/lhp462/CatTV/actions/workflows/build.yml/badge.svg" alt="Build" /></a>
-  <img src="https://img.shields.io/badge/Android-8.0%2B-B6EE52?labelColor=121720" alt="Android 8.0+" />
-  <img src="https://img.shields.io/badge/Android%20TV-%E9%81%A5%E6%8E%A7%E5%99%A8%E5%8F%8B%E5%A5%BD-B6EE52?labelColor=121720" alt="Android TV" />
-  <img src="https://img.shields.io/badge/Kotlin-Compose%20Multiplatform-B6EE52?labelColor=121720" alt="Kotlin" />
+<p>
+  <a href="#preview">界面预览</a> &nbsp;·&nbsp;
+  <a href="#features">核心特性</a> &nbsp;·&nbsp;
+  <a href="#platforms">平台支持</a> &nbsp;·&nbsp;
+  <a href="#install">安装与更新</a> &nbsp;·&nbsp;
+  <a href="#remote">遥控器操作</a> &nbsp;·&nbsp;
+  <a href="#build">自行编译</a>
 </p>
 
-<p align="center"><img src="screenshots/tv_home.jpg" width="860" alt="CatTV 首页" /></p>
+<br />
+
+<img src="screenshots/tv_home.jpg" width="880" alt="CatTV 我的关注首页" />
+
+</div>
 
 ---
 
-## ✨ 特性
+<a id="features"></a>
 
-### 📺 为电视而生的界面
-- **遥控器优先**：所有页面都可以只用方向键 + OK + 返回操作，焦点有清晰的白色描边和轻微放大，3 米外也能一眼看到
-- **可展开侧边栏**：平时只显示图标，不占内容区；焦点移到左侧时自动展开显示文字，移回内容区自动收起
-- **海报式卡片**：封面、直播状态、人气、平台标识一目了然，标题和主播信息放在卡片下方，不遮挡画面
-- **快捷菜单**：在卡片上 **长按 OK** 或按 **菜单键**，就能直接观看、关注、置顶、排序或取消关注
-- **深色 / 浅色主题**，默认深色，适合客厅观看
+## ✨ 核心特性
 
-### ⚡ 低端盒子也流畅
-- 针对 Amlogic S905X4 等入门级电视芯片做过实机调优：没有焦点的卡片会缓存成贴图，侧边栏展开时内容不重新排版、只改变显示范围，减少每帧的绘制量
-- 帧率优先的播放策略：优先选择 60fps 线路，硬件解码 HEVC / AV1（设备支持时），支持隧道播放
-- 直播追帧：根据缓冲自动微调播放速度，延迟低、不卡顿
-- 弹幕按 60fps 渲染，支持关键词屏蔽、字号 / 透明度 / 显示区域调节
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>📺 为客厅大屏重构的视觉与交互</h3>
+      <ul>
+        <li><b>全遥控器操作</b>：方向键、OK、菜单键与返回键覆盖全部流程，焦点采用高对比度白色描边与微抬升动效，3 米外一目了然。</li>
+        <li><b>悬停展开侧边栏</b>：日常仅占窄条图标区，焦点移入时以浮层展开文字与分组，内容区零抖动、不重排。</li>
+        <li><b>海报式卡片与快捷菜单</b>：封面与标题分离不遮挡画面；卡片上长按 OK 或按菜单键可快速观看、关注、置顶或排序。</li>
+        <li><b>深色 / 浅色双主题</b>：默认深色影院色调，长时间在客厅大屏观看更柔和护眼。</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>⚡ 针对入门级电视盒子深度调优</h3>
+      <ul>
+        <li><b>丝滑翻页体验</b>：在 Amlogic S905X4 / Mali-G31 等入门盒子上实机调优，非聚焦卡片自动启用离屏贴图缓存，大幅削减每帧绘制开销。</li>
+        <li><b>高帧率优先播放</b>：基于 Media3（ExoPlayer），优先匹配 60fps 线路，支持 HEVC / AV1 硬解与硬件隧道播放（可选）。</li>
+        <li><b>低延迟直播追帧</b>：根据实时缓冲动态微调播放速率，降低直播延迟并减少缓冲卡顿。</li>
+        <li><b>60fps 流畅弹幕</b>：支持关键词屏蔽，字号、透明度与显示区域均可自由调节。</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🔄 局域网免输入多端同步</h3>
+      <ul>
+        <li>支持 <b>mDNS 局域网自动发现</b>、<b>扫码导入</b> 与手动输入 IP 地址三种方式。</li>
+        <li>手机、平板、电视之间增量同步关注主播、收藏分区与弹幕屏蔽词，换设备无需重新配置。</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🚀 自动检查更新 &amp; 一键升级</h3>
+      <ul>
+        <li>每次启动自动静默查询 GitHub Releases，有新版本时在「设置」显示提示红点，不打断正常观看。</li>
+        <li>在「设置」中可直接查看更新日志、后台下载安装包并校验 <b>SHA-256</b>，完成后自动调起系统安装器覆盖升级。</li>
+      </ul>
+    </td>
+  </tr>
+</table>
 
-### 🧩 功能
-- **四大平台**：斗鱼 / 虎牙 / 抖音 / B站 直播
-- **分区浏览**：一级分类标签 + 二级分区，可收藏常用分区
-- **关注管理**：一键关注 / 取消关注，首页置顶、排序，按平台筛选
-- **搜索**：按平台搜索主播 / 直播间，支持直接输入房间号跳转
-- **清晰度 / 线路切换**，B站、斗鱼支持登录（斗鱼可扫码）
-- **多端同步**：手机和电视之间通过局域网自动发现、扫码或手动输入地址，一键导入关注列表、收藏分区和屏蔽词
-- **应用内更新**：每次启动自动检查 GitHub Releases 新版本，在「设置」里查看更新日志并一键下载安装（含 SHA-256 校验）
+---
 
-## 📸 截图
+<a id="preview"></a>
 
-| 我的关注 | 分区浏览 |
-| :---: | :---: |
-| <img src="screenshots/tv_home.jpg" width="420" alt="我的关注" /> | <img src="screenshots/tv_catalog.jpg" width="420" alt="分区浏览" /> |
-| **展开的侧边栏** | **卡片快捷菜单** |
-| <img src="screenshots/tv_rail.jpg" width="420" alt="侧边栏" /> | <img src="screenshots/tv_quickmenu.jpg" width="420" alt="快捷菜单" /> |
-| **多端同步** | |
-| <img src="screenshots/tv_sync.jpg" width="420" alt="多端同步" /> | |
+## 📸 界面预览
 
-## 📥 安装
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="screenshots/tv_home.jpg" alt="我的关注" />
+      <br />
+      <sub><b>我的关注</b> · 多平台在播聚合与按平台筛选</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="screenshots/tv_catalog.jpg" alt="分区浏览" />
+      <br />
+      <sub><b>分区浏览</b> · 一级分类标签 + 二级分区与常用收藏</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="screenshots/tv_rail.jpg" alt="侧边导航栏" />
+      <br />
+      <sub><b>悬停展开侧边栏</b> · 浮层展开与渐变遮罩，内容区零重排</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="screenshots/tv_quickmenu.jpg" alt="快捷菜单" />
+      <br />
+      <sub><b>卡片快捷菜单</b> · 长按 OK 或菜单键快速操作</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="screenshots/tv_sync.jpg" alt="多端同步" />
+      <br />
+      <sub><b>多端同步</b> · 局域网自动发现 / 扫码 / 手动导入</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="screenshots/tv_settings.jpg" alt="设置与更新" />
+      <br />
+      <sub><b>设置与应用更新</b> · 自动检测新版、外观与播放偏好管理</sub>
+    </td>
+  </tr>
+</table>
 
-1. 在 [Releases](https://github.com/lhp462/CatTV/releases/latest) 下载最新的 `CatTV-vX.Y.Z.apk`
-2. 用 U 盘、局域网文件管理器或 ADB 安装到电视盒子 / 手机：
+---
+
+<a id="platforms"></a>
+
+## 🧩 平台支持
+
+| 平台 | 分区浏览 | 直播播放 | 实时弹幕 | 清晰度 / 线路切换 | 搜索 & 房间号直达 | 账号登录 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **斗鱼** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅（支持扫码） |
+| **虎牙** | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| **抖音** | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| **哔哩哔哩** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+---
+
+<a id="install"></a>
+
+## 📥 安装与更新
+
+> **系统要求**：Android 8.0（API 26）及以上，电视盒子与手机均支持（自动适配大屏与触控界面）。
+
+1. 前往 [**Releases**](https://github.com/lhp462/CatTV/releases/latest) 页面下载最新的 `CatTV-vX.Y.Z.apk`。
+2. 通过 U 盘、局域网文件管理器，或使用 ADB 安装到电视盒子：
    ```bash
    adb connect <盒子IP>:5555
-   adb install -r CatTV-v1.0.0.apk
+   adb install -r CatTV-vX.Y.Z.apk
    ```
-3. 在电视桌面的应用列表里打开 **CatTV**
+3. 安装完成后，在电视桌面打开 **CatTV** 即可使用。
+4. **后续升级**：应用每次启动都会自动检查更新；看到「设置」提示新版本后，直接进入 **设置 → 应用更新** 一键下载安装即可，无需再次手动传包。
 
-> 系统要求：Android 8.0（API 26）及以上，电视和手机通用。
+---
+
+<a id="remote"></a>
 
 ## 🎮 遥控器操作
 
-| 按键 | 作用 |
-| --- | --- |
-| 方向键 | 移动焦点；在内容区最左侧按 ← 进入侧边栏 |
-| OK | 打开直播间 / 确认 |
-| 长按 OK / 菜单键 | 卡片快捷菜单（观看、关注、置顶、排序） |
-| 返回 | 返回上一级；在内容区按返回会跳到侧边栏，在「我的关注」上连按两次退出 |
-| 播放时 OK / ↑ / ← / → / 菜单键 | 呼出播放控制栏：清晰度、线路、弹幕设置 |
-| 播放时 ↓ | 打开频道列表，快速切换到其他关注的直播间 |
-| 频道 + / 频道 −（PageUp / PageDown） | 播放时直接切换上一个 / 下一个直播间 |
+| 场景 | 按键 | 说明 |
+| :--- | :--- | :--- |
+| **全局浏览** | <kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd> | 移动焦点；在内容区最左侧按 <kbd>←</kbd> 展开侧边栏 |
+| **全局浏览** | <kbd>OK</kbd> | 进入直播间 / 确认选中项 |
+| **主播卡片** | 长按 <kbd>OK</kbd> 或 <kbd>菜单</kbd> | 打开快捷菜单（观看、关注 / 取关、置顶、排序） |
+| **返回导航** | <kbd>返回</kbd> | 返回上一级；在内容区按返回快速聚焦侧边栏；在「我的关注」连按两次退出 |
+| **播放界面** | <kbd>OK</kbd> / <kbd>↑</kbd> / <kbd>←</kbd> / <kbd>→</kbd> / <kbd>菜单</kbd> | 呼出播放控制栏（清晰度、线路、弹幕与画质设置） |
+| **播放界面** | <kbd>↓</kbd> | 呼出频道列表，快速切换当前关注的直播间 |
+| **播放界面** | <kbd>CH+</kbd> / <kbd>CH-</kbd>（<kbd>PageUp</kbd> / <kbd>PageDown</kbd>） | 直接切换上一个 / 下一个直播间 |
+
+---
+
+<a id="build"></a>
 
 ## 🛠️ 自行编译
 
-环境：JDK 17、Android SDK（compileSdk 36）。
+<details>
+<summary><b>展开查看本地编译、签名配置与项目架构</b></summary>
+
+### 环境要求
+- JDK 17
+- Android SDK（`compileSdk = 36`）
+
+### 编译 Release APK
 
 ```bash
 git clone https://github.com/lhp462/CatTV.git
 cd CatTV
 ./gradlew :androidApp:assembleRelease
-# 产物：androidApp/build/outputs/apk/release/androidApp-release.apk
 ```
 
-使用自己的签名：复制 `androidApp/keystore.properties.example` 为 `androidApp/keystore.properties` 并填写密钥信息；没有这个文件时会使用 debug 签名。
+编译产物位于：`androidApp/build/outputs/apk/release/androidApp-release.apk`。
 
-### GitHub Actions 自动构建
+### 自定义签名（可选）
+复制 `androidApp/keystore.properties.example` 为 `androidApp/keystore.properties` 并填入你的密钥信息；未配置时自动使用 debug 签名。
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml)：
-
-- 推送到 `main` 或提交 PR：自动编译 release APK，可在 Actions 运行页面的 Artifacts 里下载
-- 推送 `v*` 标签（如 `git tag v1.0.1 && git push origin v1.0.1`）：编译后自动创建 GitHub Release 并上传 APK；如果存在 `.github/release-notes/<标签>.md`，会用它作为发布说明
-- 签名：在仓库 Settings → Secrets and variables → Actions 中配置 `KEYSTORE_BASE64`（jks 文件的 base64）、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`，保证每个版本签名一致、可以覆盖升级
+### GitHub Actions 自动构建与发布
+项目内置 [`.github/workflows/build.yml`](.github/workflows/build.yml)：
+- 推送到 `main` 或提交 PR 时自动构建 APK 并上传至 Actions Artifacts。
+- 推送 `v*` 标签（如 `git tag -a v1.2.0 -m "CatTV v1.2.0" && git push origin v1.2.0`）时自动发布 GitHub Release 并附带 SHA-256 校验值；若存在 `.github/release-notes/<标签>.md` 会自动作为发布说明。
+- 在仓库 **Settings → Secrets and variables → Actions** 中配置 `KEYSTORE_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD` 即可启用固定正式签名。
 
 ### 项目结构
 
-```
-CatTV
-├── androidApp/                 # Android 应用壳（Activity、图标、横幅）
+```text
+CatTV/
+├── androidApp/                 # Android 入口、应用图标、TV 横幅与 FileProvider 配置
 └── shared/
     └── src/
         ├── commonMain/kotlin/cattv/
-        │   ├── ui/             # Compose 界面：侧边栏、首页、分区、搜索、播放器 OSD
-        │   ├── theme/          # 配色、字体、CatTvTheme
-        │   ├── state/          # 应用状态
-        │   └── sync/           # 局域网同步协议
+        │   ├── ui/             # Compose 界面：侧边栏、首页、分区、搜索、同步、设置、播放器 OSD
+        │   ├── theme/          # 色彩系统、排版与 CatTvTheme
+        │   ├── state/          # 全局状态与持久化接口
+        │   ├── sync/           # 局域网多端同步协议
+        │   └── update/         # GitHub Releases 更新状态机与版本比对
         └── androidMain/kotlin/cattv/
-            ├── platform/       # 斗鱼 / 虎牙 / 抖音 / B站 接口、签名与弹幕
-            └── ui/player/      # Media3（ExoPlayer）播放器
+            ├── platform/       # 斗鱼 / 虎牙 / 抖音 / B站 直播解析、签名与弹幕客户端
+            ├── ui/player/      # Media3（ExoPlayer）播放引擎与帧率优化
+            └── update/         # OkHttp 下载、SHA-256 校验与系统安装器调用
 ```
 
-技术栈：Kotlin 2.0 · Compose Multiplatform · Media3 ExoPlayer · Ktor / OkHttp · Coil
+**技术栈**：Kotlin 2.0 · Compose Multiplatform · Android Media3 (ExoPlayer) · Ktor · OkHttp · Coil · ZXing
 
-## ⚠️ 声明
+</details>
 
-- 本项目仅用于学习与技术交流，请勿用于商业用途
-- 播放内容与相关数据来自第三方平台公开接口，版权归各平台及主播所有，接口可能随平台变更而失效
-- 本项目与斗鱼、虎牙、抖音、哔哩哔哩官方无任何关系
+---
+
+## ⚠️ 免责声明
+
+- 本项目仅供个人学习与技术交流使用，请勿用于任何商业用途。
+- 应用内展示的直播流、封面与弹幕等数据均来自第三方平台公开接口，版权归对应平台与主播所有，相关接口可能随平台策略调整而失效。
+- 本项目为非官方客户端，与斗鱼、虎牙、抖音、哔哩哔哩官方无任何关联。
