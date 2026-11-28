@@ -6,8 +6,14 @@ plugins {
   kotlin("plugin.serialization")
 }
 
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 kotlin {
-  androidTarget()
+  androidTarget {
+    compilerOptions {
+      jvmTarget.set(JvmTarget.JVM_17)
+    }
+  }
 
   sourceSets {
     val commonMain by getting {
@@ -40,7 +46,6 @@ kotlin {
         implementation("io.ktor:ktor-server-cio:$ktorVersion")
         implementation("io.ktor:ktor-server-content-negotiation:$ktorVersion")
         implementation("io.ktor:ktor-serialization-kotlinx-json:$ktorVersion")
-        implementation("org.mozilla:rhino:1.7.14")
         implementation("com.squareup.okhttp3:okhttp:4.12.0")
         implementation("io.coil-kt:coil-compose:2.6.0")
         implementation("com.google.zxing:core:3.5.3")
@@ -49,9 +54,13 @@ kotlin {
         implementation("androidx.core:core-ktx:1.13.1")
         implementation("androidx.activity:activity-compose:1.9.2")
 
-        val media3Version = "1.3.1"
+        val media3Version = "1.10.1"
         implementation("androidx.media3:media3-exoplayer:$media3Version")
         implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
+        implementation("androidx.media3:media3-datasource:$media3Version")
+        implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
+        implementation("androidx.media3:media3-extractor:$media3Version")
+        implementation("androidx.media3:media3-effect:$media3Version")
         implementation("androidx.media3:media3-ui:$media3Version")
       }
     }
@@ -59,7 +68,7 @@ kotlin {
 }
 
 android {
-  namespace = "dtv.mobile.shared"
+  namespace = "cattv.shared"
   compileSdk = 36
   buildToolsVersion = "36.1.0"
 

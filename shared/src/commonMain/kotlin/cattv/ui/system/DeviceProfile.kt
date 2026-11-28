@@ -1,0 +1,59 @@
+package cattv.ui.system
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class UiFormFactorMode {
+  Auto,
+  Tv,
+  Mobile,
+}
+
+@Immutable
+data class DeviceProfile(
+  val isSystemTv: Boolean = false,
+  val hasTouchscreen: Boolean = true,
+  val hasCamera: Boolean = true,
+  val isLowSpecDevice: Boolean = false,
+  val isLargeLandscape: Boolean = false,
+  val dpadDetected: Boolean = false,
+  val mode: UiFormFactorMode = UiFormFactorMode.Auto,
+) {
+  val isTv: Boolean
+    get() = when (mode) {
+      UiFormFactorMode.Tv -> true
+      UiFormFactorMode.Mobile -> false
+      UiFormFactorMode.Auto -> isSystemTv || !hasTouchscreen || (isLargeLandscape && dpadDetected)
+    }
+}
+
+val LocalDeviceProfile = staticCompositionLocalOf { DeviceProfile() }
+
+val LocalIsTv: Boolean
+  @Composable get() = LocalDeviceProfile.current.isTv
+
+@Composable
+expect fun rememberHardwareDeviceCapabilities(): HardwareDeviceCapabilities
+
+@Immutable
+data class HardwareDeviceCapabilities(
+  val isSystemTv: Boolean,
+  val hasTouchscreen: Boolean,
+  val hasCamera: Boolean,
+  val isLowSpecDevice: Boolean = false,
+)
+
+expect fun formatCurrentClockHm(): String
+
+interface PlayerSystemController {
+  fun getBrightness(): Float
+  fun setBrightness(fraction: Float)
+  fun getVolume(): Float
+  fun setVolume(fraction: Float)
+}
+
+@Composable
+expect fun rememberPlayerSystemController(): PlayerSystemController

@@ -16,16 +16,16 @@ val hasReleaseKeystore = keystorePropertiesFile.exists().also { exists ->
 }
 
 android {
-  namespace = "dtv.mobile.android"
+  namespace = "cattv.android"
   compileSdk = 36
   buildToolsVersion = "36.1.0"
 
   defaultConfig {
-    applicationId = "dtv.mobile"
+    applicationId = "com.cattv.tv"
     minSdk = 26
     targetSdk = 36
     versionCode = 1
-    versionName = "0.1.1"
+    versionName = "1.0.0"
   }
 
   buildFeatures { compose = true }
@@ -56,8 +56,17 @@ android {
 
   buildTypes {
     getByName("release") {
-      isMinifyEnabled = false
-      signingConfig = signingConfigs.getByName("release")
+      isMinifyEnabled = true
+      isShrinkResources = true
+      proguardFiles(
+        getDefaultProguardFile("proguard-android-optimize.txt"),
+        "proguard-rules.pro",
+      )
+      signingConfig = if (hasReleaseKeystore) {
+        signingConfigs.getByName("release")
+      } else {
+        signingConfigs.getByName("debug")
+      }
     }
   }
 }

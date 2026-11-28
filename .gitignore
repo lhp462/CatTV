@@ -19,11 +19,11 @@
 **/.DS_Store
 
 # Do not publish desktop project
-/DTV-heroui/
+/CatTV-heroui/
 
 # Logs
 *.log
-dtv*.log
+cattv*.log
 
 # Common Android/Kotlin artifacts
 **/.idea/

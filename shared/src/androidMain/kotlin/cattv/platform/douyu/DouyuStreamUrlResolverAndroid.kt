@@ -1,0 +1,470 @@
+package cattv.platform.douyu
+
+import android.content.Context
+import android.os.SystemClock
+import cattv.net.CdnHealthTracker
+import cattv.repo.DouyuPlayInfo
+import cattv.repo.DouyuPlayVariant
+import cattv.ui.system.DeviceMediaCapabilities
+import cattv.util.AppLog
+import cattv.util.decodeHtmlEntities
+import cattv.util.jsonElementToInt
+import cattv.util.jsonElementToString
+import io.ktor.client.HttpClient
+import io.ktor.client.request.HttpRequestBuilder
+import io.ktor.client.request.get
+import io.ktor.client.request.headers
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.contentType
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToLong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+
+class DouyuStreamUrlResolverAndroid(
+  private val appContext: Context,
+  private val client: HttpClient,
+  private val cookieProvider: () -> String? = { null },
+  private val didProvider: () -> String? = { null },
+) {
+  private val signer = DouyuJsSignerAndroid(appContext)
+  private val json = Json {
+    ignoreUnknownKeys = true
+    isLenient = true
+  }
+
+  private data class CachedSession(
+    val realRoomId: String,
+    val homeH5EncScript: String,
+    val signData: String,
+    val playInfo: InternalPlayInfo,
+    val didUsed: String,
+    val loggedInAtCreation: Boolean,
+    val signCreatedAtElapsedMs: Long,
+    val scriptCreatedAtElapsedMs: Long,
+  )
+
+  private val sessionCache = ConcurrentHashMap<String, CachedSession>()
+  private val sessionMutexes = ConcurrentHashMap<String, Mutex>()
+
+  fun clearSessionCache() {
+    sessionCache.clear()
+  }
+
+  private fun currentDid(): String {
+    return didProvider()?.trim()?.takeIf { it.isNotBlank() } ?: DEFAULT_DOUYU_DID
+  }
+
+  private fun buildEffectiveCookieHeader(did: String): String? {
+    val raw = cookieProvider()?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    return if (raw.contains("dy_did=", ignoreCase = true)) {
+      raw
+    } else {
+      "$raw; dy_did=$did"
+    }
+  }
+
+  private suspend fun getOrCreateSession(
+    roomId: String,
+    forceRefresh: Boolean = false,
+    allowFastResign: Boolean = true,
+    useHevc: Boolean = true,
+  ): CachedSession {
+    val key = roomId.trim()
+    val did = currentDid()
+    val hasCookie = !cookieProvider().isNullOrBlank()
+    val now = SystemClock.elapsedRealtime()
+    if (!forceRefresh) {
+      sessionCache[key]?.takeIf {
+        it.didUsed == did &&
+          it.loggedInAtCreation == hasCookie &&
+          now - it.signCreatedAtElapsedMs <= SESSION_CACHE_TTL_MS
+      }?.let { return it }
+    }
+    val mutex = sessionMutexes.getOrPut(key) { Mutex() }
+    return mutex.withLock {
+      val nowLocked = SystemClock.elapsedRealtime()
+      val existing = sessionCache[key]
+      if (
+        !forceRefresh &&
+        existing != null &&
+        existing.didUsed == did &&
+        existing.loggedInAtCreation == hasCookie &&
+        nowLocked - existing.signCreatedAtElapsedMs <= SESSION_CACHE_TTL_MS
+      ) {
+        return@withLock existing
+      }
+
+      // Fast 1-RTT re-sign path for seamless stream renewal: reuse cached room enc script (<1ms QuickJS sign)
+      // so renewing a live stream only needs 1 POST (`getPlayUrl`) instead of 4 serial HTTP round-trips!
+      if (
+        allowFastResign &&
+        existing != null &&
+        existing.didUsed == did &&
+        existing.loggedInAtCreation == hasCookie &&
+        nowLocked - existing.scriptCreatedAtElapsedMs <= SCRIPT_CACHE_TTL_MS
+      ) {
+        val freshSign = runCatching {
+          signWithCachedScript(existing.realRoomId, existing.homeH5EncScript, did)
+        }.getOrNull()
+        if (!freshSign.isNullOrBlank()) {
+          val updated = existing.copy(
+            signData = freshSign,
+            signCreatedAtElapsedMs = SystemClock.elapsedRealtime(),
+          )
+          sessionCache[key] = updated
+          return@withLock updated
+        }
+      }
+
+      val (realRoomId, isLive) = fetchRoomDetail(key, did)
+      if (!isLive) {
+        sessionCache.remove(key)
+        error("主播未开播")
+      }
+      val script = getHomeH5Enc(realRoomId, did)
+      val signData = signWithCachedScript(realRoomId, script, did)
+      val playInfo = getPlayQualities(realRoomId, signData, did, useHevc = useHevc)
+      val createdTs = SystemClock.elapsedRealtime()
+      val created = CachedSession(
+        realRoomId = realRoomId,
+        homeH5EncScript = script,
+        signData = signData,
+        playInfo = playInfo,
+        didUsed = did,
+        loggedInAtCreation = hasCookie,
+        signCreatedAtElapsedMs = createdTs,
+        scriptCreatedAtElapsedMs = createdTs,
+      )
+      if (sessionCache.size > 32) {
+        val cutoff = createdTs - SCRIPT_CACHE_TTL_MS
+        sessionCache.entries.removeIf { it.value.scriptCreatedAtElapsedMs < cutoff }
+      }
+      sessionCache[key] = created
+      created
+    }
+  }
+
+  suspend fun resolve(
+    roomId: String,
+    quality: String? = null,
+    cdn: String? = null,
+    forceRefresh: Boolean = false,
+    preferHevc: Boolean = true,
+  ): String = withContext(Dispatchers.IO) {
+    val useHevc = preferHevc && DeviceMediaCapabilities.supportsHardwareHevc
+    val session = getOrCreateSession(
+      roomId = roomId,
+      forceRefresh = forceRefresh,
+      allowFastResign = true,
+      useHevc = useHevc,
+    )
+    val playInfo = session.playInfo
+
+    val selectedRate = resolveRate(quality, playInfo.variants)
+      // Douyu uses rate=0 for "原画" (best). Treat empty quality (auto) as "原画" first.
+      ?: playInfo.variants.firstOrNull { it.rate == 0 }?.rate
+      ?: playInfo.variants.maxOfOrNull { it.rate }
+      ?: 0
+    val selectedCdn = selectCdn(cdn, playInfo.cdns)
+
+    runCatching {
+      getPlayUrl(
+        roomId = session.realRoomId,
+        signData = session.signData,
+        rate = selectedRate,
+        cdn = selectedCdn,
+        did = session.didUsed,
+        useHevc = useHevc,
+      )
+    }.getOrElse { firstErr ->
+      // If HEVC request failed on this room/CDN or cached script rotated, perform full refresh (and fall back to AVC if needed).
+      val fresh = getOrCreateSession(
+        roomId = roomId,
+        forceRefresh = true,
+        allowFastResign = false,
+        useHevc = useHevc,
+      )
+      val freshRate = resolveRate(quality, fresh.playInfo.variants)
+        ?: fresh.playInfo.variants.firstOrNull { it.rate == 0 }?.rate
+        ?: fresh.playInfo.variants.maxOfOrNull { it.rate }
+        ?: 0
+      val freshCdn = selectCdn(cdn, fresh.playInfo.cdns)
+      runCatching {
+        getPlayUrl(
+          roomId = fresh.realRoomId,
+          signData = fresh.signData,
+          rate = freshRate,
+          cdn = freshCdn,
+          did = fresh.didUsed,
+          useHevc = useHevc,
+        )
+      }.getOrElse {
+        if (useHevc) {
+          AppLog.w("CatTV-Douyu", "hevc=1 failed for roomId=$roomId (${firstErr.message}), falling back to hevc=0")
+          getPlayUrl(
+            roomId = fresh.realRoomId,
+            signData = fresh.signData,
+            rate = freshRate,
+            cdn = freshCdn,
+            did = fresh.didUsed,
+            useHevc = false,
+          )
+        } else {
+          throw it
+        }
+      }
+    }
+  }
+
+  suspend fun fetchPlayInfo(roomId: String): DouyuPlayInfo = withContext(Dispatchers.IO) {
+    val useHevc = DeviceMediaCapabilities.supportsHardwareHevc
+    val session = getOrCreateSession(roomId, useHevc = useHevc)
+    val playInfo = session.playInfo
+    DouyuPlayInfo(
+      cdns = playInfo.cdns,
+      variants = playInfo.variants.map { DouyuPlayVariant(name = it.name, rate = it.rate, bit = it.bit) },
+    )
+  }
+
+  suspend fun isLive(roomId: String): Boolean = withContext(Dispatchers.IO) {
+    fetchRoomDetail(roomId, currentDid()).second
+  }
+
+  private suspend fun fetchRoomDetail(roomId: String, did: String): Pair<String, Boolean> {
+    val url = "https://www.douyu.com/betard/$roomId"
+    val httpResp = client.get(url) { douyuHeaders(roomId, did) }
+    val text = httpResp.bodyAsText().trim()
+    val resp = json.decodeFromString(DouyuBetardResponse.serializer(), text)
+    val room = resp.room ?: error("Missing room data")
+    val realRoomId = jsonElementToString(room.roomId)?.trim().orEmpty()
+    if (realRoomId.isEmpty()) error("Invalid room_id")
+    val showStatus = jsonElementToInt(room.showStatus) ?: 0
+    return realRoomId to (showStatus == 1)
+  }
+
+  private suspend fun signWithCachedScript(roomId: String, script: String, did: String): String {
+    val ts = (System.currentTimeMillis() / 1000.0).roundToLong()
+    return signer.signParams(
+      homeH5EncScript = script,
+      roomId = roomId,
+      did = did,
+      tsSeconds = ts,
+    )
+  }
+
+  private suspend fun getHomeH5Enc(roomId: String, did: String): String {
+    val url = "https://www.douyu.com/swf_api/homeH5Enc?rids=$roomId"
+    val httpResp = client.get(url) { douyuHeaders(roomId, did) }
+    val text = httpResp.bodyAsText().trim()
+    val resp = json.decodeFromString(DouyuHomeH5EncResponse.serializer(), text)
+    if (resp.error != 0) error("homeH5Enc error: ${resp.error}")
+    val key = "room$roomId"
+    return resp.data?.get(key) ?: error("Missing homeH5Enc data")
+  }
+
+  private fun cdnPriorityTier(cdn: String, preferredPrimary: String?): Int {
+    val lower = cdn.lowercase()
+    return when {
+      lower.startsWith("scdn") -> 3 // Regional P2P sub-CDN (unstable, last resort)
+      lower.startsWith("akm") -> 2 // Akamai overseas CDN (slow in mainland, fallback only)
+      !preferredPrimary.isNullOrBlank() && lower == preferredPrimary.lowercase() -> 0 // Server GeoDNS top pick
+      else -> 1 // Mainstream domestic CDNs (ws-h5, tct-h5, hw-h5, hs-h5, ali-h5) in GeoDNS order
+    }
+  }
+
+  private suspend fun getPlayQualities(
+    roomId: String,
+    signData: String,
+    did: String,
+    useHevc: Boolean,
+  ): InternalPlayInfo {
+    val payload = buildQualityPayload(signData, useHevc)
+    val url = "https://www.douyu.com/lapi/live/getH5Play/$roomId"
+    val httpResp = client.post(url) {
+      contentType(ContentType.Application.FormUrlEncoded)
+      douyuHeaders(roomId, did)
+      setBody(payload)
+    }
+    val text = httpResp.bodyAsText().trim()
+    val resp = json.decodeFromString(DouyuH5PlayResponse.serializer(), text)
+
+    if (resp.error != 0) error("getH5Play error ${resp.error}: ${resp.msg ?: "failed"}")
+    val data = resp.data ?: error("No data field in response")
+
+    val preferredCdn = data.rtmpCdn?.trim()?.takeIf { it.isNotEmpty() }
+    val rawCdns = buildList {
+      if (preferredCdn != null) add(preferredCdn)
+      data.cdnsWithName.orEmpty().forEach { item ->
+        val c = item.cdn?.trim().orEmpty()
+        if (c.isNotEmpty()) add(c)
+      }
+    }.distinctBy { it.lowercase() }
+
+    val cdns = rawCdns
+      .withIndex()
+      .sortedWith(
+        compareBy(
+          { cdnPriorityTier(it.value, preferredCdn) * 100 + CdnHealthTracker.scoreAdjustmentForKey("douyu:${it.value}") },
+          { it.index },
+        ),
+      )
+      .map { it.value }
+
+    val variants = data.multirates.orEmpty().mapNotNull { raw ->
+      val name = raw.name?.trim().orEmpty()
+      val rate = raw.rate
+      if (name.isEmpty() || rate == null) return@mapNotNull null
+      DouyuRateVariant(name = name, rate = rate, bit = raw.bit)
+    }
+    return InternalPlayInfo(
+      variants = variants,
+      cdns = if (cdns.isNotEmpty()) cdns else listOf(DEFAULT_DOUYU_CDN),
+    )
+  }
+
+  private suspend fun getPlayUrl(
+    roomId: String,
+    signData: String,
+    rate: Int,
+    cdn: String,
+    did: String,
+    useHevc: Boolean,
+  ): String {
+    val hevcFlag = if (useHevc) 1 else 0
+    val payload = "$signData&cdn=$cdn&rate=$rate&ver=$DOUYU_WEB_VER&iar=0&ive=0&hevc=$hevcFlag&fa=0"
+    val url = "https://www.douyu.com/lapi/live/getH5Play/$roomId"
+    val httpResp = client.post(url) {
+      contentType(ContentType.Application.FormUrlEncoded)
+      douyuHeaders(roomId, did)
+      setBody(payload)
+    }
+    val text = httpResp.bodyAsText().trim()
+    val resp = json.decodeFromString(DouyuH5PlayResponse.serializer(), text)
+
+    if (resp.error != 0) error("getH5Play error ${resp.error}: ${resp.msg ?: "failed"}")
+    val data = resp.data ?: error("No data field in response")
+    val rtmpUrl = data.rtmpUrl ?: error("No rtmp_url field")
+    val rtmpLive = data.rtmpLive?.let(::decodeHtmlEntities) ?: error("No rtmp_live field")
+    val resolvedUrl = "$rtmpUrl/$rtmpLive"
+    CdnHealthTracker.bindUrlToCdnTag(resolvedUrl, "douyu:$cdn")
+    return resolvedUrl
+  }
+
+  private fun buildQualityPayload(signData: String, useHevc: Boolean): String {
+    val hevcFlag = if (useHevc) 1 else 0
+    return "$signData&cdn=&rate=-1&ver=$DOUYU_WEB_VER&iar=0&ive=0&hevc=$hevcFlag&fa=0"
+  }
+
+  private fun HttpRequestBuilder.douyuHeaders(roomId: String, did: String) {
+    headers {
+      set(HttpHeaders.Referrer, "https://www.douyu.com/$roomId")
+      set(HttpHeaders.UserAgent, DOUYU_USER_AGENT)
+      val cookie = buildEffectiveCookieHeader(did)
+      if (!cookie.isNullOrBlank()) {
+        set(HttpHeaders.Cookie, cookie)
+      }
+    }
+  }
+
+  private fun selectCdn(requested: String?, available: List<String>): String {
+    val target = requested?.trim()?.lowercase().orEmpty()
+    if (target.isNotEmpty()) {
+      available.firstOrNull { it.lowercase() == target }?.let { return it }
+    }
+    // Dynamically re-rank available CDNs by live health so recently stalled CDNs are skipped automatically.
+    return available
+      .withIndex()
+      .minByOrNull { (idx, cdnName) ->
+        val tierPenalty = when {
+          cdnName.lowercase().startsWith("scdn") -> 240
+          cdnName.lowercase().startsWith("akm") -> 180
+          else -> idx * 4
+        }
+        tierPenalty + CdnHealthTracker.scoreAdjustmentForKey("douyu:$cdnName")
+      }?.value ?: DEFAULT_DOUYU_CDN
+  }
+
+  private fun resolveRate(quality: String?, variants: List<DouyuRateVariant>): Int? {
+    if (variants.isEmpty()) return null
+    val q = quality?.trim().orEmpty()
+    if (q.isEmpty()) return null
+    val lower = q.lowercase()
+
+    q.toIntOrNull()?.let { requested ->
+      return variants.firstOrNull { it.rate == requested }?.rate ?: requested
+    }
+
+    variants.firstOrNull { it.name.equals(q, ignoreCase = true) }?.let { return it.rate }
+
+    val canonical = when {
+      q.contains('原') || lower == "origin" -> "原画"
+      q.contains('高') || lower == "high" -> "高清"
+      q.contains('标') || lower == "standard" -> "标清"
+      else -> q
+    }
+    variants.firstOrNull { it.name.equals(canonical, ignoreCase = true) }?.let { return it.rate }
+
+    fun findByKeyword(vararg keywords: String): Int? {
+      for (k in keywords) {
+        variants.firstOrNull { it.name.contains(k) }?.let { return it.rate }
+      }
+      return null
+    }
+
+    return when (canonical) {
+      "原画" -> {
+        variants.firstOrNull { it.rate == 0 }?.rate
+          ?: findByKeyword("原画", "蓝光8M", "蓝光")
+          ?: variants.minOfOrNull { it.rate }
+      }
+      "高清" -> {
+        findByKeyword("高清")
+          ?: variants.firstOrNull { it.rate == 2 }?.rate
+          ?: variants.firstOrNull { it.rate == 4 }?.rate
+          ?: findByKeyword("蓝光4M", "蓝光")
+          ?: findByKeyword("超清")
+          ?: variants.filter { it.rate != 0 }.maxByOrNull { it.bit ?: 0 }?.rate
+          ?: variants.filter { it.rate != 0 }.maxOfOrNull { it.rate }
+      }
+      "标清" -> {
+        findByKeyword("标清")
+          ?: findByKeyword("流畅")
+          ?: findByKeyword("普清")
+          ?: variants.firstOrNull { it.rate == 1 }?.rate
+          ?: variants.filter { it.rate != 0 }.minByOrNull { it.bit ?: Int.MAX_VALUE }?.rate
+          ?: variants.filter { it.rate != 0 }.minOfOrNull { it.rate }
+      }
+      else -> findByKeyword(canonical)
+    }
+  }
+
+  private data class DouyuRateVariant(
+    val name: String,
+    val rate: Int,
+    val bit: Int?,
+  )
+
+  private data class InternalPlayInfo(
+    val variants: List<DouyuRateVariant>,
+    val cdns: List<String>,
+  )
+
+  private companion object {
+    const val SESSION_CACHE_TTL_MS = 45_000L
+    const val SCRIPT_CACHE_TTL_MS = 10 * 60_000L
+    const val DEFAULT_DOUYU_CDN = "ws-h5"
+    const val DEFAULT_DOUYU_DID = "10000000000000000000000000001501"
+    const val DOUYU_WEB_VER = "Douyu_223061205"
+    const val DOUYU_USER_AGENT =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43"
+  }
+}

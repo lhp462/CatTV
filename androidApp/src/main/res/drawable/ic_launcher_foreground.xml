@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- CatTV mark: a TV set with cat ears, scaled into the adaptive-icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+  android:width="108dp"
+  android:height="108dp"
+  android:viewportWidth="108"
+  android:viewportHeight="108">
+  <group
+    android:scaleX="0.56"
+    android:scaleY="0.56"
+    android:translateX="26"
+    android:translateY="26">
+    <!-- ears -->
+    <path
+      android:fillColor="#B6EE52"
+      android:strokeColor="#B6EE52"
+      android:strokeWidth="4"
+      android:strokeLineJoin="round"
+      android:pathData="M18,40 L24,10 L44,31 Z M82,40 L76,10 L56,31 Z" />
+    <!-- body -->
+    <path
+      android:fillColor="#B6EE52"
+      android:pathData="M28,30 H72 A14,14 0 0 1 86,44 V66 A14,14 0 0 1 72,80 H28 A14,14 0 0 1 14,66 V44 A14,14 0 0 1 28,30 Z" />
+    <!-- screen -->
+    <path
+      android:fillColor="#0B0F17"
+      android:pathData="M31,39 H69 A8,8 0 0 1 77,47 V63 A8,8 0 0 1 69,71 H31 A8,8 0 0 1 23,63 V47 A8,8 0 0 1 31,39 Z" />
+    <!-- eyes -->
+    <path
+      android:fillColor="#B6EE52"
+      android:pathData="M34,55 A5,6 0 1 0 44,55 A5,6 0 1 0 34,55 Z M56,55 A5,6 0 1 0 66,55 A5,6 0 1 0 56,55 Z" />
+    <!-- stand -->
+    <path
+      android:strokeColor="#B6EE52"
+      android:strokeWidth="5"
+      android:strokeLineCap="round"
+      android:pathData="M34,80 L28,90 M66,80 L72,90" />
+  </group>
+</vector>

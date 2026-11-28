@@ -19,7 +19,7 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "DTV-mobile"
+rootProject.name = "CatTV-mobile"
 
 include(":shared")
 include(":androidApp")

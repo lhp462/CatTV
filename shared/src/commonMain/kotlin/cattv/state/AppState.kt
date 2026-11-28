@@ -1,0 +1,559 @@
+package cattv.state
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import cattv.model.Platform
+import cattv.model.Streamer
+import cattv.repo.CatTvRepository
+import cattv.repo.fake.FakeCatTvRepository
+import cattv.ui.player.VideoSharpenMode
+import cattv.ui.system.UiFormFactorMode
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+
+@Immutable
+@Serializable
+data class SubscribedPartition(
+  val id: String,
+  val name: String,
+  val platform: Platform? = null,
+)
+
+@Immutable
+data class PlatformCatalogSnapshot(
+  val primaryKey: String?,
+  val secondaryKey: String?,
+  val tertiaryKey: String? = null,
+  val rooms: List<Streamer>,
+  val page: Int,
+  val offset: Int = 0,
+  val hasMore: Boolean,
+  val firstVisibleIndex: Int = 0,
+  val firstVisibleOffset: Int = 0,
+  val savedAtMark: TimeMark = TimeSource.Monotonic.markNow(),
+)
+
+@Stable
+class AppState(
+  val repo: CatTvRepository,
+  private val subscriptionStore: SubscriptionStore,
+) {
+  var themeMode: ThemeMode by mutableStateOf(ThemeMode.System)
+  var uiFormFactorMode: UiFormFactorMode by mutableStateOf(UiFormFactorMode.Auto)
+  var videoSharpenMode: VideoSharpenMode by mutableStateOf(VideoSharpenMode.Off)
+  var preferHevc: Boolean by mutableStateOf(true)
+  var tunneledPlayback: Boolean by mutableStateOf(false)
+  var landscapeDanmakuFontScale: Float by mutableStateOf(1.2f)
+  var danmakuFontScale: Float by mutableStateOf(1.0f)
+  var danmakuOpacity: Float by mutableStateOf(1.0f)
+  var danmakuAreaFraction: Float by mutableStateOf(0.5f)
+  var platformSwitchLoading: Boolean by mutableStateOf(false)
+  var selectedPlatform: Platform by mutableStateOf(Platform.Douyu)
+  var currentScreen: Screen by mutableStateOf(Screen.Home)
+  var currentStreamer: Streamer? by mutableStateOf(null)
+  var playerPlaylist: List<Streamer> by mutableStateOf(emptyList())
+  var lastFocusedStreamerKey: String? by mutableStateOf(null)
+  private var playerReturnScreen: Screen? by mutableStateOf(null)
+  private var searchReturnScreen: Screen? by mutableStateOf(null)
+  var playerFullscreen: Boolean by mutableStateOf(false)
+  var currentPartition: SubscribedPartition? by mutableStateOf(null)
+
+  val followedStreamers = mutableStateListOf<Streamer>()
+  val pinnedFollowedStreamerKeys = mutableStateListOf<String>()
+  val subscribedPartitions = mutableStateListOf<SubscribedPartition>()
+  val danmuBlockKeywords = mutableStateListOf<String>()
+  val searchHistory = mutableStateListOf<String>()
+  private val simpleModeByPlatform = mutableStateMapOf<Platform, Boolean>()
+  private val catalogSnapshots = HashMap<String, PlatformCatalogSnapshot>()
+
+  val followedKeySet: Set<String> by derivedStateOf {
+    followedStreamers.asSequence().map { streamerKey(it) }.toHashSet()
+  }
+  val pinnedKeySet: Set<String> by derivedStateOf {
+    pinnedFollowedStreamerKeys.toHashSet()
+  }
+  private val subscribedPartitionKeySet: Set<String> by derivedStateOf {
+    subscribedPartitions.asSequence().map { partitionKey(it) }.toHashSet()
+  }
+
+  init {
+    themeMode = subscriptionStore.loadThemeMode()
+    uiFormFactorMode = subscriptionStore.loadUiFormFactorMode()
+    videoSharpenMode = subscriptionStore.loadVideoSharpenMode()
+    preferHevc = subscriptionStore.loadPreferHevc()
+    tunneledPlayback = subscriptionStore.loadTunneledPlayback()
+    followedStreamers.addAll(subscriptionStore.loadFollowedStreamers())
+    pinnedFollowedStreamerKeys.addAll(subscriptionStore.loadPinnedFollowedStreamerKeys())
+    subscribedPartitions.addAll(subscriptionStore.loadSubscribedPartitions())
+    danmuBlockKeywords.addAll(subscriptionStore.loadDanmuBlockKeywords())
+    searchHistory.addAll(subscriptionStore.loadSearchHistory())
+    landscapeDanmakuFontScale = subscriptionStore.loadLandscapeDanmakuFontScale()
+    danmakuFontScale = subscriptionStore.loadDanmakuFontScale()
+    danmakuOpacity = subscriptionStore.loadDanmakuOpacity()
+    danmakuAreaFraction = subscriptionStore.loadDanmakuAreaFraction()
+
+    subscriptionStore.loadSimpleModeByPlatform().forEach { entry ->
+      simpleModeByPlatform[entry.platform] = entry.enabled
+    }
+  }
+
+  val dockSelectedScreen: Screen
+    get() = when (currentScreen) {
+      Screen.Search -> searchReturnScreen ?: Screen.Home
+      else -> currentScreen
+    }
+
+  fun streamerKey(streamer: Streamer): String = "${streamer.platform.name}:${streamer.roomId}"
+
+  fun isFollowed(streamer: Streamer): Boolean = followedKeySet.contains(streamerKey(streamer))
+
+  fun toggleFollow(streamer: Streamer) {
+    val key = streamerKey(streamer)
+    val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
+    if (index >= 0) {
+      followedStreamers.removeAt(index)
+      if (pinnedFollowedStreamerKeys.remove(key)) {
+        subscriptionStore.savePinnedFollowedStreamerKeys(pinnedFollowedStreamerKeys.toList())
+      }
+    } else {
+      followedStreamers.add(streamer)
+    }
+    subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+  }
+
+  fun isPinned(streamer: Streamer): Boolean = pinnedKeySet.contains(streamerKey(streamer))
+
+  fun togglePinnedFollowedStreamer(streamer: Streamer) {
+    val key = streamerKey(streamer)
+    if (!isFollowed(streamer)) {
+      followedStreamers.add(streamer)
+      subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+    }
+    if (pinnedFollowedStreamerKeys.contains(key)) {
+      pinnedFollowedStreamerKeys.remove(key)
+    } else {
+      pinnedFollowedStreamerKeys.add(key)
+    }
+    subscriptionStore.savePinnedFollowedStreamerKeys(pinnedFollowedStreamerKeys.toList())
+  }
+
+  fun setPinnedFollowedStreamers(keys: List<String>) {
+    val trimmed = keys.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+    pinnedFollowedStreamerKeys.clear()
+    pinnedFollowedStreamerKeys.addAll(trimmed.distinct())
+    subscriptionStore.savePinnedFollowedStreamerKeys(pinnedFollowedStreamerKeys.toList())
+  }
+
+  fun removePinnedFollowedStreamer(key: String) {
+    if (pinnedFollowedStreamerKeys.remove(key)) {
+      subscriptionStore.savePinnedFollowedStreamerKeys(pinnedFollowedStreamerKeys.toList())
+    }
+  }
+
+  fun moveFollowedStreamerToTop(streamer: Streamer) {
+    val key = streamerKey(streamer)
+    val idx = followedStreamers.indexOfFirst { streamerKey(it) == key }
+    if (idx <= 0) return
+    val item = followedStreamers.removeAt(idx)
+    followedStreamers.add(0, item)
+    subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+  }
+
+  fun addSearchHistory(rawKeyword: String) {
+    val trimmed = rawKeyword.trim().take(48)
+    if (trimmed.isEmpty()) return
+    val existingIdx = searchHistory.indexOfFirst { it.equals(trimmed, ignoreCase = true) }
+    if (existingIdx == 0) return
+    if (existingIdx > 0) {
+      searchHistory.removeAt(existingIdx)
+    }
+    searchHistory.add(0, trimmed)
+    while (searchHistory.size > 12) {
+      searchHistory.removeAt(searchHistory.lastIndex)
+    }
+    subscriptionStore.saveSearchHistory(searchHistory.toList())
+  }
+
+  fun removeSearchHistory(keyword: String) {
+    if (searchHistory.remove(keyword)) {
+      subscriptionStore.saveSearchHistory(searchHistory.toList())
+    }
+  }
+
+  fun clearSearchHistory() {
+    if (searchHistory.isEmpty()) return
+    searchHistory.clear()
+    subscriptionStore.saveSearchHistory(emptyList())
+  }
+
+  fun getCatalogSnapshot(cacheKey: String): PlatformCatalogSnapshot? {
+    val snap = catalogSnapshots[cacheKey] ?: return null
+    if (snap.rooms.isEmpty() || snap.savedAtMark.elapsedNow().inWholeMinutes >= 6L) {
+      catalogSnapshots.remove(cacheKey)
+      return null
+    }
+    return snap
+  }
+
+  fun saveCatalogSnapshot(cacheKey: String, snapshot: PlatformCatalogSnapshot) {
+    if (snapshot.rooms.isEmpty()) return
+    catalogSnapshots[cacheKey] = snapshot
+  }
+
+  fun updateCatalogScrollPosition(cacheKey: String, firstVisibleIndex: Int, firstVisibleOffset: Int) {
+    val existing = catalogSnapshots[cacheKey] ?: return
+    catalogSnapshots[cacheKey] = existing.copy(
+      firstVisibleIndex = firstVisibleIndex,
+      firstVisibleOffset = firstVisibleOffset,
+    )
+  }
+
+  fun updateLandscapeDanmakuFontScale(value: Float) {
+    landscapeDanmakuFontScale = value.coerceIn(0.85f, 2.0f)
+    subscriptionStore.saveLandscapeDanmakuFontScale(landscapeDanmakuFontScale)
+  }
+
+  fun updateDanmakuFontScale(value: Float) {
+    danmakuFontScale = value.coerceIn(0.85f, 1.3f)
+    subscriptionStore.saveDanmakuFontScale(danmakuFontScale)
+  }
+
+  fun updateDanmakuOpacity(value: Float) {
+    danmakuOpacity = value.coerceIn(0.35f, 1.0f)
+    subscriptionStore.saveDanmakuOpacity(danmakuOpacity)
+  }
+
+  fun updateDanmakuAreaFraction(value: Float) {
+    danmakuAreaFraction = value.coerceIn(0.25f, 1.0f)
+    subscriptionStore.saveDanmakuAreaFraction(danmakuAreaFraction)
+  }
+
+  fun updateVideoSharpenMode(mode: VideoSharpenMode) {
+    if (videoSharpenMode == mode) return
+    videoSharpenMode = mode
+    subscriptionStore.saveVideoSharpenMode(mode)
+  }
+
+  fun updatePreferHevc(enabled: Boolean) {
+    if (preferHevc == enabled) return
+    preferHevc = enabled
+    subscriptionStore.savePreferHevc(enabled)
+  }
+
+  fun updateTunneledPlayback(enabled: Boolean) {
+    if (tunneledPlayback == enabled) return
+    tunneledPlayback = enabled
+    subscriptionStore.saveTunneledPlayback(enabled)
+  }
+
+  fun toggleTheme() {
+    themeMode = when (themeMode) {
+      ThemeMode.System -> ThemeMode.Dark
+      ThemeMode.Dark -> ThemeMode.Light
+      ThemeMode.Light -> ThemeMode.System
+    }
+    subscriptionStore.saveThemeMode(themeMode)
+  }
+
+  fun toggleDayNight() {
+    themeMode = when (themeMode) {
+      ThemeMode.Dark -> ThemeMode.Light
+      ThemeMode.Light, ThemeMode.System -> ThemeMode.Dark
+    }
+    subscriptionStore.saveThemeMode(themeMode)
+  }
+
+  fun updateUiFormFactorMode(mode: UiFormFactorMode) {
+    uiFormFactorMode = mode
+    subscriptionStore.saveUiFormFactorMode(mode)
+  }
+
+  fun cycleUiFormFactorMode() {
+    val next = when (uiFormFactorMode) {
+      UiFormFactorMode.Auto -> UiFormFactorMode.Tv
+      UiFormFactorMode.Tv -> UiFormFactorMode.Mobile
+      UiFormFactorMode.Mobile -> UiFormFactorMode.Auto
+    }
+    updateUiFormFactorMode(next)
+  }
+
+  fun isSimpleMode(platform: Platform): Boolean = simpleModeByPlatform[platform] ?: false
+
+  val simpleModeForSelectedPlatform: Boolean
+    get() = isSimpleMode(selectedPlatform)
+
+  fun toggleSimpleModeForSelectedPlatform() {
+    val p = selectedPlatform
+    val next = !(simpleModeByPlatform[p] ?: false)
+    simpleModeByPlatform[p] = next
+    val entries = simpleModeByPlatform.entries.map { (platform, enabled) -> SimpleModeEntry(platform = platform, enabled = enabled) }
+    subscriptionStore.saveSimpleModeByPlatform(entries)
+  }
+
+  suspend fun refreshFollowedLiveStatus() {
+    val snapshot = followedStreamers.toList()
+    if (snapshot.isEmpty()) return
+    val gate = Semaphore(permits = 6)
+    var anyChanged = false
+    coroutineScope {
+      snapshot.map { streamer ->
+        async(Dispatchers.Default) {
+          gate.withPermit {
+            val live = runCatching { repo.fetchLiveStatus(streamer) }.getOrNull() ?: return@withPermit
+            val key = streamerKey(streamer)
+            withContext(Dispatchers.Main.immediate) {
+              val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
+              if (index >= 0) {
+                val current = followedStreamers[index]
+                if (current.isLive != live) {
+                  followedStreamers[index] = current.copy(isLive = live)
+                  anyChanged = true
+                }
+              }
+            }
+          }
+        }
+      }.awaitAll()
+    }
+    if (anyChanged) {
+      subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+    }
+  }
+
+  /**
+   * Streams followed-streamer updates in-place as each network call completes without ever calling `clear()`,
+   * preserving LazyVerticalGrid scroll offsets and Android TV D-pad focus!
+   */
+  suspend fun refreshFollowedStreamerCards() {
+    val snapshot = followedStreamers.toList()
+    if (snapshot.isEmpty()) return
+    val gate = Semaphore(permits = 6)
+    var anyChanged = false
+    coroutineScope {
+      snapshot.map { s ->
+        async(Dispatchers.Default) {
+          gate.withPermit {
+            val fresh = runCatching { repo.fetchFollowedStreamerSnapshot(s) }
+              .getOrNull()
+              ?.copy(platform = s.platform, roomId = s.roomId)
+              ?: return@withPermit
+            val key = streamerKey(s)
+            withContext(Dispatchers.Main.immediate) {
+              val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
+              if (index >= 0 && followedStreamers[index] != fresh) {
+                followedStreamers[index] = fresh
+                anyChanged = true
+              }
+            }
+          }
+        }
+      }.awaitAll()
+    }
+    if (anyChanged) {
+      subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+    }
+  }
+
+  fun moveFollowedStreamer(fromIndex: Int, toIndex: Int) {
+    if (fromIndex == toIndex) return
+    if (fromIndex !in 0 until followedStreamers.size) return
+    if (toIndex !in 0 until followedStreamers.size) return
+
+    val item = followedStreamers.removeAt(fromIndex)
+    followedStreamers.add(index = toIndex, element = item)
+    subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+  }
+
+  private fun partitionKey(p: SubscribedPartition): String = "${p.platform?.name ?: "any"}:${p.id}"
+
+  fun isPartitionSubscribed(p: SubscribedPartition): Boolean =
+    subscribedPartitionKeySet.contains(partitionKey(p))
+
+  fun togglePartition(p: SubscribedPartition) {
+    val key = partitionKey(p)
+    val index = subscribedPartitions.indexOfFirst { partitionKey(it) == key }
+    if (index >= 0) {
+      subscribedPartitions.removeAt(index)
+    } else {
+      subscribedPartitions.add(p)
+    }
+    subscriptionStore.saveSubscribedPartitions(subscribedPartitions.toList())
+  }
+
+  private fun normalizeDanmuBlockKeywords(keywords: List<String>): List<String> {
+    val seen = HashSet<String>()
+    val out = ArrayList<String>()
+    for (raw in keywords) {
+      val trimmed = raw.trim()
+      if (trimmed.isEmpty()) continue
+      val normalized = trimmed.take(40)
+      val key = normalized.lowercase()
+      if (!seen.add(key)) continue
+      out.add(normalized)
+      if (out.size >= 40) break
+    }
+    return out
+  }
+
+  fun setDanmuBlockKeywords(keywords: List<String>) {
+    val next = normalizeDanmuBlockKeywords(keywords)
+    danmuBlockKeywords.clear()
+    danmuBlockKeywords.addAll(next)
+    subscriptionStore.saveDanmuBlockKeywords(next)
+  }
+
+  fun mergeDanmuBlockKeywords(keywords: List<String>): Int {
+    val existing = danmuBlockKeywords.mapTo(HashSet()) { it.lowercase() }
+    val merged = danmuBlockKeywords.toMutableList()
+    var added = 0
+    for (raw in keywords) {
+      val trimmed = raw.trim()
+      if (trimmed.isEmpty()) continue
+      val normalized = trimmed.take(40)
+      val key = normalized.lowercase()
+      if (!existing.add(key)) continue
+      merged.add(normalized)
+      added += 1
+      if (merged.size >= 40) break
+    }
+    if (added > 0) setDanmuBlockKeywords(merged)
+    return added
+  }
+
+  fun mergeFollowedStreamers(incoming: List<Streamer>): Int {
+    if (incoming.isEmpty()) return 0
+    val existing = followedStreamers.asSequence().map { streamerKey(it) }.toHashSet()
+    val added = incoming.filter { existing.add(streamerKey(it)) }
+    if (added.isEmpty()) return 0
+    followedStreamers.addAll(added)
+    subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+    return added.size
+  }
+
+  fun mergeSubscribedPartitions(incoming: List<SubscribedPartition>): Int {
+    if (incoming.isEmpty()) return 0
+    val existing = subscribedPartitions.asSequence().map { partitionKey(it) }.toHashSet()
+    val added = incoming.filter { existing.add(partitionKey(it)) }
+    if (added.isEmpty()) return 0
+    subscribedPartitions.addAll(added)
+    subscriptionStore.saveSubscribedPartitions(subscribedPartitions.toList())
+    return added.size
+  }
+
+  fun openHome() {
+    platformSwitchLoading = false
+    playerFullscreen = false
+    currentStreamer = null
+    currentScreen = Screen.Home
+  }
+
+  fun selectPlatform(platform: Platform) {
+    if (currentScreen == Screen.Platform && selectedPlatform == platform) {
+      platformSwitchLoading = false
+      return
+    }
+    selectedPlatform = platform
+    currentPartition = null
+    playerFullscreen = false
+    currentStreamer = null
+    if (currentScreen == Screen.Search) {
+      platformSwitchLoading = false
+      return
+    }
+    val hasWarmCache = getCatalogSnapshot("catalog:${platform.name}") != null
+    platformSwitchLoading = !hasWarmCache
+    currentScreen = Screen.Platform
+  }
+
+  fun openPlayer(
+    streamer: Streamer,
+    partition: SubscribedPartition? = null,
+    playlist: List<Streamer> = emptyList(),
+  ) {
+    if (currentScreen != Screen.Player) {
+      playerReturnScreen = currentScreen
+    }
+    lastFocusedStreamerKey = streamerKey(streamer)
+    currentStreamer = streamer
+    currentPartition = partition ?: currentPartition
+    if (playlist.isNotEmpty()) {
+      val live = playlist.filter { it.isLive }
+      val key = streamerKey(streamer)
+      playerPlaylist = when {
+        live.isEmpty() -> listOf(streamer)
+        live.any { streamerKey(it) == key } -> live
+        else -> listOf(streamer) + live
+      }
+    } else {
+      playerPlaylist = listOf(streamer)
+    }
+    currentScreen = Screen.Player
+    playerFullscreen = false
+  }
+
+  fun switchChannelInPlayer(streamer: Streamer) {
+    lastFocusedStreamerKey = streamerKey(streamer)
+    currentStreamer = streamer
+  }
+
+  fun openSearch() {
+    if (currentScreen != Screen.Search) {
+      searchReturnScreen = if (currentScreen == Screen.Player) (playerReturnScreen ?: Screen.Home) else currentScreen
+    }
+    currentScreen = Screen.Search
+  }
+
+  fun openSync() {
+    currentScreen = Screen.Sync
+  }
+
+  fun back() {
+    when (currentScreen) {
+      Screen.Home -> Unit
+      Screen.Platform -> {
+        platformSwitchLoading = false
+        currentScreen = Screen.Home
+      }
+      Screen.Player -> {
+        currentScreen = playerReturnScreen ?: Screen.Home
+        playerReturnScreen = null
+        currentStreamer = null
+        playerFullscreen = false
+        platformSwitchLoading = false
+      }
+      Screen.Search -> {
+        currentScreen = searchReturnScreen ?: Screen.Home
+        searchReturnScreen = null
+      }
+      Screen.Sync -> currentScreen = Screen.Home
+    }
+  }
+}
+
+enum class ThemeMode { System, Light, Dark }
+
+enum class Screen { Home, Platform, Player, Search, Sync }
+
+@Composable
+fun rememberAppState(
+  repo: CatTvRepository = FakeCatTvRepository(),
+  subscriptionStore: SubscriptionStore = InMemorySubscriptionStore,
+): AppState {
+  return remember(repo, subscriptionStore) { AppState(repo = repo, subscriptionStore = subscriptionStore) }
+}

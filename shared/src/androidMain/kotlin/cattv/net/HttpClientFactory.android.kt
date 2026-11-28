@@ -1,0 +1,127 @@
+package cattv.net
+
+import cattv.util.AppLog
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.plugins.defaultRequest
+import io.ktor.client.plugins.logging.LogLevel
+import io.ktor.client.plugins.logging.Logger
+import io.ktor.client.plugins.logging.Logging
+import io.ktor.http.HttpHeaders
+import io.ktor.http.headers
+import io.ktor.serialization.kotlinx.json.json
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.Json
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.OkHttpClient
+
+/**
+ * Process-wide shared OkHttp connection pool & thread dispatcher.
+ * Deriving specialized clients via [OkHttpClient.newBuilder] reuses TCP/TLS sockets, DNS cache, and worker threads
+ * instead of spawning 6+ separate OkHttp pools on memory-constrained Android TV boxes.
+ */
+internal object SharedOkHttp {
+  val baseClient: OkHttpClient by lazy {
+    val dispatcher = Dispatcher().apply {
+      maxRequests = 48
+      maxRequestsPerHost = 12
+    }
+    OkHttpClient.Builder()
+      .dispatcher(dispatcher)
+      .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
+      .retryOnConnectionFailure(true)
+      .connectTimeout(8, TimeUnit.SECONDS)
+      .readTimeout(12, TimeUnit.SECONDS)
+      .writeTimeout(10, TimeUnit.SECONDS)
+      .build()
+  }
+
+  val imageClient: OkHttpClient by lazy {
+    baseClient.newBuilder()
+      .connectTimeout(7, TimeUnit.SECONDS)
+      .readTimeout(10, TimeUnit.SECONDS)
+      .build()
+  }
+
+  val wsClient: OkHttpClient by lazy {
+    baseClient.newBuilder()
+      .connectTimeout(10, TimeUnit.SECONDS)
+      .readTimeout(0, TimeUnit.MILLISECONDS)
+      .writeTimeout(10, TimeUnit.SECONDS)
+      .build()
+  }
+
+  val flvStreamClient: OkHttpClient by lazy {
+    baseClient.newBuilder()
+      .connectTimeout(4_500, TimeUnit.MILLISECONDS)
+      // Fast 2.8s read timeout detects silent upstream CDN stalls ("假死") while ExoPlayer still holds ~3-4s local buffer,
+      // allowing SeamlessFlvRelayDataSource to hot-splice onto a healthy CDN before the user sees a buffering spinner.
+      .readTimeout(2_800, TimeUnit.MILLISECONDS)
+      .writeTimeout(5, TimeUnit.SECONDS)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .build()
+  }
+
+  val hlsStreamClient: OkHttpClient by lazy {
+    baseClient.newBuilder()
+      .connectTimeout(5, TimeUnit.SECONDS)
+      .readTimeout(8, TimeUnit.SECONDS)
+      .writeTimeout(5, TimeUnit.SECONDS)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .build()
+  }
+
+  val directNoProxyClient: OkHttpClient by lazy {
+    baseClient.newBuilder()
+      .connectTimeout(10, TimeUnit.SECONDS)
+      .readTimeout(15, TimeUnit.SECONDS)
+      .callTimeout(20, TimeUnit.SECONDS)
+      .proxy(Proxy.NO_PROXY)
+      .build()
+  }
+}
+
+actual fun createHttpClient(): HttpClient {
+  return HttpClient(OkHttp) {
+    engine {
+      preconfigured = SharedOkHttp.baseClient
+    }
+    install(HttpTimeout) {
+      requestTimeoutMillis = 12_000
+      connectTimeoutMillis = 8_000
+      socketTimeoutMillis = 12_000
+    }
+    install(Logging) {
+      logger = object : Logger {
+        override fun log(message: String) {
+          AppLog.d("CatTV-HTTP", message)
+        }
+      }
+      // Avoid dumping full response/request headers on every live list poll, which stalls low-end TV flash storage.
+      level = LogLevel.INFO
+    }
+    install(ContentNegotiation) {
+      json(
+        Json {
+          ignoreUnknownKeys = true
+          isLenient = true
+        },
+      )
+    }
+    defaultRequest {
+      headers {
+        append(HttpHeaders.AcceptLanguage, "zh-CN,zh;q=0.9")
+        append(
+          HttpHeaders.UserAgent,
+          "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        )
+      }
+    }
+  }
+}

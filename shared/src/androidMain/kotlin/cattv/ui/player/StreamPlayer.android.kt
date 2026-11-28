@@ -1,0 +1,835 @@
+package cattv.ui.player
+
+import android.content.Context
+import android.content.ContextWrapper
+import android.graphics.Color as AndroidColor
+import android.net.Uri
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.SurfaceView
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.annotation.OptIn
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoFrameProcessingException
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultAllocator
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorsFactory
+import coil.Coil
+import cattv.net.CdnHealthTracker
+import cattv.net.SharedOkHttp
+import cattv.ui.system.DeviceMediaCapabilities
+import cattv.ui.system.isLowSpecAndroidDevice
+import cattv.util.AppLog
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import okhttp3.Call
+
+private tailrec fun Context.findLifecycleOwner(): LifecycleOwner? = when (this) {
+  is LifecycleOwner -> this
+  is ContextWrapper -> baseContext.findLifecycleOwner()
+  else -> null
+}
+
+@OptIn(UnstableApi::class)
+private class ByteCounterTransferListener : TransferListener {
+  val totalBytes = AtomicLong(0L)
+  private val initTimes = ConcurrentHashMap<DataSpec, Long>()
+
+  fun reset() {
+    totalBytes.set(0L)
+    initTimes.clear()
+  }
+
+  override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+    if (isNetwork) {
+      initTimes[dataSpec] = SystemClock.elapsedRealtime()
+    }
+  }
+
+  override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+    if (isNetwork) {
+      val startedAt = initTimes.remove(dataSpec)
+      if (startedAt != null) {
+        val ttfb = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L)
+        CdnHealthTracker.recordSuccess(dataSpec.uri.toString(), ttfb)
+      }
+    }
+  }
+
+  override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+    if (bytesTransferred > 0) {
+      totalBytes.addAndGet(bytesTransferred.toLong())
+    }
+  }
+
+  override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+    initTimes.remove(dataSpec)
+  }
+}
+
+private class MutablePlaybackStatsHolder {
+  @Volatile var stats: StreamPlaybackStats = StreamPlaybackStats()
+  @Volatile var containerDeclaredFps: Int = 0
+}
+
+/**
+ * Ultra-lean zero-copy video host containing ONLY a single bare [SurfaceView].
+ * Avoids inflating Media3 [androidx.media3.ui.PlayerView]'s SubtitleView, ImageView, shutter, and controller overlays,
+ * ensuring the TV SoC's Hardware Composer (HWC) promotes decoded VPU buffers directly to the hardware video plane at full 60fps.
+ */
+private class LeanVideoSurfaceContainer(context: Context) : FrameLayout(context) {
+  var boundPlayer: Player? = null
+  val surfaceView = SurfaceView(context).apply {
+    isFocusable = false
+    isFocusableInTouchMode = false
+  }
+
+  var videoAspectRatio: Float = 0f
+    set(value) {
+      if (kotlin.math.abs(field - value) > 0.001f) {
+        field = value
+        requestLayout()
+      }
+    }
+
+  var scaleMode: VideoScaleMode = VideoScaleMode.Fit
+    set(value) {
+      if (field != value) {
+        field = value
+        requestLayout()
+      }
+    }
+
+  init {
+    setBackgroundColor(AndroidColor.BLACK)
+    clipChildren = true
+    isFocusable = false
+    isFocusableInTouchMode = false
+    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+    keepScreenOn = true
+    addView(
+      surfaceView,
+      LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
+    )
+  }
+
+  override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    val parentW = measuredWidth
+    val parentH = measuredHeight
+    if (parentW <= 0 || parentH <= 0) return
+
+    val aspect = videoAspectRatio
+    if (aspect <= 0f || scaleMode == VideoScaleMode.Stretch) {
+      surfaceView.measure(
+        MeasureSpec.makeMeasureSpec(parentW, MeasureSpec.EXACTLY),
+        MeasureSpec.makeMeasureSpec(parentH, MeasureSpec.EXACTLY),
+      )
+      return
+    }
+
+    val boxAspect = parentW.toFloat() / parentH.toFloat()
+    val deformation = aspect / boxAspect - 1f
+    if (kotlin.math.abs(deformation) <= 0.01f) {
+      surfaceView.measure(
+        MeasureSpec.makeMeasureSpec(parentW, MeasureSpec.EXACTLY),
+        MeasureSpec.makeMeasureSpec(parentH, MeasureSpec.EXACTLY),
+      )
+      return
+    }
+
+    var targetW = parentW
+    var targetH = parentH
+    when (scaleMode) {
+      VideoScaleMode.Fit -> {
+        if (deformation > 0f) {
+          targetH = (parentW / aspect).roundToInt().coerceAtLeast(1)
+        } else {
+          targetW = (parentH * aspect).roundToInt().coerceAtLeast(1)
+        }
+      }
+      VideoScaleMode.CropZoom -> {
+        if (deformation > 0f) {
+          targetW = (parentH * aspect).roundToInt().coerceAtLeast(1)
+        } else {
+          targetH = (parentW / aspect).roundToInt().coerceAtLeast(1)
+        }
+      }
+      VideoScaleMode.Stretch -> Unit
+    }
+
+    surfaceView.measure(
+      MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY),
+      MeasureSpec.makeMeasureSpec(targetH, MeasureSpec.EXACTLY),
+    )
+  }
+}
+
+private fun buildStreamHeaders(url: String): Map<String, String> = buildMap {
+  put(
+    "User-Agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+  )
+  val u = url.lowercase()
+  when {
+    "huya" in u -> put("Referer", "https://www.huya.com/")
+    "bilibili" in u || "bilivideo" in u -> put("Referer", "https://live.bilibili.com/")
+    "douyin" in u || "amemv" in u || "bytefcdn" in u -> put("Referer", "https://live.douyin.com/")
+    "douyu" in u -> put("Referer", "https://www.douyu.com/")
+  }
+}
+
+private fun isHlsManifestUrl(url: String): Boolean {
+  val path = url.substringBefore('?').substringBefore('#').lowercase()
+  return path.endsWith(".m3u8") || ".m3u8" in url.lowercase()
+}
+
+private fun formatCodecShortName(sampleMimeType: String?, codecs: String?): String {
+  val m = sampleMimeType?.lowercase().orEmpty()
+  val c = codecs?.lowercase().orEmpty()
+  return when {
+    "av01" in m || "av01" in c -> "AV1"
+    "hevc" in m || "hvc" in c || "hev" in c -> "HEVC"
+    "avc" in m || "avc" in c -> "AVC"
+    "vp9" in m -> "VP9"
+    else -> ""
+  }
+}
+
+private fun normalizeMeasuredFps(rawFps: Int): Int = when (rawFps) {
+  in 57..63 -> 60
+  in 48..52 -> 50
+  in 28..32 -> 30
+  in 23..26 -> 24
+  else -> rawFps
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+actual fun StreamPlayer(
+  url: String,
+  fullscreen: Boolean,
+  liveMode: Boolean,
+  scaleMode: VideoScaleMode,
+  sharpenMode: VideoSharpenMode,
+  tunneledPlayback: Boolean,
+  reloadNonce: Int,
+  codecResetGeneration: Int,
+  proactiveRenewIntervalMs: Long,
+  refreshStreamUrl: (suspend (rotateLine: Boolean) -> String?)?,
+  onBufferingChanged: (Boolean) -> Unit,
+  onVideoAspectRatioChanged: (Float?) -> Unit,
+  onPlaybackStatsChanged: (StreamPlaybackStats) -> Unit,
+  onSharpenAutoDisabled: () -> Unit,
+  onStallDetected: (String) -> Unit,
+  onHealthyPlayback: () -> Unit,
+  onError: (String) -> Unit,
+  modifier: Modifier,
+) {
+  val context = LocalContext.current
+  val isLowSpec = remember(context) { isLowSpecAndroidDevice(context) }
+  var measuredAspect by remember { mutableFloatStateOf(16f / 9f) }
+  var casFallbackDisabled by remember { mutableStateOf(false) }
+  var tunnelFallbackDisabled by remember { mutableStateOf(false) }
+
+  // Reset GPU fallback flag if user explicitly turns enhancement Off and back On later.
+  LaunchedEffect(sharpenMode) {
+    if (sharpenMode == VideoSharpenMode.Off) {
+      casFallbackDisabled = false
+    }
+  }
+  LaunchedEffect(tunneledPlayback) {
+    if (!tunneledPlayback) {
+      tunnelFallbackDisabled = false
+    }
+  }
+
+  val effectiveSharpenMode = if (casFallbackDisabled) VideoSharpenMode.Off else sharpenMode
+  val sharpenPipelineActive = effectiveSharpenMode != VideoSharpenMode.Off
+  // Hardware Tunneled Playback (FLAG_HW_AV_SYNC) bypasses GL VideoEffects, so only engage when pure zero-copy (`Off`) is active.
+  val tunneledPipelineActive = tunneledPlayback &&
+    !sharpenPipelineActive &&
+    !tunnelFallbackDisabled &&
+    DeviceMediaCapabilities.supportsTunneledPlayback
+
+  val casEffect = remember {
+    CasSharpenGlEffect(effectiveSharpenMode.shaderModeId, effectiveSharpenMode.sharpness)
+  }
+  casEffect.modeId = effectiveSharpenMode.shaderModeId
+  casEffect.sharpness = effectiveSharpenMode.sharpness
+
+  val byteCounter = remember { ByteCounterTransferListener() }
+  val statsHolder = remember { MutablePlaybackStatsHolder() }
+
+  val currentUrl by rememberUpdatedState(url)
+  val liveModeLatest by rememberUpdatedState(liveMode)
+  val sharpenActiveLatest by rememberUpdatedState(sharpenPipelineActive)
+  val tunneledActiveLatest by rememberUpdatedState(tunneledPipelineActive)
+  val refreshUrlLatest by rememberUpdatedState(refreshStreamUrl)
+  val onBufferingUpdated by rememberUpdatedState(onBufferingChanged)
+  val onAspectUpdated by rememberUpdatedState(onVideoAspectRatioChanged)
+  val onStatsUpdated by rememberUpdatedState(onPlaybackStatsChanged)
+  val onSharpenAutoDisabledUpdated by rememberUpdatedState(onSharpenAutoDisabled)
+  val onStallUpdated by rememberUpdatedState(onStallDetected)
+  val onHealthyUpdated by rememberUpdatedState(onHealthyPlayback)
+  val onErrorUpdated by rememberUpdatedState(onError)
+
+  // On budget <=2GB RAM TV boxes, release idle grid cover bitmaps from RAM (kept on disk cache) so VPU graphic buffers never starve.
+  LaunchedEffect(isLowSpec, fullscreen) {
+    if (isLowSpec && fullscreen) {
+      runCatching { Coil.imageLoader(context).memoryCache?.clear() }
+    }
+  }
+
+  // Only recreate ExoPlayer when codecResetGeneration changes, OR when switching between zero-copy <-> GPU enhance <-> hardware tunnel.
+  // Toggling between `去色带` <-> `标准锐化` <-> `FSR超分` updates shader uniforms on the very next frame with zero reconnect!
+  val player = remember(context, codecResetGeneration, sharpenPipelineActive, tunneledPipelineActive) {
+    val targetBufferBytes = if (isLowSpec) 12 * 1024 * 1024 else 28 * 1024 * 1024
+    val maxBufferMs = if (isLowSpec) 12_000 else 16_000
+
+    val loadControl = DefaultLoadControl.Builder()
+      .setAllocator(DefaultAllocator(/* trimOnReset = */ true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
+      .setBufferDurationsMs(
+        /* minBufferMs = */ 4_000,
+        /* maxBufferMs = */ maxBufferMs,
+        /* bufferForPlaybackMs = */ 1_000,
+        /* bufferForPlaybackAfterRebufferMs = */ 1_800,
+      )
+      .setTargetBufferBytes(targetBufferBytes)
+      .setPrioritizeTimeOverSizeThresholds(true)
+      .setBackBuffer(/* backBufferDurationMs = */ 0, /* retainBackBufferFromKeyframe = */ false)
+      .build()
+
+    // Force asynchronous MediaCodec queueing even on Android 8/9/10 TV boxes to eliminate blocking Binder IPC calls
+    // and maximize sustained 60fps hardware decoding throughput.
+    val renderersFactory = DefaultRenderersFactory(context)
+      .setEnableDecoderFallback(true)
+      .forceEnableMediaCodecAsynchronousQueueing()
+
+    val trackSelector = DefaultTrackSelector(context).apply {
+      if (tunneledPipelineActive) {
+        parameters = buildUponParameters()
+          .setTunnelingEnabled(true)
+          .build()
+      }
+    }
+
+    ExoPlayer.Builder(context)
+      .setRenderersFactory(renderersFactory)
+      .setTrackSelector(trackSelector)
+      .setLoadControl(loadControl)
+      .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
+      .build()
+      .apply {
+        if (sharpenPipelineActive) {
+          runCatching {
+            setVideoEffects(listOf(casEffect))
+            AppLog.i("CatTV-Player", "enabled single-pass GPU enhance pipeline mode=$effectiveSharpenMode")
+          }.onFailure { err ->
+            AppLog.w("CatTV-Player", "failed to enable GPU enhance, falling back to zero-copy 60fps: ${err.message}")
+            casFallbackDisabled = true
+          }
+        } else if (tunneledPipelineActive) {
+          AppLog.i("CatTV-Player", "enabled hardware tunneled playback (FLAG_HW_AV_SYNC)")
+        }
+        playWhenReady = true
+      }
+  }
+
+  LaunchedEffect(player, url, liveMode, reloadNonce) {
+    onBufferingUpdated(true)
+    byteCounter.reset()
+    statsHolder.containerDeclaredFps = 0
+    statsHolder.stats = StreamPlaybackStats(tunneled = tunneledPipelineActive)
+    onStatsUpdated(statsHolder.stats)
+
+    val headers = buildStreamHeaders(url)
+    val useSeamlessFlvRelay = liveMode && refreshUrlLatest != null && isLiveHttpFlvUrl(url)
+
+    val mediaSource = if (useSeamlessFlvRelay) {
+      val relayFactory = DataSource.Factory {
+        SeamlessFlvRelayDataSource(
+          initialUrl = url,
+          requestHeaders = headers,
+          proactiveRenewIntervalMs = proactiveRenewIntervalMs,
+          refreshStreamUrl = { rotateLine -> refreshUrlLatest?.invoke(rotateLine) },
+        ).apply {
+          addTransferListener(byteCounter)
+        }
+      }
+      ProgressiveMediaSource.Factory(relayFactory, HevcFlvExtractor.FACTORY)
+        .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(0))
+        .createMediaSource(MediaItem.fromUri(Uri.parse(url)))
+    } else {
+      // Reuse SharedOkHttp persistent HTTP/2 + TLS connection pool for HLS segments and direct streams.
+      val okHttpFactory = OkHttpDataSource.Factory(SharedOkHttp.hlsStreamClient as Call.Factory)
+        .setTransferListener(byteCounter)
+        .setDefaultRequestProperties(headers)
+
+      val mediaItem = MediaItem.Builder()
+        .setUri(Uri.parse(url))
+        .setLiveConfiguration(
+          MediaItem.LiveConfiguration.Builder()
+            // 4.8s live target offset gives 20-25Mbps 60fps HLS streams (e.g. Douyin esports) a full 1.5-segment cushion
+            // so playback stays locked at steady 1.00x without dipping below 1s before the next 3s segment arrives.
+            .setTargetOffsetMs(if (liveMode) 4_800 else 0)
+            .setMinPlaybackSpeed(if (liveMode && !tunneledPipelineActive) 0.97f else 1.0f)
+            .setMaxPlaybackSpeed(if (liveMode && !tunneledPipelineActive) 1.04f else 1.0f)
+            .build(),
+        )
+        .build()
+
+      val errorPolicy = DefaultLoadErrorHandlingPolicy(if (liveMode) 4 else 3)
+      if (isHlsManifestUrl(url)) {
+        HlsMediaSource.Factory(okHttpFactory)
+          .setAllowChunklessPreparation(true)
+          .setLoadErrorHandlingPolicy(errorPolicy)
+          .createMediaSource(mediaItem)
+      } else {
+        val defaultExtractors = DefaultExtractorsFactory()
+        val hevcAwareExtractors = ExtractorsFactory {
+          arrayOf<Extractor>(HevcFlvExtractor()) + defaultExtractors.createExtractors()
+        }
+        DefaultMediaSourceFactory(context, hevcAwareExtractors)
+          .setDataSourceFactory(okHttpFactory)
+          .setLoadErrorHandlingPolicy(errorPolicy)
+          .createMediaSource(mediaItem)
+      }
+    }
+
+    player.setMediaSource(mediaSource)
+    player.playWhenReady = true
+    player.prepare()
+  }
+
+  // Smooth Micro-Speed Live Buffer Control for HTTP-FLV / progressive live streams:
+  // (HLS streams already use ExoPlayer's LiveConfiguration DefaultLivePlaybackSpeedControl; avoiding double control prevents oscillation!)
+  // Keeps speed strictly 1.00x during healthy 1.8s-4.5s buffer (locking 1:1 60fps cadence),
+  // gently slows to 0.97x when buffer < 1.2s to prevent rebuffer stalls, and speeds to 1.04x when buffer > 4.8s to eliminate latency drift.
+  LaunchedEffect(player, url, liveMode, tunneledPipelineActive, reloadNonce) {
+    val isHls = isHlsManifestUrl(url)
+    if (!liveMode || tunneledPipelineActive || isHls) {
+      runCatching {
+        if (player.playbackParameters.speed != 1.0f) {
+          player.playbackParameters = PlaybackParameters(1.0f)
+        }
+      }
+      return@LaunchedEffect
+    }
+    var currentSpeed = 1.0f
+    while (isActive) {
+      delay(1_200L)
+      if (player.playbackState != Player.STATE_READY || !player.playWhenReady) {
+        if (currentSpeed != 1.0f) {
+          currentSpeed = 1.0f
+          runCatching { player.playbackParameters = PlaybackParameters(1.0f) }
+        }
+        continue
+      }
+      val bufferedMs = player.totalBufferedDuration.coerceAtLeast(0L)
+      val targetSpeed = when {
+        bufferedMs < 1_200L -> 0.97f
+        bufferedMs > 4_800L -> 1.04f
+        currentSpeed < 1.0f && bufferedMs < 2_200L -> 0.97f
+        currentSpeed > 1.0f && bufferedMs > 3_100L -> 1.04f
+        else -> 1.0f
+      }
+      if (targetSpeed != currentSpeed) {
+        currentSpeed = targetSpeed
+        runCatching { player.playbackParameters = PlaybackParameters(targetSpeed) }
+        AppLog.d("CatTV-Player", "adaptive live speed=$targetSpeed bufferedMs=$bufferedMs")
+      }
+    }
+  }
+
+  // Live Stream Anti-Freeze Watchdog + Rolling 6s Bitrate Meter + Real Rendered FPS Meter + 60fps Drop-Frame Guard
+  LaunchedEffect(player, url, reloadNonce, liveMode) {
+    if (!liveMode) return@LaunchedEffect
+    var bufferingTicks = 0
+    var frozenReadyTicks = 0
+    var healthyReadyTicks = 0
+    var consecutiveDropTicks = 0
+    var telemetryLogTicks = 0
+    var lastPosition = Long.MIN_VALUE
+    var lastRenderedFrames = -1
+    var lastDroppedFrames = -1
+    var lastTickElapsedMs = SystemClock.elapsedRealtime()
+
+    // 4-slot sliding window (6 seconds @ 2s/tick) smooths both HTTP-FLV steady streams and HLS burst segments.
+    val histBytes = LongArray(4)
+    val histTimes = LongArray(4)
+    var histWrite = 0
+    var histCount = 0
+    val initNow = SystemClock.elapsedRealtime()
+    val initBytes = byteCounter.totalBytes.get()
+    histBytes[0] = initBytes
+    histTimes[0] = initNow
+    histWrite = 1
+    histCount = 1
+
+    while (isActive) {
+      delay(2_000L)
+
+      val nowMs = SystemClock.elapsedRealtime()
+      val tickDtMs = (nowMs - lastTickElapsedMs).coerceAtLeast(1L)
+      lastTickElapsedMs = nowMs
+
+      val curBytes = byteCounter.totalBytes.get()
+      val oldestIdx = if (histCount < histBytes.size) 0 else histWrite
+      val dtMs = (nowMs - histTimes[oldestIdx]).coerceAtLeast(1L)
+      val dBytes = (curBytes - histBytes[oldestIdx]).coerceAtLeast(0L)
+      histBytes[histWrite] = curBytes
+      histTimes[histWrite] = nowMs
+      histWrite = (histWrite + 1) % histBytes.size
+      if (histCount < histBytes.size) histCount += 1
+
+      var statsChanged = false
+      var nextStats = statsHolder.stats
+
+      if (dtMs >= 1_500L && dBytes > 0L) {
+        val measuredKbps = ((dBytes * 8L) / dtMs).toInt().coerceIn(0, 200_000)
+        if (kotlin.math.abs(nextStats.bitrateKbps - measuredKbps) >= 60 || nextStats.bitrateKbps == 0) {
+          nextStats = nextStats.copy(bitrateKbps = measuredKbps)
+          statsChanged = true
+        }
+      }
+
+      val state = player.playbackState
+      val wantsPlay = player.playWhenReady
+
+      if (!wantsPlay) {
+        bufferingTicks = 0
+        frozenReadyTicks = 0
+        consecutiveDropTicks = 0
+        if (statsChanged) {
+          statsHolder.stats = nextStats
+          onStatsUpdated(nextStats)
+        }
+        continue
+      }
+
+      when (state) {
+        Player.STATE_BUFFERING -> {
+          frozenReadyTicks = 0
+          healthyReadyTicks = 0
+          consecutiveDropTicks = 0
+          bufferingTicks += 1
+          if (bufferingTicks >= 5) {
+            bufferingTicks = 0
+            CdnHealthTracker.recordFailure(currentUrl, isStallTimeout = true)
+            AppLog.w("CatTV-Player", "watchdog: buffering stalled >10s, requesting stream self-heal url=$currentUrl")
+            onStallUpdated("buffering_timeout")
+          }
+        }
+
+        Player.STATE_READY -> {
+          bufferingTicks = 0
+          val pos = player.currentPosition
+          val hasVideoTrack = player.videoFormat != null
+          val counters = player.videoDecoderCounters
+          val renderedFrames = counters?.renderedOutputBufferCount ?: -1
+          val droppedFrames = counters?.droppedBufferCount ?: -1
+
+          // Measure live rendered FPS directly from hardware decoder output counters (works on HTTP-FLV streams that omit container FPS!).
+          if (hasVideoTrack && lastRenderedFrames >= 0 && renderedFrames > lastRenderedFrames && tickDtMs >= 1_500L) {
+            val rawFps = (((renderedFrames - lastRenderedFrames) * 1000.0) / tickDtMs).roundToInt().coerceIn(1, 144)
+            val displayFps = normalizeMeasuredFps(rawFps)
+            if (statsHolder.containerDeclaredFps <= 0 || kotlin.math.abs(nextStats.fps - displayFps) >= 5) {
+              if (nextStats.fps != displayFps) {
+                nextStats = nextStats.copy(fps = displayFps)
+                statsChanged = true
+              }
+            }
+          }
+
+          // High-FPS Priority Auto-Guard: if an optional GPU shader ever causes sustained dropped frames (>8fps dropped for 4s),
+          // automatically revert to zero-copy SurfaceView so smooth 60fps playback always wins!
+          if (sharpenActiveLatest && lastDroppedFrames >= 0 && droppedFrames >= lastDroppedFrames) {
+            val droppedDelta = droppedFrames - lastDroppedFrames
+            if (droppedDelta >= 16) {
+              consecutiveDropTicks += 1
+              if (consecutiveDropTicks >= 2) {
+                consecutiveDropTicks = 0
+                AppLog.w(
+                  "CatTV-Player",
+                  "high-FPS guard triggered: dropped=$droppedDelta frames/2s with GPU shader ($effectiveSharpenMode); reverting to zero-copy 60fps",
+                )
+                casFallbackDisabled = true
+                onSharpenAutoDisabledUpdated()
+              }
+            } else {
+              consecutiveDropTicks = 0
+            }
+          } else {
+            consecutiveDropTicks = 0
+          }
+
+          telemetryLogTicks += 1
+          if (telemetryLogTicks % 4 == 0 && renderedFrames >= 0) {
+            val renderedDelta = if (lastRenderedFrames >= 0) (renderedFrames - lastRenderedFrames).coerceAtLeast(0) else 0
+            val droppedDelta = if (lastDroppedFrames >= 0 && droppedFrames >= 0) (droppedFrames - lastDroppedFrames).coerceAtLeast(0) else 0
+            AppLog.i(
+              "CatTV-Player",
+              "telemetry ${nextStats.width}x${nextStats.height} fps=${nextStats.fps} kbps=${nextStats.bitrateKbps} codec=${nextStats.codec} renderedTotal=$renderedFrames(+${renderedDelta}) droppedTotal=$droppedFrames(+${droppedDelta}) bufMs=${player.totalBufferedDuration} sharpen=$effectiveSharpenMode tunneled=$tunneledActiveLatest",
+            )
+          }
+          lastDroppedFrames = droppedFrames
+
+          val posAdvanced = lastPosition == Long.MIN_VALUE || pos != lastPosition
+          val hasCounter = hasVideoTrack && renderedFrames >= 0 && lastRenderedFrames >= 0
+          val videoAdvanced = !hasCounter || renderedFrames != lastRenderedFrames
+          lastPosition = pos
+          lastRenderedFrames = renderedFrames
+
+          val isProgressing = if (hasCounter) videoAdvanced else posAdvanced
+          if (!isProgressing) {
+            healthyReadyTicks = 0
+            frozenReadyTicks += 1
+            if (frozenReadyTicks >= 4) {
+              frozenReadyTicks = 0
+              val reason = if (hasCounter && !videoAdvanced && posAdvanced) "video_decoder_frozen" else "playback_position_frozen"
+              AppLog.w("CatTV-Player", "watchdog: $reason >8s, requesting stream self-heal url=$currentUrl")
+              onStallUpdated(reason)
+            }
+          } else {
+            frozenReadyTicks = 0
+            healthyReadyTicks += 1
+            if (healthyReadyTicks == 5) {
+              onHealthyUpdated()
+            }
+          }
+        }
+
+        else -> {
+          bufferingTicks = 0
+          frozenReadyTicks = 0
+          consecutiveDropTicks = 0
+        }
+      }
+
+      if (statsChanged) {
+        statsHolder.stats = nextStats
+        onStatsUpdated(nextStats)
+      }
+    }
+  }
+
+  DisposableEffect(player) {
+    val listener = object : Player.Listener {
+      override fun onPlaybackStateChanged(playbackState: Int) {
+        when (playbackState) {
+          Player.STATE_BUFFERING -> onBufferingUpdated(true)
+          Player.STATE_READY -> onBufferingUpdated(false)
+          Player.STATE_ENDED -> {
+            onBufferingUpdated(false)
+            if (liveModeLatest) {
+              AppLog.w("CatTV-Player", "live stream hit STATE_ENDED (CDN EOF); triggering self-heal url=$currentUrl")
+              onStallUpdated("live_eof")
+            }
+          }
+          Player.STATE_IDLE -> onBufferingUpdated(false)
+        }
+      }
+
+      override fun onPlayerError(error: PlaybackException) {
+        val activeUrl = currentUrl
+        onBufferingUpdated(false)
+        AppLog.e("CatTV-Player", "ExoPlayer error url=$activeUrl code=${error.errorCodeName}", error)
+
+        // 1. If optional GPU shader fails on an exotic GPU driver, revert immediately to zero-copy 60fps.
+        val isGlEffectError = sharpenActiveLatest && (
+          error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ||
+            generateSequence<Throwable>(error) { it.cause }.any { it is VideoFrameProcessingException }
+          )
+        if (isGlEffectError) {
+          AppLog.w("CatTV-Player", "disabling GPU video enhancement after VideoFrameProcessingException")
+          casFallbackDisabled = true
+          return
+        }
+
+        // 2. If Hardware Tunneled Playback triggers a decoder/audio-sync error on a stream, auto-disable tunneling cleanly.
+        val isNetworkError = error.errorCode in 2000..2999
+        if (tunneledActiveLatest && !isNetworkError) {
+          AppLog.w("CatTV-Player", "disabling hardware tunneled playback after ${error.errorCodeName}; falling back to standard zero-copy")
+          tunnelFallbackDisabled = true
+          return
+        }
+
+        if (isNetworkError) {
+          CdnHealthTracker.recordFailure(activeUrl, isStallTimeout = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT)
+        }
+
+        if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+          runCatching {
+            player.seekToDefaultPosition()
+            player.prepare()
+          }
+          return
+        }
+
+        val causeMsg = generateSequence(error.cause) { it.cause }
+          .mapNotNull { it.message }
+          .firstOrNull { it.contains("Invalid input to toASCII") }
+
+        if (causeMsg != null && activeUrl.startsWith("https://")) {
+          AppLog.w("CatTV-Player", "retrying with http due to toASCII failure. url=$activeUrl")
+          onErrorUpdated("__retry_http__:" + activeUrl.replaceFirst("https://", "http://"))
+          return
+        }
+
+        onErrorUpdated(error.message ?: "播放器错误: ${error.errorCodeName}")
+      }
+
+      override fun onTracksChanged(tracks: Tracks) {
+        val selectedVideo = tracks.groups
+          .filter { it.type == C.TRACK_TYPE_VIDEO }
+          .flatMap { g -> (0 until g.length).mapNotNull { idx -> if (g.isTrackSelected(idx)) g.getTrackFormat(idx) else null } }
+
+        val vFormat = selectedVideo.firstOrNull()
+        if (vFormat != null) {
+          val fpsInt = if (vFormat.frameRate > 0f) vFormat.frameRate.roundToInt() else 0
+          statsHolder.containerDeclaredFps = fpsInt
+          val updated = statsHolder.stats.copy(
+            width = vFormat.width.coerceAtLeast(0),
+            height = vFormat.height.coerceAtLeast(0),
+            fps = if (fpsInt > 0) fpsInt else statsHolder.stats.fps,
+            codec = formatCodecShortName(vFormat.sampleMimeType, vFormat.codecs),
+            tunneled = tunneledActiveLatest,
+          )
+          statsHolder.stats = updated
+          onStatsUpdated(updated)
+        }
+      }
+
+      override fun onVideoSizeChanged(videoSize: VideoSize) {
+        val rawW = videoSize.width
+        val rawH = videoSize.height
+        val rotation = videoSize.unappliedRotationDegrees
+        val pixelRatio = videoSize.pixelWidthHeightRatio
+
+        val (w, h) = if (rotation == 90 || rotation == 270) rawH to rawW else rawW to rawH
+        val aspect = if (w > 0 && h > 0) (w.toFloat() * pixelRatio) / h.toFloat() else null
+        if (aspect != null && aspect > 0f) {
+          measuredAspect = aspect
+        }
+        if (w > 0 && h > 0 && (statsHolder.stats.width != w || statsHolder.stats.height != h)) {
+          val updated = statsHolder.stats.copy(width = w, height = h)
+          statsHolder.stats = updated
+          onStatsUpdated(updated)
+        }
+        onAspectUpdated(aspect)
+      }
+
+      override fun onRenderedFirstFrame() {
+        onBufferingUpdated(false)
+        AppLog.i(
+          "CatTV-Player",
+          "rendered first frame url=$currentUrl sharpen=$effectiveSharpenMode tunneled=$tunneledActiveLatest",
+        )
+      }
+    }
+
+    val lifecycleOwner = context.findLifecycleOwner()
+    var pausedByLifecycle = false
+    val lifecycleObserver = LifecycleEventObserver { _, event ->
+      when (event) {
+        Lifecycle.Event.ON_STOP -> {
+          if (player.playWhenReady) {
+            pausedByLifecycle = true
+            player.playWhenReady = false
+            player.stop()
+          }
+        }
+        Lifecycle.Event.ON_START -> {
+          if (pausedByLifecycle) {
+            pausedByLifecycle = false
+            if (liveModeLatest) {
+              onStallUpdated("resume_from_background")
+            } else {
+              runCatching {
+                player.seekToDefaultPosition()
+                player.prepare()
+                player.playWhenReady = true
+              }
+            }
+          }
+        }
+        else -> Unit
+      }
+    }
+
+    player.addListener(listener)
+    lifecycleOwner?.lifecycle?.addObserver(lifecycleObserver)
+    onDispose {
+      lifecycleOwner?.lifecycle?.removeObserver(lifecycleObserver)
+      player.removeListener(listener)
+      player.release()
+    }
+  }
+
+  AndroidView(
+    modifier = modifier,
+    factory = { ctx ->
+      LeanVideoSurfaceContainer(ctx).apply {
+        this.scaleMode = scaleMode
+        this.videoAspectRatio = measuredAspect
+        this.boundPlayer = player
+        player.setVideoSurfaceView(this.surfaceView)
+      }
+    },
+    update = { container ->
+      container.scaleMode = scaleMode
+      container.videoAspectRatio = measuredAspect
+      container.keepScreenOn = true
+      if (container.boundPlayer !== player) {
+        container.boundPlayer?.clearVideoSurfaceView(container.surfaceView)
+        container.boundPlayer = player
+        player.setVideoSurfaceView(container.surfaceView)
+      }
+    },
+    onRelease = { container ->
+      container.boundPlayer?.clearVideoSurfaceView(container.surfaceView)
+      container.boundPlayer = null
+    },
+  )
+}

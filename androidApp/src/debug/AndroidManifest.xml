@@ -5,7 +5,7 @@
       android:name=".DanmakuDebugActivity"
       android:exported="true">
       <intent-filter>
-        <action android:name="dtv.mobile.action.TEST_DANMAKU" />
+        <action android:name="cattv.action.TEST_DANMAKU" />
         <category android:name="android.intent.category.DEFAULT" />
       </intent-filter>
     </activity>
