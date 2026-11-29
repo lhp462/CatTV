@@ -49,9 +49,11 @@ import cattv.state.ThemeMode
 import cattv.theme.catTv
 import cattv.ui.components.CategoryPill
 import cattv.ui.components.ScreenHeader
+import cattv.ui.player.VideoRenderMode
 import cattv.ui.player.VideoSharpenMode
 import cattv.ui.system.LocalIsTv
 import cattv.ui.system.UiFormFactorMode
+import cattv.ui.system.rememberDeviceMediaSummary
 import cattv.update.AppReleaseInfo
 import cattv.update.AppUpdateSession
 import cattv.update.AppUpdateState
@@ -71,6 +73,7 @@ fun SettingsScreen(
   val isTv = LocalIsTv
   val p = MaterialTheme.catTv
   val primaryFocusRequester = remember { FocusRequester() }
+  val mediaSummary = rememberDeviceMediaSummary()
 
   // Dismiss startup banner once the user arrives in Settings.
   LaunchedEffect(Unit) {
@@ -169,6 +172,24 @@ fun SettingsScreen(
       icon = Icons.Default.Tune,
     ) {
       SettingOptionRow(
+        title = "色彩与渲染模式",
+        subtitle = "${appState.videoRenderMode.shortDesc}（当前设备：${mediaSummary.autoRenderStrategyLabel}）",
+      ) {
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          VideoRenderMode.entries.forEach { mode ->
+            CategoryPill(
+              label = mode.label,
+              selected = appState.videoRenderMode == mode,
+              onClick = { appState.updateVideoRenderMode(mode) },
+            )
+          }
+        }
+      }
+
+      SettingOptionRow(
         title = "编码优先",
         subtitle = "设备支持硬解时优先拉取 HEVC，同码率画质更高",
       ) {
@@ -230,14 +251,24 @@ fun SettingsScreen(
     }
 
     SettingsSectionCard(
-      title = "关于 CatTV",
+      title = "关于 CatTV 与本机兼容信息",
       icon = Icons.Default.Info,
     ) {
-      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Text(
           text = "版本：v${updateSession.currentVersionName}    包名：${updateSession.packageId}",
           style = MaterialTheme.typography.bodyMedium,
           color = p.textPrimary,
+        )
+        Text(
+          text = "设备：${mediaSummary.deviceModel} · ${mediaSummary.androidVersion} · ${mediaSummary.socFamilyLabel}",
+          style = MaterialTheme.typography.bodySmall,
+          color = p.textSecondary,
+        )
+        Text(
+          text = "显示能力：${mediaSummary.displayHdrLabel}    硬件解码：${mediaSummary.decodersLabel}",
+          style = MaterialTheme.typography.bodySmall,
+          color = p.textSecondary,
         )
         Text(
           text = "项目仓库：github.com/$GITHUB_REPO · 每次启动自动检查 GitHub Release 更新",

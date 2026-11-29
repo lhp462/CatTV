@@ -113,3 +113,9 @@ actual fun rememberHardwareDeviceCapabilities(): HardwareDeviceCapabilities {
     )
   }
 }
+
+@Composable
+actual fun rememberDeviceMediaSummary(): DeviceMediaSummary {
+  val context = LocalContext.current
+  return remember(context) { DeviceMediaCapabilities.buildMediaSummary(context.applicationContext ?: context) }
+}

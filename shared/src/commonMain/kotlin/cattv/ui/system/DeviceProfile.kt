@@ -46,6 +46,19 @@ data class HardwareDeviceCapabilities(
   val isLowSpecDevice: Boolean = false,
 )
 
+@Immutable
+data class DeviceMediaSummary(
+  val deviceModel: String,
+  val androidVersion: String,
+  val socFamilyLabel: String,
+  val displayHdrLabel: String,
+  val decodersLabel: String,
+  val autoRenderStrategyLabel: String,
+)
+
+@Composable
+expect fun rememberDeviceMediaSummary(): DeviceMediaSummary
+
 expect fun formatCurrentClockHm(): String
 
 interface PlayerSystemController {

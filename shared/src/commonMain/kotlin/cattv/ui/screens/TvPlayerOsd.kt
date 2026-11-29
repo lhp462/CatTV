@@ -82,6 +82,7 @@ import cattv.model.Streamer
 import cattv.ui.components.CategoryPill
 import cattv.ui.components.NetworkImage
 import cattv.ui.player.StreamPlaybackStats
+import cattv.ui.player.VideoRenderMode
 import cattv.ui.player.VideoScaleMode
 import cattv.ui.player.VideoSharpenMode
 import cattv.ui.system.formatCurrentClockHm
@@ -148,6 +149,8 @@ fun TvPlayerOsd(
   onSelectScaleMode: (VideoScaleMode) -> Unit,
   sharpenMode: VideoSharpenMode,
   onSelectSharpenMode: (VideoSharpenMode) -> Unit,
+  renderMode: VideoRenderMode = VideoRenderMode.Auto,
+  onSelectRenderMode: (VideoRenderMode) -> Unit = {},
   preferHevc: Boolean,
   onTogglePreferHevc: () -> Unit,
   tunneledPlayback: Boolean = false,
@@ -416,6 +419,14 @@ fun TvPlayerOsd(
                 containerColor = Color(0xCC0A2E2A),
                 borderColor = Color(0xFF2DD4BF).copy(alpha = 0.50f),
                 textColor = Color(0xFF5EEAD4),
+              )
+            }
+            if (playbackStats.colorSafeActive) {
+              TvTelemetryChip(
+                text = "色彩防过曝",
+                containerColor = Color(0xCC1E2914),
+                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.50f),
+                textColor = MaterialTheme.colorScheme.primary,
               )
             }
             if (playbackStats.tunneled) {
@@ -743,6 +754,29 @@ fun TvPlayerOsd(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                   ) {
                     Text(
+                      "色彩渲染",
+                      style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                      color = Color.White.copy(alpha = 0.78f),
+                      modifier = Modifier.width(86.dp),
+                    )
+                    VideoRenderMode.entries.forEach { mode ->
+                      CategoryPill(
+                        label = mode.label,
+                        selected = renderMode == mode,
+                        onClick = { onSelectRenderMode(mode) },
+                      )
+                    }
+                    Text(
+                      text = if (playbackStats.colorSafeActive) "当前: GPU sRGB 防过曝" else "当前: SurfaceView 直出",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = Color.White.copy(alpha = 0.50f),
+                    )
+                  }
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  ) {
+                    Text(
                       "播放管线",
                       style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                       color = Color.White.copy(alpha = 0.78f),
@@ -758,9 +792,9 @@ fun TvPlayerOsd(
                       selected = tunneledPlayback,
                       onClick = { if (!tunneledPlayback) onToggleTunneledPlayback() },
                     )
-                    if (tunneledPlayback && sharpenMode != VideoSharpenMode.Off) {
+                    if (tunneledPlayback && (sharpenMode != VideoSharpenMode.Off || playbackStats.colorSafeActive)) {
                       Text(
-                        text = "开启画质增强时自动回退标准模式",
+                        text = if (playbackStats.colorSafeActive) "色彩防过曝模式下自动停用硬件隧道" else "开启画质增强时自动回退标准模式",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color(0xFFFDE68A).copy(alpha = 0.85f),
                       )

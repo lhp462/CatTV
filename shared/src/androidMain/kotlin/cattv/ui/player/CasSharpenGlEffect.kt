@@ -45,7 +45,7 @@ internal class CasSharpenGlEffect(
   override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false
 
   private class VideoEnhanceShaderProgram(
-    useHdr: Boolean,
+    private val useHdr: Boolean,
     private val modeProvider: () -> Int,
     private val sharpnessProvider: () -> Float,
   ) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity = */ 1) {
@@ -80,7 +80,9 @@ internal class CasSharpenGlEffect(
         glProgram.use()
         glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, /* texUnitIndex = */ 0)
         glProgram.setFloatsUniform("uTexelSize", floatArrayOf(texelWidth, texelHeight))
-        glProgram.setFloatUniform("uMode", modeProvider().toFloat())
+        // Bypass SDR [0, 1] sharpening on HDR FP16/PQ inputs so highlights are never clipped/overexposed.
+        val effectiveMode = if (useHdr) 0f else modeProvider().toFloat()
+        glProgram.setFloatUniform("uMode", effectiveMode)
         glProgram.setFloatUniform("uSharpness", sharpnessProvider().coerceIn(0f, 1f))
         glProgram.bindAttributesAndUniforms()
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)

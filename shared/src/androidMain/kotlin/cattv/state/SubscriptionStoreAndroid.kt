@@ -2,6 +2,7 @@ package cattv.state
 
 import android.content.Context
 import cattv.model.Streamer
+import cattv.ui.player.VideoRenderMode
 import cattv.ui.player.VideoSharpenMode
 import cattv.ui.system.UiFormFactorMode
 import kotlinx.serialization.builtins.ListSerializer
@@ -137,6 +138,15 @@ class SubscriptionStoreAndroid(
 
   override fun saveVideoSharpenMode(value: VideoSharpenMode) {
     prefs.edit().putString("video_sharpen_mode", value.name).apply()
+  }
+
+  override fun loadVideoRenderMode(): VideoRenderMode {
+    val raw = prefs.getString("video_render_mode", null)?.trim().orEmpty()
+    return runCatching { VideoRenderMode.valueOf(raw) }.getOrElse { VideoRenderMode.Auto }
+  }
+
+  override fun saveVideoRenderMode(value: VideoRenderMode) {
+    prefs.edit().putString("video_render_mode", value.name).apply()
   }
 
   override fun loadPreferHevc(): Boolean = prefs.getBoolean("prefer_hevc", true)

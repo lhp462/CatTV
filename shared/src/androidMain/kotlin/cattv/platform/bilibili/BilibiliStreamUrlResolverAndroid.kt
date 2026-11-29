@@ -111,14 +111,18 @@ class BilibiliStreamUrlResolverAndroid(
     var all = fetchCandidates(roomId = roomId, quality = initialQuality, cookie = cookie)
     if (all.isEmpty()) error("B站未解析到播放地址")
 
-    // When auto-selecting quality and logged in, automatically upgrade to 4K (20000) / 杜比 (30000) / 2K (15000)
-    // whenever the room advertises a higher accept_qn than current_qn!
+    // When auto-selecting quality and logged in, automatically upgrade up to 4K SDR (20000) / 2K (15000).
+    // Intentionally exclude 25000 (真彩 HDR) & 30000 (杜比) from auto-upgrade so live streams don't trigger
+    // uncalibrated HDR/Dolby Vision overexposure on smart TVs (users can still select them explicitly).
     if (qn == null && cookie.isNotEmpty()) {
-      val maxAccept = all.asSequence().flatMap { it.acceptQn.asSequence() }.maxOrNull() ?: 0
+      val maxSdrAccept = all.asSequence()
+        .flatMap { it.acceptQn.asSequence() }
+        .filter { it <= 20000 }
+        .maxOrNull() ?: 0
       val curBest = all.maxOfOrNull { it.currentQn } ?: 0
-      if (maxAccept > curBest && maxAccept > initialQuality) {
+      if (maxSdrAccept > curBest && maxSdrAccept > initialQuality) {
         val upgraded = runCatching {
-          fetchCandidates(roomId = roomId, quality = maxAccept, cookie = cookie)
+          fetchCandidates(roomId = roomId, quality = maxSdrAccept, cookie = cookie)
         }.getOrNull()
         if (!upgraded.isNullOrEmpty()) {
           all = upgraded

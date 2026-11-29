@@ -1,12 +1,19 @@
 package cattv.ui.player
 
+import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.graphics.Color as AndroidColor
+import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.SurfaceView
+import android.view.TextureView
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
@@ -26,7 +33,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -41,12 +51,18 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
@@ -67,6 +83,141 @@ private tailrec fun Context.findLifecycleOwner(): LifecycleOwner? = when (this) 
   is LifecycleOwner -> this
   is ContextWrapper -> baseContext.findLifecycleOwner()
   else -> null
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+  is Activity -> this
+  is ContextWrapper -> baseContext.findHostActivity()
+  else -> null
+}
+
+/**
+ * Prevents vendor Dolby Vision decoders (e.g. `OMX.MS.AVC.DOLBY_VISION.Decoder`, `OMX.MS.AV1.DOLBY_VISION.Decoder`,
+ * `OMX.MS.DOLBY_VISION.*` on TCL/FFALCON/Hisense/Sony MTK TVs) from being chosen for regular SDR AVC/HEVC/AV1
+ * live streams, which otherwise forces Dolby Vision 500-nit tone curves and blows out highlights.
+ */
+@OptIn(UnstableApi::class)
+private object CatTvMediaCodecSelector : MediaCodecSelector {
+  override fun getDecoderInfos(
+    mimeType: String,
+    requiresSecureDecoder: Boolean,
+    requiresTunnelingDecoder: Boolean,
+  ): MutableList<MediaCodecInfo> {
+    val raw = MediaCodecSelector.DEFAULT.getDecoderInfos(
+      mimeType,
+      requiresSecureDecoder,
+      requiresTunnelingDecoder,
+    )
+    if (raw.size <= 1 || mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)) {
+      return raw
+    }
+    val (nonDovi, dovi) = raw.partition { !DeviceMediaCapabilities.isDolbyVisionCodecName(it.name) }
+    if (dovi.isEmpty()) return raw
+    return ArrayList<MediaCodecInfo>(raw.size).apply {
+      addAll(nonDovi)
+      addAll(dovi)
+    }
+  }
+}
+
+/**
+ * Cross-device MediaCodec video renderer with color-pipeline protection:
+ * - On MStar/MTK legacy OMX decoders (`OMX.MS.*`), strips redundant SDR `KEY_COLOR_*` overrides so the TV's
+ *   OMX HAL does not double-stretch Limited Range (`[16..235] -> [0..255]`) and clip highlights.
+ * - In Color-Safe mode on Android 12+ (API 31+), requests native hardware HDR-to-SDR tone mapping
+ *   (`KEY_COLOR_TRANSFER_REQUEST = COLOR_TRANSFER_SDR_VIDEO`) for live HDR/HLG streams.
+ */
+@OptIn(UnstableApi::class)
+private class CatTvVideoRenderer(
+  context: Context,
+  codecAdapterFactory: MediaCodecAdapter.Factory,
+  mediaCodecSelector: MediaCodecSelector,
+  allowedJoiningTimeMs: Long,
+  enableDecoderFallback: Boolean,
+  eventHandler: Handler?,
+  eventListener: VideoRendererEventListener?,
+  maxDroppedFramesToNotify: Int,
+  private val colorSafeActive: Boolean,
+) : MediaCodecVideoRenderer(
+  context,
+  codecAdapterFactory,
+  mediaCodecSelector,
+  allowedJoiningTimeMs,
+  enableDecoderFallback,
+  eventHandler,
+  eventListener,
+  maxDroppedFramesToNotify,
+) {
+  override fun getMediaFormat(
+    format: Format,
+    codecMimeType: String,
+    codecMaxValues: CodecMaxValues,
+    codecOperatingRate: Float,
+    deviceNeedsNoPostProcessWorkaround: Boolean,
+    tunnelingAudioSessionId: Int,
+  ): MediaFormat {
+    val ci = format.colorInfo
+    val isHdr = ColorInfo.isTransferHdr(ci)
+    val stripColorInfo = ci != null && (
+      // MStar legacy OMX HALs mis-apply explicit SDR color-range/standard keys on live streams.
+      (!isHdr && DeviceMediaCapabilities.hasLegacyMstarOmx) ||
+        // On Android 8-11 in Color-Safe mode, uncalibrated live HDR streams lacking mastering metadata
+        // trigger 500-2000 nit HDR panel spikes; strip HDR static/transfer hints so output stays SDR-safe.
+        (isHdr && colorSafeActive && Build.VERSION.SDK_INT < Build.VERSION_CODES.S && ci.hdrStaticInfo == null)
+      )
+    val effectiveFormat = if (stripColorInfo) {
+      format.buildUpon().setColorInfo(null).build()
+    } else {
+      format
+    }
+    val mediaFormat = super.getMediaFormat(
+      effectiveFormat,
+      codecMimeType,
+      codecMaxValues,
+      codecOperatingRate,
+      deviceNeedsNoPostProcessWorkaround,
+      tunnelingAudioSessionId,
+    )
+    if (isHdr && colorSafeActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      mediaFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+    }
+    AppLog.i(
+      "CatTV-Player",
+      "videoMediaFormat mime=$codecMimeType ${format.width}x${format.height} colorInfo=$ci strip=$stripColorInfo colorSafe=$colorSafeActive api=${Build.VERSION.SDK_INT}",
+    )
+    return mediaFormat
+  }
+}
+
+@OptIn(UnstableApi::class)
+private class CatTvRenderersFactory(
+  context: Context,
+  private val colorSafeActive: Boolean,
+) : DefaultRenderersFactory(context) {
+  override fun buildVideoRenderers(
+    context: Context,
+    extensionRendererMode: Int,
+    mediaCodecSelector: MediaCodecSelector,
+    enableDecoderFallback: Boolean,
+    eventHandler: Handler,
+    eventListener: VideoRendererEventListener,
+    allowedVideoJoiningTimeMs: Long,
+    out: ArrayList<Renderer>,
+  ) {
+    out.add(
+      CatTvVideoRenderer(
+        context = context,
+        codecAdapterFactory = codecAdapterFactory,
+        mediaCodecSelector = mediaCodecSelector,
+        allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
+        enableDecoderFallback = enableDecoderFallback,
+        eventHandler = eventHandler,
+        eventListener = eventListener,
+        maxDroppedFramesToNotify = MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+        colorSafeActive = colorSafeActive,
+      ),
+    )
+  }
 }
 
 @OptIn(UnstableApi::class)
@@ -112,16 +263,22 @@ private class MutablePlaybackStatsHolder {
 }
 
 /**
- * Ultra-lean zero-copy video host containing ONLY a single bare [SurfaceView].
- * Avoids inflating Media3 [androidx.media3.ui.PlayerView]'s SubtitleView, ImageView, shutter, and controller overlays,
- * ensuring the TV SoC's Hardware Composer (HWC) promotes decoded VPU buffers directly to the hardware video plane at full 60fps.
+ * Lean dual-mode video host supporting both:
+ * - [SurfaceView]: zero-copy HWC hardware video plane (best 60fps efficiency on Amlogic / low-spec boxes).
+ * - [TextureView]: hardware-decoded via MediaCodec and GPU-composited into the calibrated sRGB UI plane,
+ *   bypassing MStar/MediaTek (`OMX.MS.*`) TV hardware video-overlay PQ over-boost & HDR overexposure.
  */
-private class LeanVideoSurfaceContainer(context: Context) : FrameLayout(context) {
+private class LeanVideoSurfaceContainer(
+  context: Context,
+  initialUseTextureView: Boolean,
+) : FrameLayout(context) {
   var boundPlayer: Player? = null
-  val surfaceView = SurfaceView(context).apply {
-    isFocusable = false
-    isFocusableInTouchMode = false
-  }
+  private var useTextureView: Boolean = initialUseTextureView
+  private var surfaceView: SurfaceView? = null
+  private var textureView: TextureView? = null
+
+  private val activeVideoView: View
+    get() = if (useTextureView) textureView!! else surfaceView!!
 
   var videoAspectRatio: Float = 0f
     set(value) {
@@ -146,10 +303,58 @@ private class LeanVideoSurfaceContainer(context: Context) : FrameLayout(context)
     isFocusableInTouchMode = false
     descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
     keepScreenOn = true
+    mountActiveView()
+  }
+
+  private fun mountActiveView() {
+    removeAllViews()
+    surfaceView = null
+    textureView = null
+    val view: View = if (useTextureView) {
+      TextureView(context).apply {
+        isFocusable = false
+        isFocusableInTouchMode = false
+        isOpaque = true
+      }.also { textureView = it }
+    } else {
+      SurfaceView(context).apply {
+        isFocusable = false
+        isFocusableInTouchMode = false
+      }.also { surfaceView = it }
+    }
     addView(
-      surfaceView,
+      view,
       LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
     )
+  }
+
+  fun bind(player: Player, wantTextureView: Boolean) {
+    val surfaceChanged = useTextureView != wantTextureView
+    val playerChanged = boundPlayer !== player
+    if (!surfaceChanged && !playerChanged) return
+
+    detachFromPlayer()
+    if (surfaceChanged) {
+      useTextureView = wantTextureView
+      mountActiveView()
+    }
+    boundPlayer = player
+    if (useTextureView) {
+      textureView?.let { player.setVideoTextureView(it) }
+    } else {
+      surfaceView?.let { player.setVideoSurfaceView(it) }
+    }
+    requestLayout()
+  }
+
+  fun detachFromPlayer() {
+    val p = boundPlayer ?: return
+    if (useTextureView) {
+      textureView?.let { p.clearVideoTextureView(it) }
+    } else {
+      surfaceView?.let { p.clearVideoSurfaceView(it) }
+    }
+    boundPlayer = null
   }
 
   override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -158,9 +363,10 @@ private class LeanVideoSurfaceContainer(context: Context) : FrameLayout(context)
     val parentH = measuredHeight
     if (parentW <= 0 || parentH <= 0) return
 
+    val targetView = activeVideoView
     val aspect = videoAspectRatio
     if (aspect <= 0f || scaleMode == VideoScaleMode.Stretch) {
-      surfaceView.measure(
+      targetView.measure(
         MeasureSpec.makeMeasureSpec(parentW, MeasureSpec.EXACTLY),
         MeasureSpec.makeMeasureSpec(parentH, MeasureSpec.EXACTLY),
       )
@@ -170,7 +376,7 @@ private class LeanVideoSurfaceContainer(context: Context) : FrameLayout(context)
     val boxAspect = parentW.toFloat() / parentH.toFloat()
     val deformation = aspect / boxAspect - 1f
     if (kotlin.math.abs(deformation) <= 0.01f) {
-      surfaceView.measure(
+      targetView.measure(
         MeasureSpec.makeMeasureSpec(parentW, MeasureSpec.EXACTLY),
         MeasureSpec.makeMeasureSpec(parentH, MeasureSpec.EXACTLY),
       )
@@ -197,7 +403,7 @@ private class LeanVideoSurfaceContainer(context: Context) : FrameLayout(context)
       VideoScaleMode.Stretch -> Unit
     }
 
-    surfaceView.measure(
+    targetView.measure(
       MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY),
       MeasureSpec.makeMeasureSpec(targetH, MeasureSpec.EXACTLY),
     )
@@ -251,6 +457,7 @@ actual fun StreamPlayer(
   liveMode: Boolean,
   scaleMode: VideoScaleMode,
   sharpenMode: VideoSharpenMode,
+  renderMode: VideoRenderMode,
   tunneledPlayback: Boolean,
   reloadNonce: Int,
   codecResetGeneration: Int,
@@ -285,11 +492,34 @@ actual fun StreamPlayer(
 
   val effectiveSharpenMode = if (casFallbackDisabled) VideoSharpenMode.Off else sharpenMode
   val sharpenPipelineActive = effectiveSharpenMode != VideoSharpenMode.Off
-  // Hardware Tunneled Playback (FLAG_HW_AV_SYNC) bypasses GL VideoEffects, so only engage when pure zero-copy (`Off`) is active.
+  val colorSafeRenderActive = when (renderMode) {
+    VideoRenderMode.ColorSafe -> true
+    VideoRenderMode.SurfaceDirect -> false
+    VideoRenderMode.Auto -> DeviceMediaCapabilities.shouldUseColorSafeByDefault(isLowSpec)
+  }
+  // Hardware Tunneled Playback (FLAG_HW_AV_SYNC) requires SurfaceView and bypasses GL VideoEffects.
   val tunneledPipelineActive = tunneledPlayback &&
     !sharpenPipelineActive &&
+    !colorSafeRenderActive &&
     !tunnelFallbackDisabled &&
     DeviceMediaCapabilities.supportsTunneledPlayback
+
+  // Keep Window in standard SDR/default color mode so HDR-capable TVs never get stuck in boosted wide-gamut/HDR UI state.
+  DisposableEffect(context, colorSafeRenderActive) {
+    val win = context.findHostActivity()?.window
+    runCatching {
+      if (win != null && win.colorMode != ActivityInfo.COLOR_MODE_DEFAULT) {
+        win.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+      }
+    }
+    onDispose {
+      runCatching {
+        if (win != null && win.colorMode != ActivityInfo.COLOR_MODE_DEFAULT) {
+          win.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+        }
+      }
+    }
+  }
 
   val casEffect = remember {
     CasSharpenGlEffect(effectiveSharpenMode.shaderModeId, effectiveSharpenMode.sharpness)
@@ -320,9 +550,9 @@ actual fun StreamPlayer(
     }
   }
 
-  // Only recreate ExoPlayer when codecResetGeneration changes, OR when switching between zero-copy <-> GPU enhance <-> hardware tunnel.
+  // Only recreate ExoPlayer when codecResetGeneration changes, OR when switching between SurfaceDirect / ColorSafe / GPU enhance / hardware tunnel.
   // Toggling between `去色带` <-> `标准锐化` <-> `FSR超分` updates shader uniforms on the very next frame with zero reconnect!
-  val player = remember(context, codecResetGeneration, sharpenPipelineActive, tunneledPipelineActive) {
+  val player = remember(context, codecResetGeneration, sharpenPipelineActive, tunneledPipelineActive, colorSafeRenderActive) {
     val targetBufferBytes = if (isLowSpec) 12 * 1024 * 1024 else 28 * 1024 * 1024
     val maxBufferMs = if (isLowSpec) 12_000 else 16_000
 
@@ -339,11 +569,17 @@ actual fun StreamPlayer(
       .setBackBuffer(/* backBufferDurationMs = */ 0, /* retainBackBufferFromKeyframe = */ false)
       .build()
 
-    // Force asynchronous MediaCodec queueing even on Android 8/9/10 TV boxes to eliminate blocking Binder IPC calls
-    // and maximize sustained 60fps hardware decoding throughput.
-    val renderersFactory = DefaultRenderersFactory(context)
+    val renderersFactory = CatTvRenderersFactory(
+      context = context,
+      colorSafeActive = colorSafeRenderActive,
+    )
       .setEnableDecoderFallback(true)
-      .forceEnableMediaCodecAsynchronousQueueing()
+      .setMediaCodecSelector(CatTvMediaCodecSelector)
+      .apply {
+        if (DeviceMediaCapabilities.shouldForceAsyncCodecQueueing()) {
+          forceEnableMediaCodecAsynchronousQueueing()
+        }
+      }
 
     val trackSelector = DefaultTrackSelector(context).apply {
       if (tunneledPipelineActive) {
@@ -379,7 +615,10 @@ actual fun StreamPlayer(
     onBufferingUpdated(true)
     byteCounter.reset()
     statsHolder.containerDeclaredFps = 0
-    statsHolder.stats = StreamPlaybackStats(tunneled = tunneledPipelineActive)
+    statsHolder.stats = StreamPlaybackStats(
+      tunneled = tunneledPipelineActive,
+      colorSafeActive = colorSafeRenderActive,
+    )
     onStatsUpdated(statsHolder.stats)
 
     val headers = buildStreamHeaders(url)
@@ -735,6 +974,7 @@ actual fun StreamPlayer(
             fps = if (fpsInt > 0) fpsInt else statsHolder.stats.fps,
             codec = formatCodecShortName(vFormat.sampleMimeType, vFormat.codecs),
             tunneled = tunneledActiveLatest,
+            colorSafeActive = colorSafeRenderActive,
           )
           statsHolder.stats = updated
           onStatsUpdated(updated)
@@ -764,7 +1004,7 @@ actual fun StreamPlayer(
         onBufferingUpdated(false)
         AppLog.i(
           "CatTV-Player",
-          "rendered first frame url=$currentUrl sharpen=$effectiveSharpenMode tunneled=$tunneledActiveLatest",
+          "rendered first frame url=$currentUrl sharpen=$effectiveSharpenMode tunneled=$tunneledActiveLatest render=${if (colorSafeRenderActive) "TextureView(ColorSafe)" else "SurfaceView(Direct)"}",
         )
       }
     }
@@ -810,26 +1050,20 @@ actual fun StreamPlayer(
   AndroidView(
     modifier = modifier,
     factory = { ctx ->
-      LeanVideoSurfaceContainer(ctx).apply {
+      LeanVideoSurfaceContainer(ctx, initialUseTextureView = colorSafeRenderActive).apply {
         this.scaleMode = scaleMode
         this.videoAspectRatio = measuredAspect
-        this.boundPlayer = player
-        player.setVideoSurfaceView(this.surfaceView)
+        this.bind(player = player, wantTextureView = colorSafeRenderActive)
       }
     },
     update = { container ->
       container.scaleMode = scaleMode
       container.videoAspectRatio = measuredAspect
       container.keepScreenOn = true
-      if (container.boundPlayer !== player) {
-        container.boundPlayer?.clearVideoSurfaceView(container.surfaceView)
-        container.boundPlayer = player
-        player.setVideoSurfaceView(container.surfaceView)
-      }
+      container.bind(player = player, wantTextureView = colorSafeRenderActive)
     },
     onRelease = { container ->
-      container.boundPlayer?.clearVideoSurfaceView(container.surfaceView)
-      container.boundPlayer = null
+      container.detachFromPlayer()
     },
   )
 }

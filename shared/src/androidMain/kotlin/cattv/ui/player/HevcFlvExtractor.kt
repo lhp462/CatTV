@@ -291,32 +291,29 @@ internal class HevcFlvExtractor : Extractor {
   }
 
   /**
-   * Builds accurate [ColorInfo] for hardware VPU/HWC color conversion.
-   * Many live OBS/CDN streams omit SPS VUI color metadata; without an explicit Rec.709 tag,
-   * Android VPU/HWC defaults to BT.601 on 720p/1080p frames, dulling greens and shifting reds.
+   * Passes through explicit SPS VUI [ColorInfo] (including bit depth) without fabricating synthetic
+   * `COLOR_RANGE_LIMITED` / `COLOR_TRANSFER_SDR` tags when VUI is absent.
+   * Fabricating Limited Range on unmarked or Full-Range OBS live streams causes double range expansion
+   * (crushed blacks & clipped/overexposed whites) on MStar/MediaTek (`OMX.MS.*`) and Rockchip TVs.
    */
   private fun resolveColorInfo(
-    width: Int,
-    height: Int,
     parsedSpace: Int,
     parsedRange: Int,
     parsedTransfer: Int,
+    lumaBitdepth: Int = Format.NO_VALUE,
+    chromaBitdepth: Int = Format.NO_VALUE,
   ): ColorInfo? {
-    val isHd = height >= 720 || width >= 1280
-    val hasExplicit = parsedSpace != Format.NO_VALUE || parsedTransfer != Format.NO_VALUE || parsedRange != Format.NO_VALUE
-    if (!hasExplicit && !isHd) return null
-    val finalSpace = when {
-      parsedSpace != Format.NO_VALUE -> parsedSpace
-      isHd -> C.COLOR_SPACE_BT709
-      else -> Format.NO_VALUE
-    }
-    val finalRange = if (parsedRange != Format.NO_VALUE) parsedRange else C.COLOR_RANGE_LIMITED
-    val finalTransfer = if (parsedTransfer != Format.NO_VALUE) parsedTransfer else C.COLOR_TRANSFER_SDR
-    return ColorInfo.Builder()
-      .setColorSpace(finalSpace)
-      .setColorRange(finalRange)
-      .setColorTransfer(finalTransfer)
-      .build()
+    val hasExplicit = parsedSpace != Format.NO_VALUE ||
+      parsedTransfer != Format.NO_VALUE ||
+      parsedRange != Format.NO_VALUE
+    if (!hasExplicit) return null
+    val builder = ColorInfo.Builder()
+    if (parsedSpace != Format.NO_VALUE) builder.setColorSpace(parsedSpace)
+    if (parsedRange != Format.NO_VALUE) builder.setColorRange(parsedRange)
+    if (parsedTransfer != Format.NO_VALUE) builder.setColorTransfer(parsedTransfer)
+    if (lumaBitdepth > 0) builder.setLumaBitdepth(lumaBitdepth)
+    if (chromaBitdepth > 0) builder.setChromaBitdepth(chromaBitdepth)
+    return builder.build()
   }
 
   private fun consumeVideoTag(data: ParsableByteArray, dtsUs: Long, output: TrackOutput): Boolean {
@@ -451,15 +448,18 @@ internal class HevcFlvExtractor : Extractor {
         .setPixelWidthHeightRatio(hevc.pixelWidthHeightRatio)
         .setInitializationData(hevc.initializationData)
       resolveColorInfo(
-        width = hevc.width,
-        height = hevc.height,
         parsedSpace = hevc.colorSpace,
         parsedRange = hevc.colorRange,
         parsedTransfer = hevc.colorTransfer,
+        lumaBitdepth = hevc.bitdepthLuma,
+        chromaBitdepth = hevc.bitdepthChroma,
       )?.let { formatBuilder.setColorInfo(it) }
       output.format(formatBuilder.build())
       hasOutputVideoFormat = true
-      AppLog.i(TAG, "configured HVCC HEVC video track ${hevc.width}x${hevc.height} codecs=${hevc.codecs} nalLen=$videoNalLengthFieldLength")
+      AppLog.i(
+        TAG,
+        "configured HVCC HEVC video track ${hevc.width}x${hevc.height} codecs=${hevc.codecs} bit=${hevc.bitdepthLuma} color=${hevc.colorSpace}/${hevc.colorRange}/${hevc.colorTransfer} nalLen=$videoNalLengthFieldLength",
+      )
     } else {
       val configArray = ParsableByteArray(configBytes)
       val avc = runCatching { AvcConfig.parse(configArray) }
@@ -475,11 +475,11 @@ internal class HevcFlvExtractor : Extractor {
         .setPixelWidthHeightRatio(avc.pixelWidthHeightRatio)
         .setInitializationData(avc.initializationData)
       resolveColorInfo(
-        width = avc.width,
-        height = avc.height,
         parsedSpace = avc.colorSpace,
         parsedRange = avc.colorRange,
         parsedTransfer = avc.colorTransfer,
+        lumaBitdepth = avc.bitdepthLuma,
+        chromaBitdepth = avc.bitdepthChroma,
       )?.let { formatBuilder.setColorInfo(it) }
       output.format(formatBuilder.build())
       hasOutputVideoFormat = true
@@ -536,11 +536,11 @@ internal class HevcFlvExtractor : Extractor {
         formatBuilder.setPixelWidthHeightRatio(spsData.pixelWidthHeightRatio)
       }
       resolveColorInfo(
-        width = spsData.width,
-        height = spsData.height,
         parsedSpace = spsData.colorSpace,
         parsedRange = spsData.colorRange,
         parsedTransfer = spsData.colorTransfer,
+        lumaBitdepth = spsData.bitDepthLumaMinus8 + 8,
+        chromaBitdepth = spsData.bitDepthChromaMinus8 + 8,
       )?.let { formatBuilder.setColorInfo(it) }
     }
 

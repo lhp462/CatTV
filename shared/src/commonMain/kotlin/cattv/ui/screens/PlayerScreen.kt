@@ -104,6 +104,7 @@ import cattv.ui.components.tvFocusRing
 import cattv.ui.player.CanvasDanmakuOverlay
 import cattv.ui.player.StreamPlaybackStats
 import cattv.ui.player.StreamPlayer
+import cattv.ui.player.VideoRenderMode
 import cattv.ui.player.VideoScaleMode
 import cattv.ui.player.VideoSharpenMode
 import cattv.ui.player.rememberDanmakuEngineState
@@ -869,6 +870,7 @@ fun PlayerScreen(
               liveMode = true,
               scaleMode = videoScaleMode,
               sharpenMode = appState.videoSharpenMode,
+              renderMode = appState.videoRenderMode,
               tunneledPlayback = appState.tunneledPlayback,
               reloadNonce = reloadNonce,
               codecResetGeneration = codecResetGeneration,
@@ -1015,6 +1017,8 @@ fun PlayerScreen(
           onSelectScaleMode = { videoScaleMode = it },
           sharpenMode = appState.videoSharpenMode,
           onSelectSharpenMode = { appState.updateVideoSharpenMode(it) },
+          renderMode = appState.videoRenderMode,
+          onSelectRenderMode = { appState.updateVideoRenderMode(it) },
           preferHevc = appState.preferHevc,
           onTogglePreferHevc = {
             appState.updatePreferHevc(!appState.preferHevc)
@@ -1143,6 +1147,16 @@ fun PlayerScreen(
             },
           )
         }
+
+        Text("色彩与渲染（过曝/发白时切色彩防过曝）", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+        RowWrap(
+          items = VideoRenderMode.entries.map { it.label to it.name },
+          selected = appState.videoRenderMode.name,
+          onSelect = { name ->
+            val mode = VideoRenderMode.entries.firstOrNull { it.name == name } ?: VideoRenderMode.Auto
+            appState.updateVideoRenderMode(mode)
+          },
+        )
 
         Text("画质增强 (默认关·保60fps)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
         RowWrap(
@@ -1404,6 +1418,7 @@ fun PlayerScreen(
                 liveMode = true,
                 scaleMode = if (verticalFullBleed) VideoScaleMode.CropZoom else videoScaleMode,
                 sharpenMode = appState.videoSharpenMode,
+                renderMode = appState.videoRenderMode,
                 tunneledPlayback = appState.tunneledPlayback,
                 reloadNonce = reloadNonce,
                 codecResetGeneration = codecResetGeneration,

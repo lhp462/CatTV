@@ -14,6 +14,7 @@ import cattv.model.Platform
 import cattv.model.Streamer
 import cattv.repo.CatTvRepository
 import cattv.repo.fake.FakeCatTvRepository
+import cattv.ui.player.VideoRenderMode
 import cattv.ui.player.VideoSharpenMode
 import cattv.ui.system.UiFormFactorMode
 import kotlin.time.TimeMark
@@ -57,6 +58,7 @@ class AppState(
   var themeMode: ThemeMode by mutableStateOf(ThemeMode.System)
   var uiFormFactorMode: UiFormFactorMode by mutableStateOf(UiFormFactorMode.Auto)
   var videoSharpenMode: VideoSharpenMode by mutableStateOf(VideoSharpenMode.Off)
+  var videoRenderMode: VideoRenderMode by mutableStateOf(VideoRenderMode.Auto)
   var preferHevc: Boolean by mutableStateOf(true)
   var tunneledPlayback: Boolean by mutableStateOf(false)
   var landscapeDanmakuFontScale: Float by mutableStateOf(1.2f)
@@ -96,6 +98,7 @@ class AppState(
     themeMode = subscriptionStore.loadThemeMode()
     uiFormFactorMode = subscriptionStore.loadUiFormFactorMode()
     videoSharpenMode = subscriptionStore.loadVideoSharpenMode()
+    videoRenderMode = subscriptionStore.loadVideoRenderMode()
     preferHevc = subscriptionStore.loadPreferHevc()
     tunneledPlayback = subscriptionStore.loadTunneledPlayback()
     followedStreamers.addAll(subscriptionStore.loadFollowedStreamers())
@@ -248,6 +251,12 @@ class AppState(
     if (videoSharpenMode == mode) return
     videoSharpenMode = mode
     subscriptionStore.saveVideoSharpenMode(mode)
+  }
+
+  fun updateVideoRenderMode(mode: VideoRenderMode) {
+    if (videoRenderMode == mode) return
+    videoRenderMode = mode
+    subscriptionStore.saveVideoRenderMode(mode)
   }
 
   fun updatePreferHevc(enabled: Boolean) {

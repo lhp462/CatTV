@@ -2,6 +2,7 @@ package cattv.state
 
 import cattv.model.Platform
 import cattv.model.Streamer
+import cattv.ui.player.VideoRenderMode
 import cattv.ui.player.VideoSharpenMode
 import cattv.ui.system.UiFormFactorMode
 import kotlinx.serialization.Serializable
@@ -52,6 +53,9 @@ interface SubscriptionStore {
   fun loadVideoSharpenMode(): VideoSharpenMode = VideoSharpenMode.Off
   fun saveVideoSharpenMode(value: VideoSharpenMode) {}
 
+  fun loadVideoRenderMode(): VideoRenderMode = VideoRenderMode.Auto
+  fun saveVideoRenderMode(value: VideoRenderMode) {}
+
   fun loadPreferHevc(): Boolean = true
   fun savePreferHevc(value: Boolean) {}
 
@@ -73,6 +77,7 @@ object InMemorySubscriptionStore : SubscriptionStore {
   private var simpleModes: List<SimpleModeEntry> = emptyList()
   private var searchHistory: List<String> = emptyList()
   private var videoSharpenMode: VideoSharpenMode = VideoSharpenMode.Off
+  private var videoRenderMode: VideoRenderMode = VideoRenderMode.Auto
   private var preferHevc: Boolean = true
   private var tunneledPlayback: Boolean = false
 
@@ -152,6 +157,12 @@ object InMemorySubscriptionStore : SubscriptionStore {
 
   override fun saveVideoSharpenMode(value: VideoSharpenMode) {
     videoSharpenMode = value
+  }
+
+  override fun loadVideoRenderMode(): VideoRenderMode = videoRenderMode
+
+  override fun saveVideoRenderMode(value: VideoRenderMode) {
+    videoRenderMode = value
   }
 
   override fun loadPreferHevc(): Boolean = preferHevc
