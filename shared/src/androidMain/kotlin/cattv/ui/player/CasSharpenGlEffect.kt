@@ -48,11 +48,10 @@ internal class CasSharpenGlEffect(
     private val useHdr: Boolean,
     private val modeProvider: () -> Int,
     private val sharpnessProvider: () -> Float,
-  ) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity = */ 1) {
+  ) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity = */ if (useHdr) 1 else 2) {
 
     private val glProgram: GlProgram
-    private var texelWidth: Float = 1f / 1920f
-    private var texelHeight: Float = 1f / 1080f
+    private val texelSizeUniform = floatArrayOf(1f / 1920f, 1f / 1080f)
 
     init {
       try {
@@ -70,8 +69,8 @@ internal class CasSharpenGlEffect(
     override fun shouldClearTextureBuffer(): Boolean = false
 
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
-      texelWidth = 1f / inputWidth.coerceAtLeast(1).toFloat()
-      texelHeight = 1f / inputHeight.coerceAtLeast(1).toFloat()
+      texelSizeUniform[0] = 1f / inputWidth.coerceAtLeast(1).toFloat()
+      texelSizeUniform[1] = 1f / inputHeight.coerceAtLeast(1).toFloat()
       return Size(inputWidth, inputHeight)
     }
 
@@ -79,11 +78,17 @@ internal class CasSharpenGlEffect(
       try {
         glProgram.use()
         glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, /* texUnitIndex = */ 0)
-        glProgram.setFloatsUniform("uTexelSize", floatArrayOf(texelWidth, texelHeight))
+        glProgram.setFloatsUniform("uTexelSize", texelSizeUniform)
         // Bypass SDR [0, 1] sharpening on HDR FP16/PQ inputs so highlights are never clipped/overexposed.
-        val effectiveMode = if (useHdr) 0f else modeProvider().toFloat()
-        glProgram.setFloatUniform("uMode", effectiveMode)
-        glProgram.setFloatUniform("uSharpness", sharpnessProvider().coerceIn(0f, 1f))
+        val effectiveMode = if (useHdr) 0 else modeProvider()
+        val s = sharpnessProvider().coerceIn(0f, 1f)
+        val shaderParam = when (effectiveMode) {
+          2 -> -1f / (8f - 3f * s) // CAS peak = -1.0 / mix(8.0, 5.0, s)
+          3 -> -0.14f - 0.08f * s  // FSR1 RCAS limit = mix(-0.14, -0.22, s)
+          else -> s
+        }
+        glProgram.setFloatUniform("uMode", effectiveMode.toFloat())
+        glProgram.setFloatUniform("uParam", shaderParam)
         glProgram.bindAttributesAndUniforms()
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GlUtil.checkGlError()
@@ -93,18 +98,31 @@ internal class CasSharpenGlEffect(
     }
 
     override fun release() {
-      super.release()
+      var releaseError: VideoFrameProcessingException? = null
       try {
-        glProgram.delete()
-      } catch (e: GlUtil.GlException) {
-        throw VideoFrameProcessingException(e)
+        super.release()
+      } catch (e: VideoFrameProcessingException) {
+        releaseError = e
+      } finally {
+        try {
+          glProgram.delete()
+        } catch (e: GlUtil.GlException) {
+          if (releaseError == null) {
+            releaseError = VideoFrameProcessingException(e)
+          } else {
+            releaseError.addSuppressed(e)
+          }
+        }
+      }
+      if (releaseError != null) {
+        throw releaseError
       }
     }
 
     private companion object {
       private const val VERTEX_SHADER = """
         attribute vec4 aFramePosition;
-        varying vec2 vTexSamplingCoord;
+        varying highp vec2 vTexSamplingCoord;
         void main() {
           gl_Position = aFramePosition;
           vTexSamplingCoord = vec2(aFramePosition.x * 0.5 + 0.5, aFramePosition.y * 0.5 + 0.5);
@@ -114,18 +132,19 @@ internal class CasSharpenGlEffect(
       private const val FRAGMENT_SHADER = """
         precision mediump float;
         uniform sampler2D uTexSampler;
-        uniform vec2 uTexelSize;
+        uniform highp vec2 uTexelSize;
         uniform float uMode;
-        uniform float uSharpness;
-        varying vec2 vTexSamplingCoord;
+        uniform float uParam;
+        varying highp vec2 vTexSamplingCoord;
 
         // AMD FSR1 fast approximate luma (2x cheaper ALU than full Rec.709 dot)
         float fastLuma(vec3 c) {
           return 0.5 * c.g + 0.25 * (c.r + c.b);
         }
 
-        float ditherNoise(vec2 fragCoord) {
-          float n = fract(52.9829189 * fract(dot(fragCoord, vec2(0.06711056, 0.00583715))));
+        float ditherNoise(highp vec2 fragCoord) {
+          highp vec2 magic = vec2(0.06711056, 0.00583715);
+          highp float n = fract(52.9829189 * fract(dot(fragCoord, magic)));
           return (n - 0.5) / 255.0;
         }
 
@@ -139,11 +158,11 @@ internal class CasSharpenGlEffect(
 
           // Mode 1: 5-tap Deband + Ordered Dither (eliminates 8-bit dark contour banding)
           if (uMode < 1.5) {
-            vec2 stepDiag = uTexelSize * 1.75;
-            vec3 d0 = texture2D(uTexSampler, vTexSamplingCoord + vec2(-stepDiag.x, -stepDiag.y)).rgb;
+            highp vec2 stepDiag = uTexelSize * 1.75;
+            vec3 d0 = texture2D(uTexSampler, vTexSamplingCoord - stepDiag).rgb;
             vec3 d1 = texture2D(uTexSampler, vTexSamplingCoord + vec2( stepDiag.x, -stepDiag.y)).rgb;
             vec3 d2 = texture2D(uTexSampler, vTexSamplingCoord + vec2(-stepDiag.x,  stepDiag.y)).rgb;
-            vec3 d3 = texture2D(uTexSampler, vTexSamplingCoord + vec2( stepDiag.x,  stepDiag.y)).rgb;
+            vec3 d3 = texture2D(uTexSampler, vTexSamplingCoord + stepDiag).rgb;
             vec3 avg = (d0 + d1 + d2 + d3) * 0.25;
             vec3 diff = abs(e - avg);
             float maxDiff = max(diff.r, max(diff.g, diff.b));
@@ -155,25 +174,27 @@ internal class CasSharpenGlEffect(
           }
 
           // Shared 5-tap cross neighborhood for both Mode 2 (CAS) and Mode 3 (FSR1 RCAS)
-          vec3 b = texture2D(uTexSampler, vTexSamplingCoord + vec2(0.0, -uTexelSize.y)).rgb;
-          vec3 d = texture2D(uTexSampler, vTexSamplingCoord + vec2(-uTexelSize.x, 0.0)).rgb;
-          vec3 f = texture2D(uTexSampler, vTexSamplingCoord + vec2(uTexelSize.x, 0.0)).rgb;
-          vec3 h = texture2D(uTexSampler, vTexSamplingCoord + vec2(0.0, uTexelSize.y)).rgb;
+          highp vec2 offX = vec2(uTexelSize.x, 0.0);
+          highp vec2 offY = vec2(0.0, uTexelSize.y);
+          vec3 b = texture2D(uTexSampler, vTexSamplingCoord - offY).rgb;
+          vec3 d = texture2D(uTexSampler, vTexSamplingCoord - offX).rgb;
+          vec3 f = texture2D(uTexSampler, vTexSamplingCoord + offX).rgb;
+          vec3 h = texture2D(uTexSampler, vTexSamplingCoord + offY).rgb;
 
-          // Mode 2: 5-tap AMD FidelityFX CAS
+          // Mode 2: 5-tap AMD FidelityFX CAS (uParam = precomputed peak)
           if (uMode < 2.5) {
             vec3 mn = min(min(min(d, e), min(f, b)), h);
             vec3 mx = max(max(max(d, e), max(f, b)), h);
             vec3 rcpM = 1.0 / max(mx, vec3(0.0001));
             vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) * rcpM, 0.0, 1.0));
-            float peak = -1.0 / mix(8.0, 5.0, clamp(uSharpness, 0.0, 1.0));
-            vec3 w = amp * peak;
+            vec3 w = amp * uParam;
             vec3 outRgb = clamp((e + (b + d + f + h) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
             gl_FragColor = vec4(outRgb, centerSample.a);
             return;
           }
 
           // Mode 3: Official 5-tap AMD FSR1 RCAS (Robust Contrast Adaptive Sharpening) with noise gate
+          // (uParam = precomputed rcasLimit)
           float lb = fastLuma(b);
           float ld = fastLuma(d);
           float le = fastLuma(e);
@@ -186,11 +207,10 @@ internal class CasSharpenGlEffect(
           float lMx = max(mx4, le);
 
           float hitMin = lMn / max(4.0 * mx4, 0.0001);
-          float hitMax = (1.0 - lMx) / max(4.0 * mn4 - 4.0, -0.0001);
+          float hitMax = (1.0 - lMx) / min(4.0 * mn4 - 4.0, -0.0001);
           float lobe = max(-hitMin, hitMax);
-          float rcasLimit = mix(-0.14, -0.22, clamp(uSharpness, 0.0, 1.0));
           float noiseGate = smoothstep(0.016, 0.060, lMx - lMn);
-          float w = clamp(lobe, rcasLimit, 0.0) * noiseGate;
+          float w = clamp(lobe, uParam, 0.0) * noiseGate;
 
           vec3 mnRgb = min(min(min(d, e), min(f, b)), h);
           vec3 mxRgb = max(max(max(d, e), max(f, b)), h);

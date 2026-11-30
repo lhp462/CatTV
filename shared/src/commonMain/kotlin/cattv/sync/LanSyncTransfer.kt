@@ -8,6 +8,7 @@ import cattv.repo.DouyuCategories
 import cattv.repo.HuyaCate1
 import cattv.state.AppState
 import cattv.state.SubscribedPartition
+import cattv.util.suspendRunCatching
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
@@ -53,6 +54,15 @@ private val lanSyncJson = Json {
   ignoreUnknownKeys = true
   isLenient = true
 }
+
+private val DOUYU_C2_ID_REGEX = Regex("^douyu:c2:(.+)$")
+private val HUYA_GID_REGEX = Regex("^huya:(.+)$")
+private val BILIBILI_AREA_REGEX = Regex("^bilibili:(\\d+):(\\d+)$")
+private val DOUYIN_PART_REGEX = Regex("^douyin:([^:]+):(.+)$")
+private val EXPLICIT_PORT_IPV6_REGEX = Regex("^\\w+://\\[[^\\]]+\\]:(\\d+)(/|\\?|$)")
+private val EXPLICIT_PORT_HOST_REGEX = Regex("^\\w+://[^/:?#]+:(\\d+)(/|\\?|$)")
+private val BRACKETED_IPV6_NO_PORT_REGEX = Regex("^\\[[^\\]]+\\]$")
+private val BRACKETED_IPV6_WITH_PORT_REGEX = Regex("^\\[[^\\]]+\\]:\\d+$")
 
 private fun platformFromDesktop(value: String): Platform? {
   return when (value.trim().uppercase()) {
@@ -241,7 +251,7 @@ private suspend fun mapDesktopCustomCategoriesToMobile(
           skipped += 1
           continue
         }
-        if (douyuCategories == null) douyuCategories = runCatching { appState.repo.fetchDouyuCategories() }.getOrNull()
+        if (douyuCategories == null) douyuCategories = suspendRunCatching { appState.repo.fetchDouyuCategories() }.getOrNull()
         val categories = douyuCategories
         if (categories == null) {
           skipped += 1
@@ -262,7 +272,7 @@ private suspend fun mapDesktopCustomCategoriesToMobile(
           skipped += 1
           continue
         }
-        if (huyaCategories == null) huyaCategories = runCatching { appState.repo.fetchHuyaCategories() }.getOrNull()
+        if (huyaCategories == null) huyaCategories = suspendRunCatching { appState.repo.fetchHuyaCategories() }.getOrNull()
         val categories = huyaCategories
         if (categories == null) {
           skipped += 1
@@ -282,7 +292,7 @@ private suspend fun mapDesktopCustomCategoriesToMobile(
           skipped += 1
           continue
         }
-        if (bilibiliCategories == null) bilibiliCategories = runCatching { appState.repo.fetchBilibiliCategories() }.getOrNull()
+        if (bilibiliCategories == null) bilibiliCategories = suspendRunCatching { appState.repo.fetchBilibiliCategories() }.getOrNull()
         val categories = bilibiliCategories
         if (categories == null) {
           skipped += 1
@@ -301,7 +311,7 @@ private suspend fun mapDesktopCustomCategoriesToMobile(
           skipped += 1
           continue
         }
-        if (douyinCategories == null) douyinCategories = runCatching { appState.repo.fetchDouyinCategories() }.getOrNull()
+        if (douyinCategories == null) douyinCategories = suspendRunCatching { appState.repo.fetchDouyinCategories() }.getOrNull()
         val categories = douyinCategories
         if (categories == null) {
           skipped += 1
@@ -396,9 +406,9 @@ private suspend fun exportMobilePartitionsAsDesktopCustomCategories(appState: Ap
   for (p in partitions) {
     when (p.platform) {
       Platform.Douyu -> {
-        val cate2Id = Regex("^douyu:c2:(.+)$").matchEntire(p.id)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val cate2Id = DOUYU_C2_ID_REGEX.matchEntire(p.id)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         if (cate2Id.isEmpty()) continue
-        if (douyuCategories == null) douyuCategories = runCatching { appState.repo.fetchDouyuCategories() }.getOrNull()
+        if (douyuCategories == null) douyuCategories = suspendRunCatching { appState.repo.fetchDouyuCategories() }.getOrNull()
         val categories = douyuCategories ?: continue
         val match = categories.cate1List.asSequence()
           .flatMap { it.cate2List.asSequence() }
@@ -416,9 +426,9 @@ private suspend fun exportMobilePartitionsAsDesktopCustomCategories(appState: Ap
         )
       }
       Platform.Huya -> {
-        val gid = Regex("^huya:(.+)$").matchEntire(p.id)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val gid = HUYA_GID_REGEX.matchEntire(p.id)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         if (gid.isEmpty()) continue
-        if (huyaCategories == null) huyaCategories = runCatching { appState.repo.fetchHuyaCategories() }.getOrNull()
+        if (huyaCategories == null) huyaCategories = suspendRunCatching { appState.repo.fetchHuyaCategories() }.getOrNull()
         val categories = huyaCategories ?: continue
         val match = categories.asSequence().flatMap { it.cate2List.asSequence() }.firstOrNull { it.gid == gid } ?: continue
         val href = match.href ?: continue
@@ -435,10 +445,10 @@ private suspend fun exportMobilePartitionsAsDesktopCustomCategories(appState: Ap
         )
       }
       Platform.Bilibili -> {
-        val m = Regex("^bilibili:(\\d+):(\\d+)$").matchEntire(p.id) ?: continue
+        val m = BILIBILI_AREA_REGEX.matchEntire(p.id) ?: continue
         val parentAreaId = m.groupValues[1].toIntOrNull() ?: continue
         val areaId = m.groupValues[2].toIntOrNull() ?: continue
-        if (bilibiliCategories == null) bilibiliCategories = runCatching { appState.repo.fetchBilibiliCategories() }.getOrNull()
+        if (bilibiliCategories == null) bilibiliCategories = suspendRunCatching { appState.repo.fetchBilibiliCategories() }.getOrNull()
         val categories = bilibiliCategories ?: continue
         val match = categories.asSequence()
           .flatMap { it.cate2List.asSequence() }
@@ -458,10 +468,10 @@ private suspend fun exportMobilePartitionsAsDesktopCustomCategories(appState: Ap
         )
       }
       Platform.Douyin -> {
-        val m = Regex("^douyin:([^:]+):(.+)$").matchEntire(p.id) ?: continue
+        val m = DOUYIN_PART_REGEX.matchEntire(p.id) ?: continue
         val partitionType = m.groupValues[1]
         val partition = m.groupValues[2]
-        if (douyinCategories == null) douyinCategories = runCatching { appState.repo.fetchDouyinCategories() }.getOrNull()
+        if (douyinCategories == null) douyinCategories = suspendRunCatching { appState.repo.fetchDouyinCategories() }.getOrNull()
         val categories = douyinCategories ?: continue
         val match = categories.asSequence()
           .flatMap { it.cate2List.asSequence() }
@@ -500,14 +510,22 @@ fun normalizeImportTarget(input: String, fallbackToken: String = LAN_SYNC_DEFAUL
 
   fun hasExplicitPort(value: String): Boolean {
     // scheme://host:port/... OR scheme://[ipv6]:port/...
-    return Regex("^\\w+://\\[[^\\]]+\\]:(\\d+)(/|\\?|$)").containsMatchIn(value) ||
-      Regex("^\\w+://[^/:?#]+:(\\d+)(/|\\?|$)").containsMatchIn(value)
+    return EXPLICIT_PORT_IPV6_REGEX.containsMatchIn(value) ||
+      EXPLICIT_PORT_HOST_REGEX.containsMatchIn(value)
   }
 
   val normalizedUrlText =
     if (!raw.contains("://") && (raw.contains("/") || raw.contains("?"))) {
-      // Allow inputs like "192.168.1.8:38999/cattv-sync?token=cattv" (missing scheme).
-      "http://$raw"
+      // Allow inputs like "192.168.1.8:38999/cattv-sync?token=cattv" or "fe80::1/cattv-sync?token=..." (missing scheme).
+      val splitIdx = raw.indexOfFirst { it == '/' || it == '?' }
+      val hostPart = raw.substring(0, splitIdx)
+      val rest = raw.substring(splitIdx)
+      val normalizedHost = if (hostPart.count { it == ':' } > 1 && !hostPart.startsWith("[")) {
+        "[$hostPart]"
+      } else {
+        hostPart
+      }
+      "http://$normalizedHost$rest"
     } else {
       raw
     }
@@ -517,10 +535,17 @@ fun normalizeImportTarget(input: String, fallbackToken: String = LAN_SYNC_DEFAUL
     val token = url.parameters["token"]?.takeIf { it.isNotBlank() } ?: fallbackToken
     val explicitPort = hasExplicitPort(normalizedUrlText)
     val port = if (explicitPort) url.port else LAN_SYNC_FIXED_PORT
-    val baseUrl = "${url.protocol.name}://${url.host}:$port"
+    val host = if (url.host.contains(":") && !url.host.startsWith("[")) "[${url.host}]" else url.host
+    val baseUrl = "${url.protocol.name}://$host:$port"
     return baseUrl to token
   }
 
-  val baseUrl = if (raw.contains(":")) "http://$raw" else "http://$raw:$LAN_SYNC_FIXED_PORT"
+  val baseUrl = when {
+    BRACKETED_IPV6_WITH_PORT_REGEX.matches(raw) -> "http://$raw"
+    BRACKETED_IPV6_NO_PORT_REGEX.matches(raw) -> "http://$raw:$LAN_SYNC_FIXED_PORT"
+    raw.count { it == ':' } > 1 && !raw.startsWith("[") -> "http://[$raw]:$LAN_SYNC_FIXED_PORT"
+    raw.contains(":") -> "http://$raw"
+    else -> "http://$raw:$LAN_SYNC_FIXED_PORT"
+  }
   return baseUrl to fallbackToken
 }

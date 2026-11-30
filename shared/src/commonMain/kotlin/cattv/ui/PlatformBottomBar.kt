@@ -84,7 +84,7 @@ fun PlatformBottomBar(
       DockItem(
         selected = homeSelected,
         label = "关注",
-        onClick = onHomeClick.takeUnless { switchingLoading } ?: {},
+        onClick = onHomeClick,
         focusRequester = homeFocusRequester,
         onFocusChanged = onDockFocusChanged,
       ) {
@@ -100,7 +100,7 @@ fun PlatformBottomBar(
         DockItem(
           selected = isSelected,
           label = platform.title,
-          onClick = { if (!switchingLoading) onPlatformClick(platform) },
+          onClick = { onPlatformClick(platform) },
           onFocusChanged = onDockFocusChanged,
         ) {
           val icon = when (platform) {

@@ -78,6 +78,7 @@ expect fun StreamPlayer(
   onVideoAspectRatioChanged: (Float?) -> Unit = {},
   onPlaybackStatsChanged: (StreamPlaybackStats) -> Unit = {},
   onSharpenAutoDisabled: () -> Unit = {},
+  onHardwareVideoDecoderFailed: () -> Unit = {},
   onStallDetected: (String) -> Unit = {},
   onHealthyPlayback: () -> Unit = {},
   onError: (String) -> Unit = {},

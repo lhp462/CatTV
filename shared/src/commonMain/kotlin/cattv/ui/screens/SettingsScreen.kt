@@ -33,12 +33,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -408,93 +412,98 @@ private fun UpdateSectionCard(
       )
     }
 
+    val isTv = LocalIsTv
+    val primaryLabel: String
+    val primaryIcon: ImageVector
+    val primaryOnClick: () -> Unit
+    val showRecheckAction: Boolean
+    when (state) {
+      is AppUpdateState.UpdateAvailable -> {
+        primaryLabel = "立即下载更新 (${state.release.tagName})"
+        primaryIcon = Icons.Default.Download
+        primaryOnClick = { updateSession.startDownload(state.release) }
+        showRecheckAction = true
+      }
+      is AppUpdateState.Downloading -> {
+        primaryLabel = "取消下载"
+        primaryIcon = Icons.Default.Close
+        primaryOnClick = { updateSession.cancelDownload() }
+        showRecheckAction = false
+      }
+      is AppUpdateState.ReadyToInstall -> {
+        primaryLabel = if (state.needsInstallPermission) "已授权，立即安装" else "立即安装 (${state.release.tagName})"
+        primaryIcon = Icons.Default.CheckCircle
+        primaryOnClick = { updateSession.installReady() }
+        showRecheckAction = true
+      }
+      is AppUpdateState.Error -> {
+        if (state.release != null) {
+          primaryLabel = "重试下载"
+          primaryIcon = Icons.Default.Download
+          primaryOnClick = { updateSession.startDownload(state.release) }
+          showRecheckAction = true
+        } else {
+          primaryLabel = "重新检查更新"
+          primaryIcon = Icons.Default.Refresh
+          primaryOnClick = { updateSession.checkForUpdate(manual = true) }
+          showRecheckAction = false
+        }
+      }
+      AppUpdateState.Checking -> {
+        primaryLabel = "正在检查更新…"
+        primaryIcon = Icons.Default.Refresh
+        primaryOnClick = {}
+        showRecheckAction = false
+      }
+      AppUpdateState.Idle, is AppUpdateState.UpToDate -> {
+        primaryLabel = "检查更新"
+        primaryIcon = Icons.Default.Refresh
+        primaryOnClick = { updateSession.checkForUpdate(manual = true) }
+        showRecheckAction = false
+      }
+    }
+
+    var secondaryFocused by remember { mutableStateOf(false) }
+    var actionsHadFocus by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isTv, showRecheckAction) {
+      if (isTv && !showRecheckAction && secondaryFocused) {
+        secondaryFocused = false
+        withFrameNanos { }
+        runCatching { primaryFocusRequester.requestFocus() }
+      }
+    }
+
+    LaunchedEffect(isTv, state::class) {
+      if (isTv && actionsHadFocus) {
+        withFrameNanos { }
+        if (!actionsHadFocus) {
+          runCatching { primaryFocusRequester.requestFocus() }
+        }
+      }
+    }
+
+    // Single stable primary CategoryPill callsite preserves TV focus across all AppUpdateState transitions.
     FlowRow(
       horizontalArrangement = Arrangement.spacedBy(12.dp),
       verticalArrangement = Arrangement.spacedBy(10.dp),
+      modifier = Modifier.onFocusChanged { actionsHadFocus = it.hasFocus },
     ) {
-      when (state) {
-        is AppUpdateState.UpdateAvailable -> {
-          CategoryPill(
-            label = "立即下载更新 (${state.release.tagName})",
-            selected = true,
-            leadingIcon = Icons.Default.Download,
-            onClick = { updateSession.startDownload(state.release) },
-            modifier = Modifier.focusRequester(primaryFocusRequester),
-          )
-          CategoryPill(
-            label = "重新检查",
-            selected = false,
-            leadingIcon = Icons.Default.Refresh,
-            onClick = { updateSession.checkForUpdate(manual = true) },
-          )
-        }
-        is AppUpdateState.Downloading -> {
-          CategoryPill(
-            label = "取消下载",
-            selected = true,
-            leadingIcon = Icons.Default.Close,
-            onClick = { updateSession.cancelDownload() },
-            modifier = Modifier.focusRequester(primaryFocusRequester),
-          )
-        }
-        is AppUpdateState.ReadyToInstall -> {
-          CategoryPill(
-            label = if (state.needsInstallPermission) "已授权，立即安装" else "立即安装 (${state.release.tagName})",
-            selected = true,
-            leadingIcon = Icons.Default.CheckCircle,
-            onClick = { updateSession.installReady() },
-            modifier = Modifier.focusRequester(primaryFocusRequester),
-          )
-          CategoryPill(
-            label = "重新检查",
-            selected = false,
-            leadingIcon = Icons.Default.Refresh,
-            onClick = { updateSession.checkForUpdate(manual = true) },
-          )
-        }
-        is AppUpdateState.Error -> {
-          if (state.release != null) {
-            CategoryPill(
-              label = "重试下载",
-              selected = true,
-              leadingIcon = Icons.Default.Download,
-              onClick = { updateSession.startDownload(state.release) },
-              modifier = Modifier.focusRequester(primaryFocusRequester),
-            )
-            CategoryPill(
-              label = "重新检查",
-              selected = false,
-              leadingIcon = Icons.Default.Refresh,
-              onClick = { updateSession.checkForUpdate(manual = true) },
-            )
-          } else {
-            CategoryPill(
-              label = "重新检查更新",
-              selected = true,
-              leadingIcon = Icons.Default.Refresh,
-              onClick = { updateSession.checkForUpdate(manual = true) },
-              modifier = Modifier.focusRequester(primaryFocusRequester),
-            )
-          }
-        }
-        AppUpdateState.Checking -> {
-          CategoryPill(
-            label = "正在检查更新…",
-            selected = true,
-            leadingIcon = Icons.Default.Refresh,
-            onClick = {},
-            modifier = Modifier.focusRequester(primaryFocusRequester),
-          )
-        }
-        AppUpdateState.Idle, is AppUpdateState.UpToDate -> {
-          CategoryPill(
-            label = "检查更新",
-            selected = true,
-            leadingIcon = Icons.Default.Refresh,
-            onClick = { updateSession.checkForUpdate(manual = true) },
-            modifier = Modifier.focusRequester(primaryFocusRequester),
-          )
-        }
+      CategoryPill(
+        label = primaryLabel,
+        selected = true,
+        leadingIcon = primaryIcon,
+        onClick = primaryOnClick,
+        modifier = Modifier.focusRequester(primaryFocusRequester),
+      )
+      if (showRecheckAction) {
+        CategoryPill(
+          label = "重新检查",
+          selected = false,
+          leadingIcon = Icons.Default.Refresh,
+          onClick = { updateSession.checkForUpdate(manual = true) },
+          modifier = Modifier.onFocusChanged { secondaryFocused = it.isFocused || it.hasFocus },
+        )
       }
     }
   }

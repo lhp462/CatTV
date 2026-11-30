@@ -45,12 +45,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -91,6 +92,7 @@ import cattv.ui.components.tvFocusRing
 import cattv.ui.components.tvMenuKeySupport
 import cattv.ui.system.LocalIsTv
 import cattv.util.normalizeHttpUrl
+import cattv.util.suspendRunCatching
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -155,8 +157,22 @@ fun HomeScreen(
   var quickActionTarget by remember { mutableStateOf<Streamer?>(null) }
   var refreshing by remember { mutableStateOf(false) }
   val scope = rememberCoroutineScope()
-  val gridState = rememberLazyGridState()
+  val (savedScrollIndex, savedScrollOffset) = remember { appState.getScrollPosition("home") }
+  val gridState = rememberLazyGridState(
+    initialFirstVisibleItemIndex = savedScrollIndex,
+    initialFirstVisibleItemScrollOffset = savedScrollOffset,
+  )
   val restoreFocusRequester = remember { FocusRequester() }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      appState.updateCatalogScrollPosition(
+        cacheKey = "home",
+        firstVisibleIndex = gridState.firstVisibleItemIndex,
+        firstVisibleOffset = gridState.firstVisibleItemScrollOffset,
+      )
+    }
+  }
 
   val targetRestoreKey = appState.lastFocusedStreamerKey
   LaunchedEffect(isTv, targetRestoreKey, pinnedStreamers.size, liveGridItems.size, offlineGridItems.size) {
@@ -167,19 +183,23 @@ fun HomeScreen(
         delay(35)
         runCatching { restoreFocusRequester.requestFocus() }
       }
+      appState.consumeLastFocusedStreamerKey(targetRestoreKey)
     }
   }
 
   var draggingKey by remember { mutableStateOf<String?>(null) }
   var dragOffset by remember { mutableStateOf(Offset.Zero) }
-  var moveCount by remember { mutableIntStateOf(0) }
+  val latestUnpinnedItems by rememberUpdatedState(unpinnedItems)
 
   fun triggerRefresh() {
     if (refreshing) return
     scope.launch {
       refreshing = true
-      runCatching { appState.refreshFollowedStreamerCards() }
-      refreshing = false
+      try {
+        suspendRunCatching { appState.refreshFollowedStreamerCards() }
+      } finally {
+        refreshing = false
+      }
     }
   }
 
@@ -239,6 +259,7 @@ fun HomeScreen(
     val itemKey = appState.streamerKey(streamer)
     val isRestoreTarget = isTv && targetRestoreKey == itemKey
     val isDragging = canDragReorder && draggingKey == itemKey
+    val latestStreamer by rememberUpdatedState(streamer)
 
     HomeStreamerCard(
       streamer = streamer,
@@ -270,7 +291,7 @@ fun HomeScreen(
           if (!canDragReorder) {
             Modifier
           } else {
-            Modifier.pointerInput(itemKey, moveCount) {
+            Modifier.pointerInput(itemKey) {
               detectDragGesturesAfterLongPress(
                 onDragStart = {
                   draggingKey = itemKey
@@ -297,12 +318,14 @@ fun HomeScreen(
                     y = draggingInfo.offset.y + dragOffset.y + draggingInfo.size.height / 2f,
                   )
 
+                  val currentUnpinned = latestUnpinnedItems
+                  val currentIsLive = latestStreamer.isLive
                   val targetInfo = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
                     val targetKey = info.key as? String ?: return@firstOrNull false
                     if (targetKey == itemKey || !targetKey.contains(':')) return@firstOrNull false
-                    val candidate = unpinnedItems.firstOrNull { appState.streamerKey(it) == targetKey }
+                    val candidate = currentUnpinned.firstOrNull { appState.streamerKey(it) == targetKey }
                       ?: return@firstOrNull false
-                    if (candidate.isLive != streamer.isLive) return@firstOrNull false
+                    if (candidate.isLive != currentIsLive) return@firstOrNull false
                     val left = info.offset.x.toFloat()
                     val top = info.offset.y.toFloat()
                     val right = left + info.size.width
@@ -321,7 +344,6 @@ fun HomeScreen(
                   )
                   appState.moveFollowedStreamer(fromIndex = fromBase, toIndex = toBase)
                   dragOffset += diff
-                  moveCount += 1
                 },
               )
             }
@@ -678,23 +700,6 @@ private fun StreamerQuickActionDialog(
       }
     }
   }
-}
-
-@Composable
-private fun QuickActionItem(
-  label: String,
-  onClick: () -> Unit,
-  modifier: Modifier = Modifier,
-  highlighted: Boolean = false,
-  danger: Boolean = false,
-) {
-  CatTvMenuItem(
-    label = label,
-    onClick = onClick,
-    modifier = modifier,
-    highlighted = highlighted,
-    danger = danger,
-  )
 }
 
 @Composable

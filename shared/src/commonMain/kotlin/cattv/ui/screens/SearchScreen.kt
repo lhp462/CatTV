@@ -63,7 +63,9 @@ import cattv.ui.components.StreamerCard
 import cattv.ui.components.StreamerCardStyle
 import cattv.ui.components.tvFocusRing
 import cattv.ui.system.LocalIsTv
+import cattv.util.suspendRunCatching
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 @Composable
@@ -85,9 +87,9 @@ fun SearchScreen(
   val scope = rememberCoroutineScope()
 
   var showBilibiliLoginDialog by remember { mutableStateOf(false) }
-  var bilibiliLoggedIn by remember { mutableStateOf(false) }
   var showDouyuLoginDialog by remember { mutableStateOf(false) }
-  var douyuLoggedIn by remember { mutableStateOf(false) }
+  val bilibiliLoggedIn = appState.bilibiliLoggedIn
+  val douyuLoggedIn = appState.douyuLoggedIn
   val searchInputFocusRequester = remember { FocusRequester() }
   val restoreFocusRequester = remember { FocusRequester() }
 
@@ -108,20 +110,24 @@ fun SearchScreen(
     focusManager.clearFocus(force = false)
     scope.launch {
       directJumping = true
-      val seed = Streamer(
-        platform = platform,
-        roomId = roomId,
-        name = "${platform.title}主播",
-        title = "房间 $roomId",
-        viewerText = "",
-        isLive = true,
-      )
-      val enriched = runCatching { appState.repo.fetchFollowedStreamerSnapshot(seed) }
-        .getOrNull()
-        ?.copy(platform = platform, roomId = roomId)
-        ?: seed
-      directJumping = false
-      appState.openPlayer(enriched, playlist = results.ifEmpty { listOf(enriched) })
+      try {
+        val seed = Streamer(
+          platform = platform,
+          roomId = roomId,
+          name = "${platform.title}主播",
+          title = "房间 $roomId",
+          viewerText = "",
+          isLive = true,
+        )
+        val enriched = suspendRunCatching { appState.repo.fetchFollowedStreamerSnapshot(seed) }
+          .getOrNull()
+          ?.copy(platform = platform, roomId = roomId)
+          ?: seed
+        ensureActive()
+        appState.openPlayer(enriched, playlist = results.ifEmpty { listOf(enriched) })
+      } finally {
+        directJumping = false
+      }
     }
   }
 
@@ -134,33 +140,37 @@ fun SearchScreen(
     }
 
     loading = true
-    delay(280)
-    runCatching { appState.repo.searchAnchors(platform = platform, keyword = trimmedQuery) }
-      .onSuccess {
-        results = it
-        if (it.isNotEmpty() && trimmedQuery.length >= 2) {
-          appState.addSearchHistory(trimmedQuery)
+    try {
+      delay(280)
+      suspendRunCatching { appState.repo.searchAnchors(platform = platform, keyword = trimmedQuery) }
+        .onSuccess { list ->
+          ensureActive()
+          val unique = list.distinctBy { appState.streamerKey(it) }
+          results = unique
+          if (unique.isNotEmpty() && trimmedQuery.length >= 2) {
+            appState.addSearchHistory(trimmedQuery)
+          }
         }
-      }
-      .onFailure {
-        results = emptyList()
-        error = it.message ?: "搜索失败"
-      }
-    loading = false
+        .onFailure {
+          ensureActive()
+          results = emptyList()
+          error = it.message ?: "搜索失败"
+        }
+    } finally {
+      loading = false
+    }
   }
 
   LaunchedEffect(platform) {
-    bilibiliLoggedIn = if (platform == Platform.Bilibili) {
-      !runCatching { appState.repo.getBilibiliCookie() }.getOrNull().isNullOrBlank()
+    if (platform == Platform.Bilibili) {
+      appState.refreshBilibiliLoginState()
     } else {
       showBilibiliLoginDialog = false
-      false
     }
-    douyuLoggedIn = if (platform == Platform.Douyu) {
-      !runCatching { appState.repo.getDouyuCookie() }.getOrNull().isNullOrBlank()
+    if (platform == Platform.Douyu) {
+      appState.refreshDouyuLoginState()
     } else {
       showDouyuLoginDialog = false
-      false
     }
   }
 
@@ -169,9 +179,7 @@ fun SearchScreen(
       repo = appState.repo,
       onDismissRequest = { showBilibiliLoginDialog = false },
       onLoginSuccess = {
-        scope.launch {
-          bilibiliLoggedIn = !runCatching { appState.repo.getBilibiliCookie() }.getOrNull().isNullOrBlank()
-        }
+        scope.launch { appState.refreshBilibiliLoginState() }
       },
     )
   }
@@ -181,9 +189,7 @@ fun SearchScreen(
       repo = appState.repo,
       onDismissRequest = { showDouyuLoginDialog = false },
       onLoginSuccess = {
-        scope.launch {
-          douyuLoggedIn = !runCatching { appState.repo.getDouyuCookie() }.getOrNull().isNullOrBlank()
-        }
+        scope.launch { appState.refreshDouyuLoginState() }
       },
     )
   }
@@ -210,12 +216,15 @@ fun SearchScreen(
     if (targetRestoreKey == null) -1
     else results.indexOfFirst { appState.streamerKey(it) == targetRestoreKey }
   }
-  LaunchedEffect(isTv, loading, restoreIdx) {
-    if (!isTv) return@LaunchedEffect
-    if (!loading && restoreIdx >= 0) {
+  LaunchedEffect(isTv, loading, restoreIdx, targetRestoreKey) {
+    if (!isTv || loading || targetRestoreKey == null) return@LaunchedEffect
+    if (restoreIdx >= 0) {
       withFrameNanos { }
       delay(35)
       runCatching { restoreFocusRequester.requestFocus() }
+      appState.consumeLastFocusedStreamerKey(targetRestoreKey)
+    } else if (results.isNotEmpty()) {
+      appState.consumeLastFocusedStreamerKey(targetRestoreKey)
     }
   }
 
@@ -302,10 +311,7 @@ fun SearchScreen(
                 IconButton(
                   onClick = {
                     if (bilibiliLoggedIn) {
-                      scope.launch {
-                        appState.repo.clearBilibiliCookie()
-                        bilibiliLoggedIn = false
-                      }
+                      scope.launch { appState.logoutBilibili() }
                     } else {
                       showBilibiliLoginDialog = true
                     }
@@ -325,10 +331,7 @@ fun SearchScreen(
                 IconButton(
                   onClick = {
                     if (douyuLoggedIn) {
-                      scope.launch {
-                        appState.repo.clearDouyuCookie()
-                        douyuLoggedIn = false
-                      }
+                      scope.launch { appState.logoutDouyu() }
                     } else {
                       showDouyuLoginDialog = true
                     }
@@ -370,10 +373,7 @@ fun SearchScreen(
             selected = !bilibiliLoggedIn,
             onClick = {
               if (bilibiliLoggedIn) {
-                scope.launch {
-                  appState.repo.clearBilibiliCookie()
-                  bilibiliLoggedIn = false
-                }
+                scope.launch { appState.logoutBilibili() }
               } else {
                 showBilibiliLoginDialog = true
               }
@@ -385,10 +385,7 @@ fun SearchScreen(
             selected = !douyuLoggedIn,
             onClick = {
               if (douyuLoggedIn) {
-                scope.launch {
-                  appState.repo.clearDouyuCookie()
-                  douyuLoggedIn = false
-                }
+                scope.launch { appState.logoutDouyu() }
               } else {
                 showDouyuLoginDialog = true
               }

@@ -165,6 +165,8 @@ interface CatTvRepository {
 
   suspend fun getBilibiliCookie(): String?
 
+  suspend fun isBilibiliLoggedIn(): Boolean = !getBilibiliCookie().isNullOrBlank()
+
   suspend fun mergeBilibiliCookie(cookieHeader: String)
 
   suspend fun clearBilibiliCookie()
@@ -174,6 +176,8 @@ interface CatTvRepository {
   suspend fun pollDouyuQrCode(code: String): DouyuQrPollResult
 
   suspend fun getDouyuCookie(): String?
+
+  suspend fun isDouyuLoggedIn(): Boolean = !getDouyuCookie().isNullOrBlank()
 
   suspend fun mergeDouyuCookie(cookieHeader: String)
 

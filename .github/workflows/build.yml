@@ -35,6 +35,21 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Verify tag matches versionName
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          gradle_version="$(grep -oP 'versionName\s*=\s*"\K[^"]+' androidApp/build.gradle.kts)"
+          if [ -z "$gradle_version" ]; then
+            echo "::error::Failed to extract versionName from androidApp/build.gradle.kts"
+            exit 1
+          fi
+          expected_tag="v${gradle_version}"
+          if [ "$GITHUB_REF_NAME" != "$expected_tag" ]; then
+            echo "::error::Tag ($GITHUB_REF_NAME) does not match androidApp/build.gradle.kts versionName ($expected_tag)"
+            exit 1
+          fi
+          echo "Verified tag $GITHUB_REF_NAME matches versionName $gradle_version"
+
       - name: Restore signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -42,8 +57,18 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::warning::KEYSTORE_BASE64 secret not set - APK will be signed with a throwaway debug key"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            missing=()
+            [ -z "$KEYSTORE_BASE64" ] && missing+=("KEYSTORE_BASE64")
+            [ -z "$KEYSTORE_PASSWORD" ] && missing+=("KEYSTORE_PASSWORD")
+            [ -z "$KEY_ALIAS" ] && missing+=("KEY_ALIAS")
+            [ -z "$KEY_PASSWORD" ] && missing+=("KEY_PASSWORD")
+            if [ ${#missing[@]} -gt 0 ]; then
+              echo "::error::Missing required release signing secret(s) for tag $GITHUB_REF_NAME: ${missing[*]}"
+              exit 1
+            fi
+          elif [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::warning::Signing secrets not fully configured - non-tag APK will be signed with a throwaway debug key"
             exit 0
           fi
           mkdir -p androidApp/keystore
@@ -59,6 +84,25 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew :androidApp:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify release APK signature
+        run: |
+          apk_path="androidApp/build/outputs/apk/release/androidApp-release.apk"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          apksigner_bin="$(ls -1 "$sdk_root"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$apksigner_bin" ] || [ ! -x "$apksigner_bin" ]; then
+            echo "::error::apksigner not found under $sdk_root/build-tools"
+            exit 1
+          fi
+          echo "Using apksigner: $apksigner_bin"
+          "$apksigner_bin" verify --verbose --print-certs "$apk_path"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            certs="$("$apksigner_bin" verify --print-certs "$apk_path")"
+            if echo "$certs" | grep -qi "CN=Android Debug"; then
+              echo "::error::Release tag APK is signed with Android Debug key!"
+              exit 1
+            fi
+          fi
 
       - name: Name artifact
         id: meta
@@ -80,6 +124,12 @@ jobs:
           path: |
             ${{ steps.meta.outputs.apk_name }}
             ${{ steps.meta.outputs.apk_name }}.sha256
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.apk_name }}-mapping
+          path: androidApp/build/outputs/mapping/release/mapping.txt
           if-no-files-found: error
 
   release:
@@ -109,5 +159,7 @@ jobs:
         with:
           name: CatTV ${{ github.ref_name }}
           body_path: body.md
-          files: ${{ needs.build.outputs.apk_name }}
+          files: |
+            ${{ needs.build.outputs.apk_name }}
+            ${{ needs.build.outputs.apk_name }}.sha256
           make_latest: true

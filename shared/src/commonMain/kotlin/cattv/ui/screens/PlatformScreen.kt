@@ -26,17 +26,19 @@ fun PlatformScreen(
 ) {
   val subscribedForPlatform = appState.subscribedPartitions.filter { it.platform == appState.selectedPlatform }
   if (appState.simpleModeForSelectedPlatform && subscribedForPlatform.isNotEmpty()) {
-    SimpleModePlatformScreen(
-      appState = appState,
-      partitions = subscribedForPlatform,
-      bilibiliLoggedIn = bilibiliLoggedIn,
-      onOpenBilibiliLogin = onOpenBilibiliLogin,
-      onLogoutBilibili = onLogoutBilibili,
-      douyuLoggedIn = douyuLoggedIn,
-      onOpenDouyuLogin = onOpenDouyuLogin,
-      onLogoutDouyu = onLogoutDouyu,
-      modifier = modifier.fillMaxSize(),
-    )
+    key(appState.selectedPlatform) {
+      SimpleModePlatformScreen(
+        appState = appState,
+        partitions = subscribedForPlatform,
+        bilibiliLoggedIn = bilibiliLoggedIn,
+        onOpenBilibiliLogin = onOpenBilibiliLogin,
+        onLogoutBilibili = onLogoutBilibili,
+        douyuLoggedIn = douyuLoggedIn,
+        onOpenDouyuLogin = onOpenDouyuLogin,
+        onLogoutDouyu = onLogoutDouyu,
+        modifier = modifier.fillMaxSize(),
+      )
+    }
     return
   }
 

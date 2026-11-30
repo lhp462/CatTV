@@ -35,12 +35,31 @@ actual fun SystemBarsEffect(
       val controller = WindowCompat.getInsetsController(window, view)
       val prevLightStatus = controller.isAppearanceLightStatusBars
       val prevLightNav = controller.isAppearanceLightNavigationBars
-      val prevStatusBarColor = window.statusBarColor
-      val prevNavBarColor = window.navigationBarColor
 
-      // Draw behind the system bars; content background will show through.
-      window.statusBarColor = Color.TRANSPARENT
-      window.navigationBarColor = Color.TRANSPARENT
+      val useLegacyBarColors = Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM
+      @Suppress("DEPRECATION")
+      val prevStatusBarColor = if (useLegacyBarColors) window.statusBarColor else Color.TRANSPARENT
+      @Suppress("DEPRECATION")
+      val prevNavBarColor = if (useLegacyBarColors) window.navigationBarColor else Color.TRANSPARENT
+
+      val prevStatusContrast = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        window.isStatusBarContrastEnforced
+      } else {
+        false
+      }
+      val prevNavContrast = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        window.isNavigationBarContrastEnforced
+      } else {
+        false
+      }
+
+      // Android 15 (API 35+) enforces edge-to-edge transparent bars and deprecates bar color setters.
+      if (useLegacyBarColors) {
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
+      }
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         window.isStatusBarContrastEnforced = false
         window.isNavigationBarContrastEnforced = false
@@ -50,8 +69,16 @@ actual fun SystemBarsEffect(
       controller.isAppearanceLightNavigationBars = !darkTheme
 
       onDispose {
-        window.statusBarColor = prevStatusBarColor
-        window.navigationBarColor = prevNavBarColor
+        if (useLegacyBarColors) {
+          @Suppress("DEPRECATION")
+          window.statusBarColor = prevStatusBarColor
+          @Suppress("DEPRECATION")
+          window.navigationBarColor = prevNavBarColor
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          window.isStatusBarContrastEnforced = prevStatusContrast
+          window.isNavigationBarContrastEnforced = prevNavContrast
+        }
         controller.isAppearanceLightStatusBars = prevLightStatus
         controller.isAppearanceLightNavigationBars = prevLightNav
       }

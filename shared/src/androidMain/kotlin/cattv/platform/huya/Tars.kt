@@ -22,6 +22,7 @@ internal object Tars {
   private const val TYPE_STRUCT_END = 11
   private const val TYPE_ZERO_TAG = 12
   private const val TYPE_SIMPLE_LIST = 13
+  private const val MAX_DEPTH = 32
 
   class Output {
     private val out = ByteArrayOutputStream()
@@ -142,8 +143,20 @@ internal object Tars {
     private val endExclusive: Int = data.size,
   ) {
     private var pos: Int = start
+    private var structDepth: Int = 0
+
+    init {
+      require(start >= 0 && endExclusive >= start && endExclusive <= data.size) {
+        "TARS invalid slice [$start, $endExclusive) for size=${data.size}"
+      }
+    }
 
     private fun remaining(): Int = endExclusive - pos
+
+    private fun advance(len: Int) {
+      if (len < 0 || len > endExclusive - pos) error("TARS skip overflow len=$len")
+      pos += len
+    }
 
     private fun readU8(): Int {
       if (pos >= endExclusive) error("TARS eof")
@@ -151,7 +164,7 @@ internal object Tars {
     }
 
     private fun readI16Raw(): Short {
-      if (pos + 2 > endExclusive) error("TARS eof i16")
+      if (2 > endExclusive - pos) error("TARS eof i16")
       val b0 = data[pos].toInt() and 0xff
       val b1 = data[pos + 1].toInt() and 0xff
       pos += 2
@@ -159,7 +172,7 @@ internal object Tars {
     }
 
     private fun readI32Raw(): Int {
-      if (pos + 4 > endExclusive) error("TARS eof i32")
+      if (4 > endExclusive - pos) error("TARS eof i32")
       val b0 = data[pos].toInt() and 0xff
       val b1 = data[pos + 1].toInt() and 0xff
       val b2 = data[pos + 2].toInt() and 0xff
@@ -183,7 +196,7 @@ internal object Tars {
       val type = b and 0x0f
       var tag = (b ushr 4) and 0x0f
       if (tag == 15) {
-        if (pos + 1 >= endExclusive) return -1
+        if (2 > endExclusive - pos) return -1
         tag = data[pos + 1].toInt() and 0xff
       }
       return (tag shl 8) or type
@@ -197,34 +210,37 @@ internal object Tars {
       return (tag shl 8) or type
     }
 
-    private fun skipField(type: Int) {
+    private fun skipField(type: Int, depth: Int = 0) {
+      if (structDepth + depth > MAX_DEPTH) error("TARS max nesting depth exceeded")
       when (type) {
-        TYPE_BYTE -> pos += 1
-        TYPE_SHORT -> pos += 2
-        TYPE_INT, TYPE_FLOAT -> pos += 4
-        TYPE_LONG, TYPE_DOUBLE -> pos += 8
+        TYPE_BYTE -> advance(1)
+        TYPE_SHORT -> advance(2)
+        TYPE_INT, TYPE_FLOAT -> advance(4)
+        TYPE_LONG, TYPE_DOUBLE -> advance(8)
         TYPE_STRING1 -> {
           val len = readU8()
-          pos += len
+          advance(len)
         }
         TYPE_STRING4 -> {
           val len = readI32Raw()
-          pos += len
+          advance(len)
         }
         TYPE_MAP -> {
-          val len = readInt32(0, required = true, defaultValue = 0)
+          val len = readInt32(0, required = true, defaultValue = 0, depth = depth + 1)
+          if (len < 0 || len > remaining() / 2) error("TARS bad map len=$len")
           for (i in 0 until len) {
             val kh = readPackedHead()
-            skipField(kh and 0xff)
+            skipField(kh and 0xff, depth + 1)
             val vh = readPackedHead()
-            skipField(vh and 0xff)
+            skipField(vh and 0xff, depth + 1)
           }
         }
         TYPE_LIST -> {
-          val len = readInt32(0, required = true, defaultValue = 0)
+          val len = readInt32(0, required = true, defaultValue = 0, depth = depth + 1)
+          if (len < 0 || len > remaining()) error("TARS bad list len=$len")
           for (i in 0 until len) {
             val h = readPackedHead()
-            skipField(h and 0xff)
+            skipField(h and 0xff, depth + 1)
           }
         }
         TYPE_STRUCT_BEGIN -> {
@@ -232,22 +248,21 @@ internal object Tars {
             val h = readPackedHead()
             val t = h and 0xff
             if (t == TYPE_STRUCT_END) break
-            skipField(t)
+            skipField(t, depth + 1)
           }
         }
         TYPE_ZERO_TAG -> Unit
         TYPE_SIMPLE_LIST -> {
           val elem = readPackedHead()
           require((elem and 0xff) == TYPE_BYTE) { "simple_list elem type must be BYTE" }
-          val len = readInt32(0, required = true, defaultValue = 0)
-          pos += len
+          val len = readInt32(0, required = true, defaultValue = 0, depth = depth + 1)
+          advance(len)
         }
         else -> error("Unsupported TARS type: $type")
       }
-      if (pos > endExclusive) error("TARS skip overflow")
     }
 
-    private fun skipToTag(targetTag: Int): Int {
+    private fun skipToTag(targetTag: Int, depth: Int = 0): Int {
       while (true) {
         val packed = peekPackedHead()
         if (packed < 0) return -1
@@ -257,7 +272,7 @@ internal object Tars {
         when {
           tag < targetTag -> {
             val h = readPackedHead()
-            skipField(h and 0xff)
+            skipField(h and 0xff, depth)
           }
           tag == targetTag -> {
             val h = readPackedHead()
@@ -268,8 +283,8 @@ internal object Tars {
       }
     }
 
-    fun readInt32(tag: Int, required: Boolean, defaultValue: Int): Int {
-      val type = skipToTag(tag)
+    fun readInt32(tag: Int, required: Boolean, defaultValue: Int, depth: Int = 0): Int {
+      val type = skipToTag(tag, depth)
       if (type < 0) return if (required) error("Missing required tag=$tag") else defaultValue
       return when (type) {
         TYPE_ZERO_TAG -> 0
@@ -283,8 +298,8 @@ internal object Tars {
       }
     }
 
-    fun readInt64(tag: Int, required: Boolean, defaultValue: Long): Long {
-      val type = skipToTag(tag)
+    fun readInt64(tag: Int, required: Boolean, defaultValue: Long, depth: Int = 0): Long {
+      val type = skipToTag(tag, depth)
       if (type < 0) return if (required) error("Missing required tag=$tag") else defaultValue
       return when (type) {
         TYPE_ZERO_TAG -> 0L
@@ -310,7 +325,7 @@ internal object Tars {
         TYPE_STRING4 -> readI32Raw()
         else -> error("Tag=$tag expected string, got type=$type")
       }
-      if (len < 0 || pos + len > endExclusive) error("TARS bad string len=$len")
+      if (len < 0 || len > endExclusive - pos) error("TARS bad string len=$len")
       val start = pos
       pos += len
       return (start.toLong() shl 32) or (len.toLong() and 0xFFFFFFFFL)
@@ -326,7 +341,7 @@ internal object Tars {
       val elem = readPackedHead()
       if ((elem and 0xff) != TYPE_BYTE) return -1L
       val len = readInt32(0, required = true, defaultValue = 0)
-      if (len < 0 || pos + len > endExclusive) return -1L
+      if (len < 0 || len > endExclusive - pos) return -1L
       val start = pos
       pos += len
       return (start.toLong() shl 32) or (len.toLong() and 0xFFFFFFFFL)
@@ -349,17 +364,19 @@ internal object Tars {
           val elem = readPackedHead()
           require((elem and 0xff) == TYPE_BYTE) { "simple_list elem type must be BYTE" }
           val len = readInt32(0, required = true, defaultValue = 0)
-          if (len < 0 || pos + len > endExclusive) error("TARS bad bytes len=$len")
+          if (len < 0 || len > endExclusive - pos) error("TARS bad bytes len=$len")
           val b = data.copyOfRange(pos, pos + len)
           pos += len
           b
         }
         TYPE_LIST -> {
           val len = readInt32(0, required = true, defaultValue = 0)
+          if (len < 0 || len > remaining() / 2) error("TARS bad byte list len=$len")
           val out = ByteArray(len)
           for (i in 0 until len) {
             val h = readPackedHead()
             require((h and 0xff) == TYPE_BYTE) { "byte list elem type must be BYTE" }
+            if (pos >= endExclusive) error("TARS eof byte list")
             out[i] = data[pos++]
           }
           out
@@ -368,42 +385,58 @@ internal object Tars {
       }
     }
 
-    fun <T> readStruct(tag: Int, required: Boolean, reader: (StructReader) -> T): T? {
-      val type = skipToTag(tag)
+    fun <T> readStruct(tag: Int, required: Boolean, depth: Int = 0, reader: (StructReader) -> T): T? {
+      if (structDepth + depth >= MAX_DEPTH) error("TARS max nesting depth exceeded")
+      val type = skipToTag(tag, depth)
       if (type < 0) return if (required) error("Missing required tag=$tag") else null
       if (type != TYPE_STRUCT_BEGIN) error("Tag=$tag expected struct_begin, got type=$type")
-      val sr = StructReader(this)
-      val res = reader(sr)
-      sr.finish()
-      return res
+      structDepth += 1
+      try {
+        val sr = StructReader(this, depth + 1)
+        val res = reader(sr)
+        sr.finish()
+        return res
+      } finally {
+        structDepth -= 1
+      }
     }
 
-    fun <T> readStructList(tag: Int, reader: (StructReader) -> T): List<T> {
-      val type = skipToTag(tag)
+    fun <T> readStructList(tag: Int, depth: Int = 0, reader: (StructReader) -> T): List<T> {
+      if (structDepth + depth >= MAX_DEPTH) error("TARS max nesting depth exceeded")
+      val type = skipToTag(tag, depth)
       if (type != TYPE_LIST) return emptyList()
-      val len = readInt32(0, required = true, defaultValue = 0)
+      val len = readInt32(0, required = true, defaultValue = 0, depth = depth + 1)
       if (len <= 0) return emptyList()
+      if (len > remaining()) error("TARS bad struct list len=$len")
       val out = ArrayList<T>(len.coerceAtMost(256))
       for (i in 0 until len) {
         val elemHead = readPackedHead()
         val elemType = elemHead and 0xff
         if (elemType == TYPE_STRUCT_BEGIN) {
-          val sr = StructReader(this)
-          out.add(reader(sr))
-          sr.finish()
+          structDepth += 1
+          try {
+            val sr = StructReader(this, depth + 1)
+            out.add(reader(sr))
+            sr.finish()
+          } finally {
+            structDepth -= 1
+          }
         } else {
-          skipField(elemType)
+          skipField(elemType, depth + 1)
         }
       }
       return out
     }
 
-    class StructReader(private val input: Input) {
+    class StructReader(
+      private val input: Input,
+      private val depth: Int = 0,
+    ) {
       fun readInt32(tag: Int, defaultValue: Int = 0): Int =
-        input.readInt32(tag, required = false, defaultValue = defaultValue)
+        input.readInt32(tag, required = false, defaultValue = defaultValue, depth = depth)
 
       fun readInt64(tag: Int, defaultValue: Long = 0L): Long =
-        input.readInt64(tag, required = false, defaultValue = defaultValue)
+        input.readInt64(tag, required = false, defaultValue = defaultValue, depth = depth)
 
       fun readSimpleBytesSliceRange(tag: Int): Long = input.readSimpleBytesSliceRange(tag)
 
@@ -417,7 +450,7 @@ internal object Tars {
           val h = input.readPackedHead()
           val t = h and 0xff
           if (t == TYPE_STRUCT_END) break
-          input.skipField(t)
+          input.skipField(t, depth)
         }
       }
     }

@@ -38,16 +38,17 @@ kotlin {
     val androidMain by getting {
       dependencies {
         val ktorVersion = "2.3.12"
-        implementation("io.ktor:ktor-client-cio:$ktorVersion")
         implementation("io.ktor:ktor-client-okhttp:$ktorVersion")
         implementation("io.ktor:ktor-client-logging:$ktorVersion")
-        implementation("io.ktor:ktor-client-websockets:$ktorVersion")
-        implementation("io.ktor:ktor-server-core:$ktorVersion")
-        implementation("io.ktor:ktor-server-cio:$ktorVersion")
+        implementation("io.ktor:ktor-server-core:$ktorVersion") {
+          exclude(group = "org.fusesource.jansi")
+        }
+        implementation("io.ktor:ktor-server-cio:$ktorVersion") {
+          exclude(group = "org.fusesource.jansi")
+        }
         implementation("io.ktor:ktor-server-content-negotiation:$ktorVersion")
-        implementation("io.ktor:ktor-serialization-kotlinx-json:$ktorVersion")
-        implementation("com.squareup.okhttp3:okhttp:4.12.0")
-        implementation("io.coil-kt:coil-compose:2.6.0")
+        api("com.squareup.okhttp3:okhttp:4.12.0")
+        api("io.coil-kt:coil-compose:2.6.0")
         implementation("com.google.zxing:core:3.5.3")
         implementation("com.journeyapps:zxing-android-embedded:4.3.0")
         implementation("app.cash.quickjs:quickjs-android:0.9.2")
@@ -61,7 +62,6 @@ kotlin {
         implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
         implementation("androidx.media3:media3-extractor:$media3Version")
         implementation("androidx.media3:media3-effect:$media3Version")
-        implementation("androidx.media3:media3-ui:$media3Version")
       }
     }
   }

@@ -23,7 +23,10 @@ import cattv.state.SubscribedPartition
 import cattv.ui.components.CatalogPillOption
 import cattv.ui.components.LazyGridLoadMoreEffect
 import cattv.ui.components.PlatformCatalogView
+import cattv.util.suspendRunCatching
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private const val PAGE_SIZE = 20
@@ -44,6 +47,7 @@ fun DouyuHomeScreen(
   var selectedCate2: DouyuCate2? by remember { mutableStateOf(null) }
   var cate3List: List<DouyuCate3> by remember { mutableStateOf(emptyList()) }
   var selectedCate3: DouyuCate3? by remember { mutableStateOf(null) }
+  var loadedCate3ForCate2Id by remember { mutableStateOf<String?>(null) }
 
   var rooms: List<Streamer> by remember { mutableStateOf(initialSnap?.rooms.orEmpty()) }
   var loading by remember { mutableStateOf(initialSnap == null) }
@@ -53,6 +57,9 @@ fun DouyuHomeScreen(
   var refreshing by remember { mutableStateOf(false) }
   var skipInitialFetch by remember { mutableStateOf(initialSnap != null) }
 
+  var loadJob by remember { mutableStateOf<Job?>(null) }
+  var requestGen by remember { mutableIntStateOf(0) }
+
   val gridState = rememberLazyGridState(
     initialFirstVisibleItemIndex = initialSnap?.firstVisibleIndex ?: 0,
     initialFirstVisibleItemScrollOffset = initialSnap?.firstVisibleOffset ?: 0,
@@ -61,6 +68,8 @@ fun DouyuHomeScreen(
 
   DisposableEffect(Unit) {
     onDispose {
+      loadJob?.cancel()
+      loadJob = null
       appState.updateCatalogScrollPosition(
         cacheKey = DOUYU_CACHE_KEY,
         firstVisibleIndex = gridState.firstVisibleItemIndex,
@@ -71,7 +80,7 @@ fun DouyuHomeScreen(
 
   LaunchedEffect(Unit) {
     if (initialSnap == null) loading = true
-    val data = runCatching { appState.repo.fetchDouyuCategories() }
+    val data = suspendRunCatching { appState.repo.fetchDouyuCategories() }
       .onFailure {
         loading = false
         appState.platformSwitchLoading = false
@@ -82,7 +91,12 @@ fun DouyuHomeScreen(
     if (initialSnap != null) {
       val c1 = data.cate1List.firstOrNull { it.id == initialSnap.primaryKey } ?: data.cate1List.firstOrNull()
       val c2 = c1?.cate2List?.firstOrNull { it.id == initialSnap.secondaryKey } ?: c1?.cate2List?.firstOrNull()
-      val fetchedC3 = if (c2 != null) appState.repo.fetchDouyuThreeCate(c2.id) else emptyList()
+      val fetchedC3 = if (c2 != null) {
+        suspendRunCatching { appState.repo.fetchDouyuThreeCate(c2.id) }.getOrDefault(emptyList())
+      } else {
+        emptyList()
+      }
+      loadedCate3ForCate2Id = c2?.id
       cate3List = fetchedC3
       selectedCate3 = initialSnap.tertiaryKey?.let { tKey -> fetchedC3.firstOrNull { it.id == tKey } }
       selectedCate1 = c1
@@ -111,9 +125,6 @@ fun DouyuHomeScreen(
 
     val c1 = savedCate2?.first ?: data.cate1List.firstOrNull()
     val c2 = savedCate2?.second ?: c1?.cate2List?.firstOrNull()
-    if (c2 != null) {
-      cate3List = appState.repo.fetchDouyuThreeCate(c2.id)
-    }
     selectedCate1 = c1
     selectedCate2 = c2
     if (selectedCate2 == null) {
@@ -122,63 +133,117 @@ fun DouyuHomeScreen(
     }
   }
 
-  suspend fun loadPage(reset: Boolean) {
-    val cate2 = selectedCate2 ?: run {
-      if (reset) appState.platformSwitchLoading = false
-      return
+  LaunchedEffect(selectedCate2?.id) {
+    val cate2 = selectedCate2
+    if (cate2 == null) {
+      cate3List = emptyList()
+      loadedCate3ForCate2Id = null
+      return@LaunchedEffect
     }
-    if (reset) {
+    if (loadedCate3ForCate2Id == cate2.id) return@LaunchedEffect
+    cate3List = emptyList()
+    val fetched = suspendRunCatching { appState.repo.fetchDouyuThreeCate(cate2.id) }.getOrDefault(emptyList())
+    ensureActive()
+    cate3List = fetched
+    loadedCate3ForCate2Id = cate2.id
+  }
+
+  fun triggerLoadPage(
+    reset: Boolean,
+    scrollTopOnComplete: Boolean = false,
+    isRefresh: Boolean = false,
+  ): Job? {
+    val cate1 = selectedCate1
+    val cate2 = selectedCate2 ?: run {
+      if (reset) {
+        loading = false
+        if (isRefresh) refreshing = false
+        appState.platformSwitchLoading = false
+      }
+      return null
+    }
+    val cate3 = selectedCate3
+
+    if (!reset && (loading || loadingMore || !hasMore || loadJob?.isActive == true)) {
+      return null
+    }
+
+    val myGen = if (reset) {
+      loadJob?.cancel()
+      requestGen += 1
       rooms = emptyList()
       hasMore = true
       page = 0
+      loading = true
+      loadingMore = false
+      if (isRefresh) refreshing = true
+      requestGen
+    } else {
+      loadingMore = true
+      requestGen
     }
-    if (!hasMore) return
 
-    if (reset) loading = true else loadingMore = true
-    try {
-      val result: PagedResult<Streamer> = if (selectedCate3 != null) {
-        appState.repo.fetchDouyuLiveListByCate3(
-          cate3Id = selectedCate3!!.id,
-          page = (page + 1).coerceAtLeast(1),
-          limit = PAGE_SIZE,
-        )
-      } else {
-        appState.repo.fetchDouyuLiveListByCate2(
-          cate2Id = cate2.id,
-          offset = page * PAGE_SIZE,
-          limit = PAGE_SIZE,
-        )
-      }
+    val fetchPage = page
+    val job = scope.launch {
+      try {
+        val result: PagedResult<Streamer> = suspendRunCatching {
+          if (cate3 != null) {
+            appState.repo.fetchDouyuLiveListByCate3(
+              cate3Id = cate3.id,
+              page = (fetchPage + 1).coerceAtLeast(1),
+              limit = PAGE_SIZE,
+            )
+          } else {
+            appState.repo.fetchDouyuLiveListByCate2(
+              cate2Id = cate2.id,
+              offset = fetchPage * PAGE_SIZE,
+              limit = PAGE_SIZE,
+            )
+          }
+        }.getOrElse { PagedResult(emptyList(), total = null) }
 
-      val incoming = result.items
-      val old = rooms
-      val (merged, addedCount) = if (reset) {
-        incoming to incoming.size
-      } else {
-        val existing = old.asSequence().map { it.roomId }.toHashSet()
-        val added = incoming.filter { existing.add(it.roomId) }
-        (old + added) to added.size
+        ensureActive()
+        if (myGen != requestGen) return@launch
+
+        val incoming = result.items
+        val old = if (reset) emptyList() else rooms
+        val (merged, addedCount) = if (reset) {
+          val unique = incoming.distinctBy { it.roomId }
+          unique to unique.size
+        } else {
+          val existing = old.asSequence().map { it.roomId }.toHashSet()
+          val added = incoming.filter { existing.add(it.roomId) }
+          (old + added) to added.size
+        }
+        rooms = merged
+        hasMore = incoming.isNotEmpty() && addedCount > 0
+        page = fetchPage + 1
+        appState.saveCatalogSnapshot(
+          cacheKey = DOUYU_CACHE_KEY,
+          snapshot = PlatformCatalogSnapshot(
+            primaryKey = cate1?.id,
+            secondaryKey = cate2.id,
+            tertiaryKey = cate3?.id,
+            rooms = merged,
+            page = page,
+            hasMore = hasMore,
+            firstVisibleIndex = if (reset) 0 else gridState.firstVisibleItemIndex,
+            firstVisibleOffset = if (reset) 0 else gridState.firstVisibleItemScrollOffset,
+          ),
+        )
+        if (scrollTopOnComplete) {
+          gridState.scrollToItem(0)
+        }
+      } finally {
+        if (myGen == requestGen) {
+          if (reset) loading = false else loadingMore = false
+          if (isRefresh) refreshing = false
+          if (reset) appState.platformSwitchLoading = false
+        }
       }
-      rooms = merged
-      hasMore = incoming.isNotEmpty() && addedCount > 0
-      page += 1
-      appState.saveCatalogSnapshot(
-        cacheKey = DOUYU_CACHE_KEY,
-        snapshot = PlatformCatalogSnapshot(
-          primaryKey = selectedCate1?.id,
-          secondaryKey = cate2.id,
-          tertiaryKey = selectedCate3?.id,
-          rooms = merged,
-          page = page,
-          hasMore = hasMore,
-          firstVisibleIndex = if (reset) 0 else gridState.firstVisibleItemIndex,
-          firstVisibleOffset = if (reset) 0 else gridState.firstVisibleItemScrollOffset,
-        ),
-      )
-    } finally {
-      if (reset) loading = false else loadingMore = false
-      if (reset) appState.platformSwitchLoading = false
     }
+    loadJob = job
+    return job
   }
 
   LaunchedEffect(selectedCate2?.id, selectedCate3?.id) {
@@ -201,9 +266,10 @@ fun DouyuHomeScreen(
       appState.platformSwitchLoading = false
       return@LaunchedEffect
     }
+    loadJob?.cancel()
+    requestGen += 1
     delay(25)
-    loadPage(reset = true)
-    gridState.scrollToItem(0)
+    triggerLoadPage(reset = true, scrollTopOnComplete = true)?.join()
   }
 
   LazyGridLoadMoreEffect(
@@ -211,7 +277,7 @@ fun DouyuHomeScreen(
     enabled = !loading && !loadingMore && hasMore,
     itemCount = rooms.size,
   ) {
-    loadPage(reset = false)
+    triggerLoadPage(reset = false)?.join()
   }
 
   val currentPartition: SubscribedPartition? = when {
@@ -246,32 +312,36 @@ fun DouyuHomeScreen(
     onSelectPrimary = { key ->
       val c1 = categories.firstOrNull { it.id == key } ?: return@PlatformCatalogView
       if (selectedCate1?.id == c1.id) return@PlatformCatalogView
+      loadJob?.cancel()
+      requestGen += 1
       skipInitialFetch = false
       selectedCate1 = c1
       val nextC2 = c1.cate2List.firstOrNull()
+      cate3List = emptyList()
+      loadedCate3ForCate2Id = null
       selectedCate3 = null
       selectedCate2 = nextC2
-      scope.launch {
-        cate3List = if (nextC2 != null) appState.repo.fetchDouyuThreeCate(nextC2.id) else emptyList()
-      }
     },
     secondaryCategories = secondaryOptions,
     selectedSecondaryKey = selectedCate2?.id,
     onSelectSecondary = { key ->
       val nextC2 = selectedCate1?.cate2List?.firstOrNull { it.id == key } ?: return@PlatformCatalogView
       if (selectedCate2?.id == nextC2.id) return@PlatformCatalogView
+      loadJob?.cancel()
+      requestGen += 1
       skipInitialFetch = false
+      cate3List = emptyList()
+      loadedCate3ForCate2Id = null
       selectedCate3 = null
       selectedCate2 = nextC2
-      scope.launch {
-        cate3List = appState.repo.fetchDouyuThreeCate(nextC2.id)
-      }
     },
     tertiaryCategories = tertiaryOptions,
     selectedTertiaryKey = selectedCate3?.id,
     onSelectTertiary = { key ->
       val nextC3 = if (key == null) null else cate3List.firstOrNull { it.id == key }
       if (selectedCate3?.id == nextC3?.id) return@PlatformCatalogView
+      loadJob?.cancel()
+      requestGen += 1
       skipInitialFetch = false
       selectedCate3 = nextC3
     },
@@ -284,14 +354,7 @@ fun DouyuHomeScreen(
     onRefresh = {
       if (refreshing || loading) return@PlatformCatalogView
       skipInitialFetch = false
-      scope.launch {
-        refreshing = true
-        runCatching {
-          loadPage(reset = true)
-          gridState.scrollToItem(0)
-        }
-        refreshing = false
-      }
+      triggerLoadPage(reset = true, scrollTopOnComplete = true, isRefresh = true)
     },
     gridState = gridState,
     showAuthAction = true,

@@ -112,11 +112,15 @@ fun PlatformCatalogView(
     else rooms.indexOfFirst { appState.streamerKey(it) == targetRestoreKey }
   }
 
-  LaunchedEffect(isTv, loading, restoreIndex) {
-    if (isTv && !loading && restoreIndex >= 0) {
+  LaunchedEffect(isTv, loading, restoreIndex, targetRestoreKey) {
+    if (!isTv || loading || targetRestoreKey == null) return@LaunchedEffect
+    if (restoreIndex >= 0) {
       withFrameNanos { }
       delay(35)
       runCatching { restoreFocusRequester.requestFocus() }
+      appState.consumeLastFocusedStreamerKey(targetRestoreKey)
+    } else if (rooms.isNotEmpty()) {
+      appState.consumeLastFocusedStreamerKey(targetRestoreKey)
     }
   }
 

@@ -4,6 +4,7 @@ import android.net.Uri
 import android.os.SystemClock
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.roundToInt
 
 /**
@@ -15,6 +16,7 @@ import kotlin.math.roundToInt
  */
 internal object CdnHealthTracker {
   private const val HALF_LIFE_MS = 180_000.0
+  private val LN2 = ln(2.0)
   private const val MAX_ENTRIES = 96
 
   private data class NodeStats(
@@ -57,6 +59,10 @@ internal object CdnHealthTracker {
     hostToCdnTag[host]?.let { tag -> updateFailureKey(tag, weight) }
   }
 
+  private fun decayFactor(ageMs: Long): Double {
+    return exp(-LN2 * ageMs.coerceAtLeast(0L).toDouble() / HALF_LIFE_MS)
+  }
+
   /**
    * Returns a live health adjustment score (lower is healthier):
    * - Negative (-6..0): recently proven fast and clean node
@@ -68,7 +74,7 @@ internal object CdnHealthTracker {
     val entry = statsByKey[key] ?: return 0
     val now = SystemClock.elapsedRealtime()
     val ageMs = (now - entry.updatedAtElapsedMs).coerceAtLeast(0L)
-    val decay = exp(-ageMs.toDouble() / HALF_LIFE_MS)
+    val decay = decayFactor(ageMs)
     val decayedError = entry.errorScore * decay
     val ttfbScore = when {
       entry.emaTtfbMs <= 0.0 -> 0.0
@@ -91,7 +97,7 @@ internal object CdnHealthTracker {
       if (prev == null) {
         NodeStats(emaTtfbMs = ttfbMs, errorScore = 0.0, updatedAtElapsedMs = now)
       } else {
-        val decay = exp(-(now - prev.updatedAtElapsedMs).coerceAtLeast(0L).toDouble() / HALF_LIFE_MS)
+        val decay = decayFactor(now - prev.updatedAtElapsedMs)
         val nextTtfb = if (prev.emaTtfbMs <= 0.0) ttfbMs else prev.emaTtfbMs * 0.65 + ttfbMs * 0.35
         // Healthy open/read gently clears residual error penalty
         val nextErr = (prev.errorScore * decay * 0.55).coerceAtLeast(0.0)
@@ -107,7 +113,7 @@ internal object CdnHealthTracker {
       if (prev == null) {
         NodeStats(emaTtfbMs = 0.0, errorScore = weight, updatedAtElapsedMs = now)
       } else {
-        val decay = exp(-(now - prev.updatedAtElapsedMs).coerceAtLeast(0L).toDouble() / HALF_LIFE_MS)
+        val decay = decayFactor(now - prev.updatedAtElapsedMs)
         val nextErr = (prev.errorScore * decay + weight).coerceAtMost(130.0)
         NodeStats(emaTtfbMs = prev.emaTtfbMs, errorScore = nextErr, updatedAtElapsedMs = now)
       }
@@ -118,5 +124,12 @@ internal object CdnHealthTracker {
     if (statsByKey.size <= MAX_ENTRIES) return
     val cutoff = SystemClock.elapsedRealtime() - 10 * 60_000L
     statsByKey.entries.removeIf { it.value.updatedAtElapsedMs < cutoff }
+    if (statsByKey.size <= MAX_ENTRIES) return
+    val targetSize = (MAX_ENTRIES * 3) / 4
+    val toRemove = (statsByKey.size - targetSize).coerceAtLeast(1)
+    statsByKey.entries
+      .sortedBy { it.value.updatedAtElapsedMs }
+      .take(toRemove)
+      .forEach { statsByKey.remove(it.key, it.value) }
   }
 }

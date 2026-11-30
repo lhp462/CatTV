@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import cattv.util.suspendRunCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -74,7 +75,7 @@ sealed interface AppUpdateState {
 interface AppUpdateController {
   val currentVersionName: String
   val packageId: String
-  suspend fun fetchLatestRelease(): AppReleaseInfo?
+  suspend fun fetchLatestRelease(forceRefresh: Boolean = false): AppReleaseInfo?
   suspend fun downloadApk(
     release: AppReleaseInfo,
     onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
@@ -110,6 +111,8 @@ class AppUpdateSession(
   private var startupChecked = false
   private var checkJob: Job? = null
   private var downloadJob: Job? = null
+  private var checkAttemptId = 0L
+  private var downloadAttemptId = 0L
 
   val hasAvailableUpdate: Boolean
     get() = when (val s = state) {
@@ -137,45 +140,55 @@ class AppUpdateSession(
   fun checkOnStartup() {
     if (startupChecked) return
     startupChecked = true
-    scope.launch {
-      runCatching { controller.cleanupStaleApks() }
+    checkJob?.cancel()
+    val attemptId = ++checkAttemptId
+    checkJob = scope.launch {
+      // Serialize stale APK cleanup before checking cached APKs to avoid racing deletion vs cache lookup.
+      suspendRunCatching { controller.cleanupStaleApks() }
+      if (checkAttemptId != attemptId) return@launch
+      performCheck(manual = false, attemptId = attemptId)
     }
-    checkForUpdate(manual = false)
   }
 
   fun checkForUpdate(manual: Boolean) {
     if (state is AppUpdateState.Checking || state is AppUpdateState.Downloading) return
     checkJob?.cancel()
+    val attemptId = ++checkAttemptId
+    if (manual) {
+      state = AppUpdateState.Checking
+    }
     checkJob = scope.launch {
-      if (manual) {
-        state = AppUpdateState.Checking
-      }
-      val result = runCatching { controller.fetchLatestRelease() }
-      result.onSuccess { release ->
-        if (release != null && isRemoteVersionNewer(currentVersionName, release.versionName)) {
-          val cached = runCatching { controller.findCachedApk(release) }.getOrNull()
-          state = if (cached != null) {
-            AppUpdateState.ReadyToInstall(release = release, apkPath = cached)
-          } else {
-            AppUpdateState.UpdateAvailable(release = release)
-          }
-          if (!manual) {
-            startupBannerRelease = release
-          }
+      performCheck(manual = manual, attemptId = attemptId)
+    }
+  }
+
+  private suspend fun performCheck(manual: Boolean, attemptId: Long) {
+    val result = suspendRunCatching { controller.fetchLatestRelease(forceRefresh = manual) }
+    if (checkAttemptId != attemptId || state is AppUpdateState.Downloading) return
+    result.onSuccess { release ->
+      if (release != null && isRemoteVersionNewer(currentVersionName, release.versionName)) {
+        val cached = suspendRunCatching { controller.findCachedApk(release) }.getOrNull()
+        if (checkAttemptId != attemptId || state is AppUpdateState.Downloading) return
+        state = if (cached != null) {
+          AppUpdateState.ReadyToInstall(release = release, apkPath = cached)
         } else {
-          state = AppUpdateState.UpToDate(
-            currentVersion = currentVersionName,
-            latestTag = release?.tagName,
-          )
+          AppUpdateState.UpdateAvailable(release = release)
         }
-      }.onFailure { err ->
-        if (err is CancellationException) throw err
-        // Startup auto-check stays quiet if GitHub is unreachable so browsing is never interrupted.
-        if (manual) {
-          state = AppUpdateState.Error(
-            message = err.message?.takeIf { it.isNotBlank() } ?: "无法连接 GitHub，请检查网络后重试",
-          )
+        if (!manual) {
+          startupBannerRelease = release
         }
+      } else {
+        state = AppUpdateState.UpToDate(
+          currentVersion = currentVersionName,
+          latestTag = release?.tagName,
+        )
+      }
+    }.onFailure { err ->
+      // Startup auto-check stays quiet if GitHub is unreachable so browsing is never interrupted.
+      if (manual && checkAttemptId == attemptId && state !is AppUpdateState.Downloading) {
+        state = AppUpdateState.Error(
+          message = err.message?.takeIf { it.isNotBlank() } ?: "无法连接 GitHub，请检查网络后重试",
+        )
       }
     }
   }
@@ -183,43 +196,54 @@ class AppUpdateSession(
   fun startDownload(release: AppReleaseInfo) {
     if (state is AppUpdateState.Downloading) return
     startupBannerRelease = null
+    val attemptId = ++downloadAttemptId
     downloadJob?.cancel()
+    // Transition synchronously BEFORE awaiting findCachedApk() so rapid double-clicks cannot spawn duplicates.
+    state = AppUpdateState.Downloading(
+      release = release,
+      downloadedBytes = 0L,
+      totalBytes = release.apkSizeBytes,
+    )
     downloadJob = scope.launch {
-      val cached = runCatching { controller.findCachedApk(release) }.getOrNull()
-      if (cached != null) {
-        launchInstall(release, cached)
-        return@launch
-      }
-      state = AppUpdateState.Downloading(
-        release = release,
-        downloadedBytes = 0L,
-        totalBytes = release.apkSizeBytes,
-      )
-      runCatching {
-        controller.downloadApk(release) { downloaded, total ->
-          state = AppUpdateState.Downloading(
+      try {
+        val cached = suspendRunCatching { controller.findCachedApk(release) }.getOrNull()
+        if (downloadAttemptId != attemptId) return@launch
+        if (cached != null) {
+          launchInstall(release, cached)
+          return@launch
+        }
+
+        val apkPath = controller.downloadApk(release) { downloaded, total ->
+          if (downloadAttemptId == attemptId) {
+            state = AppUpdateState.Downloading(
+              release = release,
+              downloadedBytes = downloaded,
+              totalBytes = if (total > 0L) total else release.apkSizeBytes,
+            )
+          }
+        }
+        if (downloadAttemptId != attemptId) return@launch
+        launchInstall(release, apkPath)
+      } catch (ce: CancellationException) {
+        if (downloadAttemptId == attemptId && state is AppUpdateState.Downloading) {
+          state = AppUpdateState.UpdateAvailable(release = release)
+        }
+        throw ce
+      } catch (err: Throwable) {
+        if (downloadAttemptId == attemptId) {
+          state = AppUpdateState.Error(
+            message = err.message?.takeIf { it.isNotBlank() } ?: "下载安装包失败，请重试",
             release = release,
-            downloadedBytes = downloaded,
-            totalBytes = if (total > 0L) total else release.apkSizeBytes,
           )
         }
-      }.onSuccess { apkPath ->
-        launchInstall(release, apkPath)
-      }.onFailure { err ->
-        if (err is CancellationException) {
-          state = AppUpdateState.UpdateAvailable(release = release)
-          throw err
-        }
-        state = AppUpdateState.Error(
-          message = err.message?.takeIf { it.isNotBlank() } ?: "下载安装包失败，请重试",
-          release = release,
-        )
       }
     }
   }
 
   fun cancelDownload() {
     val current = state as? AppUpdateState.Downloading ?: return
+    // Increment attempt ID before cancelling so the dying job can never overwrite a subsequent retry's state.
+    downloadAttemptId++
     downloadJob?.cancel()
     downloadJob = null
     state = AppUpdateState.UpdateAvailable(release = current.release)
@@ -271,11 +295,11 @@ fun normalizeVersionName(raw: String): String =
   raw.trim().removePrefix("v").removePrefix("V")
 
 /**
- * Semantic version comparison (`1.0.10 > 1.0.9`, `1.1.0 > 1.1.0-beta.1`).
+ * Semantic version comparison (`1.0.10 > 1.0.9`, `1.1.0 > 1.1.0-beta.1`, `1.4.0-beta.10 > 1.4.0-beta.2`).
  */
 fun isRemoteVersionNewer(currentRaw: String, remoteRaw: String): Boolean {
-  val current = normalizeVersionName(currentRaw)
-  val remote = normalizeVersionName(remoteRaw)
+  val current = normalizeVersionName(currentRaw).substringBefore('+')
+  val remote = normalizeVersionName(remoteRaw).substringBefore('+')
   if (remote.isEmpty() || current.equals(remote, ignoreCase = true)) return false
 
   val curParts = current.split("-", limit = 2)
@@ -289,14 +313,36 @@ fun isRemoteVersionNewer(currentRaw: String, remoteRaw: String): Boolean {
     if (r != c) return r > c
   }
 
-  val curPre = curParts.getOrNull(1)
-  val remPre = remParts.getOrNull(1)
+  val curPre = curParts.getOrNull(1)?.takeIf { it.isNotEmpty() }
+  val remPre = remParts.getOrNull(1)?.takeIf { it.isNotEmpty() }
   return when {
     curPre == null && remPre == null -> false
     curPre != null && remPre == null -> true // stable > pre-release
     curPre == null && remPre != null -> false
-    else -> remPre!! > curPre!!
+    else -> comparePreRelease(curPre!!, remPre!!) > 0
   }
+}
+
+private fun comparePreRelease(curPre: String, remPre: String): Int {
+  val curIds = curPre.split('.')
+  val remIds = remPre.split('.')
+  val maxLen = maxOf(curIds.size, remIds.size)
+  for (i in 0 until maxLen) {
+    val c = curIds.getOrNull(i)
+    val r = remIds.getOrNull(i)
+    if (c == null) return 1
+    if (r == null) return -1
+    val cNum = c.toIntOrNull()
+    val rNum = r.toIntOrNull()
+    val cmp = when {
+      cNum != null && rNum != null -> rNum.compareTo(cNum)
+      cNum != null && rNum == null -> 1
+      cNum == null && rNum != null -> -1
+      else -> r.compareTo(c, ignoreCase = true)
+    }
+    if (cmp != 0) return cmp
+  }
+  return 0
 }
 
 private val SHA256_REGEX = Regex("SHA-?256[：:\\s`*]+([0-9a-fA-F]{64})", RegexOption.IGNORE_CASE)

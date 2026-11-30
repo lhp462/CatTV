@@ -1,12 +1,17 @@
 package cattv.platform.douyin
 
+import android.os.SystemClock
 import cattv.util.AppLog
+import cattv.util.suspendRunCatching
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.encodeURLQueryComponent
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -24,7 +29,7 @@ class DouyinWebApiAndroid(
   private val client: HttpClient,
 ) {
   companion object {
-    // Use the tested cookie from the desktop project to improve API success.
+    // Offline fallback cookie if dynamic ttwid fetch fails.
     internal const val DEFAULT_COOKIE =
       "ttwid=1%7C2iDIYVmjzMcpZ20fcaFde0VghXAA3NaNXE_SLR68IyE%7C1761045455%7Cab35197d5cfb21df6cbb2fa7ef1c9262206b062c315b9d04da746d0b37dfbc7d"
 
@@ -32,7 +37,58 @@ class DouyinWebApiAndroid(
     const val DEFAULT_USER_AGENT =
       "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.5845.97 Safari/537.36 Core/1.116.567.400 QQBrowser/19.7.6764.400"
 
+    private const val TTWID_TTL_MS = 6 * 60 * 60 * 1000L
+
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    internal fun extractTtwidPair(setCookies: List<String>): String? {
+      for (raw in setCookies) {
+        val pair = raw.substringBefore(';').trim()
+        if (pair.startsWith("ttwid=", ignoreCase = true) && pair.length > "ttwid=".length) {
+          return pair
+        }
+      }
+      return null
+    }
+  }
+
+  private data class CachedTtwid(
+    val cookieHeader: String,
+    val fetchedAtElapsedMs: Long,
+  )
+
+  private val ttwidMutex = Mutex()
+  @Volatile private var cachedTtwid: CachedTtwid? = null
+
+  internal suspend fun resolveTtwidCookie(forceRefresh: Boolean = false): String {
+    val now = SystemClock.elapsedRealtime()
+    if (!forceRefresh) {
+      cachedTtwid?.takeIf { now - it.fetchedAtElapsedMs < TTWID_TTL_MS }?.let { return it.cookieHeader }
+    }
+    return ttwidMutex.withLock {
+      val nowLocked = SystemClock.elapsedRealtime()
+      if (!forceRefresh) {
+        cachedTtwid?.takeIf { nowLocked - it.fetchedAtElapsedMs < TTWID_TTL_MS }?.let { return@withLock it.cookieHeader }
+      }
+      val fresh = suspendRunCatching {
+        val resp = client.get("https://live.douyin.com/") {
+          headers {
+            append("User-Agent", DEFAULT_USER_AGENT)
+            append("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            append("Accept-Language", "zh-CN,zh;q=0.9")
+          }
+        }
+        extractTtwidPair(resp.headers.getAll("Set-Cookie").orEmpty())
+      }.getOrNull()
+
+      if (!fresh.isNullOrBlank()) {
+        cachedTtwid = CachedTtwid(cookieHeader = fresh, fetchedAtElapsedMs = SystemClock.elapsedRealtime())
+        AppLog.i("CatTV-Douyin", "refreshed dynamic ttwid cookie")
+        fresh
+      } else {
+        cachedTtwid?.cookieHeader ?: DEFAULT_COOKIE
+      }
+    }
   }
 
   data class PartitionResult(
@@ -172,6 +228,31 @@ class DouyinWebApiAndroid(
     }.getOrDefault(emptyMap())
   }
 
+  private suspend fun requestPartitionJson(url: String, cookie: String): JsonObject? {
+    val text = client.get(url) {
+      headers {
+        append("User-Agent", DEFAULT_USER_AGENT)
+        append("Cookie", cookie)
+      }
+    }.bodyAsText()
+    if (text.isBlank()) return null
+    return runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+  }
+
+  private suspend fun requestRoomEnterRaw(url: String, webRid: String, cookie: String): Pair<HttpResponse, JsonObject?> {
+    val resp = client.get(url) {
+      headers {
+        append("User-Agent", DEFAULT_USER_AGENT)
+        append("Referer", "https://live.douyin.com/$webRid")
+        append("Accept-Encoding", "identity")
+        append("Cookie", cookie)
+      }
+    }
+    val text = resp.bodyAsText()
+    val parsed = if (text.isBlank()) null else runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+    return resp to parsed
+  }
+
   suspend fun fetchPartitionRooms(
     partition: String,
     partitionType: String,
@@ -204,21 +285,24 @@ class DouyinWebApiAndroid(
     val sign = withContext(Dispatchers.Default) { generateABogus(query, DEFAULT_USER_AGENT) }
     val url = "https://live.douyin.com/webcast/web/partition/detail/room/v2/?$query&a_bogus=${sign.encodeURLQueryComponent()}"
 
-    val text = client.get(url) {
-      headers {
-        append("User-Agent", DEFAULT_USER_AGENT)
-        append("Cookie", DEFAULT_COOKIE)
+    val initialCookie = resolveTtwidCookie(forceRefresh = false)
+    var root = requestPartitionJson(url, initialCookie)
+    val initialStatus = root?.get("status_code")?.jsonPrimitive?.intOrNull ?: -1
+    if (root == null || initialStatus != 0) {
+      val refreshedCookie = resolveTtwidCookie(forceRefresh = true)
+      if (refreshedCookie != initialCookie) {
+        requestPartitionJson(url, refreshedCookie)?.let { root = it }
       }
-    }.bodyAsText()
+    }
 
-    val root = json.parseToJsonElement(text).jsonObject
-    val status = root["status_code"]?.jsonPrimitive?.intOrNull ?: -1
+    val resolvedRoot = root ?: throw IllegalStateException("抖音分区列表接口返回为空或非 JSON")
+    val status = resolvedRoot["status_code"]?.jsonPrimitive?.intOrNull ?: -1
     if (status != 0) {
-      val msg = root.obj(listOf("data"))?.string(listOf("message"))
+      val msg = resolvedRoot.obj(listOf("data"))?.string(listOf("message"))
       throw IllegalStateException(msg ?: "抖音分区列表接口错误: status_code=$status")
     }
 
-    val wrapper = root["data"]?.jsonObject ?: return PartitionResult(emptyList(), hasMore = false)
+    val wrapper = resolvedRoot["data"]?.jsonObject ?: return PartitionResult(emptyList(), hasMore = false)
     val dataArr = wrapper["data"]?.jsonArray ?: return PartitionResult(emptyList(), hasMore = false)
     val rooms = dataArr.mapNotNull { entry ->
       val obj = entry as? JsonObject ?: return@mapNotNull null
@@ -266,20 +350,24 @@ class DouyinWebApiAndroid(
     val sign = withContext(Dispatchers.Default) { generateABogus(query, DEFAULT_USER_AGENT) }
     val url = "https://live.douyin.com/webcast/room/web/enter/?$query&a_bogus=${sign.encodeURLQueryComponent()}"
 
-    val response = client.get(url) {
-      headers {
-        append("User-Agent", DEFAULT_USER_AGENT)
-        append("Referer", "https://live.douyin.com/$webRid")
-        append("Accept-Encoding", "identity")
-        append("Cookie", DEFAULT_COOKIE)
+    val initialCookie = resolveTtwidCookie(forceRefresh = false)
+    var (response, root) = requestRoomEnterRaw(url, webRid, initialCookie)
+    val initialStatus = root?.get("status_code")?.jsonPrimitive?.intOrNull
+    if (root == null || root["data"] == null || (initialStatus != null && initialStatus != 0)) {
+      val refreshedCookie = resolveTtwidCookie(forceRefresh = true)
+      if (refreshedCookie != initialCookie) {
+        val (retryResp, retryRoot) = requestRoomEnterRaw(url, webRid, refreshedCookie)
+        if (retryRoot != null) {
+          response = retryResp
+          root = retryRoot
+        }
       }
     }
-    val text = response.bodyAsText()
-    val msToken = response.headers["x-ms-token"]?.trim()?.takeIf { it.isNotBlank() }
 
-    val root = json.parseToJsonElement(text).jsonObject
-    val room = root.arr(listOf("data", "data"))?.firstOrNull()?.jsonObject
-    val user = root.obj(listOf("data", "user"))
+    val msToken = response.headers["x-ms-token"]?.trim()?.takeIf { it.isNotBlank() }
+    val resolvedRoot = root ?: throw IllegalStateException("抖音房间信息返回为空或非 JSON")
+    val room = resolvedRoot.arr(listOf("data", "data"))?.firstOrNull()?.jsonObject
+    val user = resolvedRoot.obj(listOf("data", "user"))
     val anchorName = user?.string(listOf("nickname"))
     val avatarUrl = user?.obj(listOf("avatar_thumb"))?.arr(listOf("url_list"))?.firstOrNull().stringValueOrNull()
     val title = room?.string(listOf("title"))

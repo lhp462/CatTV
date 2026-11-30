@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+  <!-- HTTP live FLV/HLS CDN streams and LAN sync require cleartext support. -->
+  <base-config cleartextTrafficPermitted="true" />
+
+  <!-- Lock GitHub API and APK release download domains strictly to HTTPS. -->
+  <domain-config cleartextTrafficPermitted="false">
+    <domain includeSubdomains="true">github.com</domain>
+    <domain includeSubdomains="true">api.github.com</domain>
+    <domain includeSubdomains="true">objects.githubusercontent.com</domain>
+    <domain includeSubdomains="true">release-assets.githubusercontent.com</domain>
+    <domain includeSubdomains="true">githubusercontent.com</domain>
+  </domain-config>
+</network-security-config>

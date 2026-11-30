@@ -7,7 +7,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
 
 @Composable
 fun LazyGridLoadMoreEffect(
@@ -24,14 +23,16 @@ fun LazyGridLoadMoreEffect(
 
   LaunchedEffect(gridState) {
     snapshotFlow {
-      val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-      val canScrollForward = gridState.canScrollForward
-      Triple(lastVisible, canScrollForward, itemCountState.value)
-    }
-      .map { (lastVisible, canScrollForward, count) ->
+      val count = itemCountState.value
+      if (!enabledState.value || count <= 0) {
+        false
+      } else {
+        val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        val canScrollForward = gridState.canScrollForward
         val threshold = (count - bufferState.value).coerceAtLeast(0)
-        (lastVisible >= threshold) || (count > 0 && !canScrollForward)
+        (lastVisible >= threshold) || !canScrollForward
       }
+    }
       .distinctUntilChanged()
       .filter { it }
       .collect {

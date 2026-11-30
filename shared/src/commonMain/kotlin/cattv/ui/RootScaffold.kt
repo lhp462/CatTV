@@ -80,10 +80,12 @@ import cattv.ui.screens.PlayerScreen
 import cattv.ui.screens.SearchScreen
 import cattv.ui.screens.SettingsScreen
 import cattv.ui.screens.SyncScreen
+import cattv.ui.system.LocalDeviceProfile
 import cattv.ui.system.LocalIsTv
 import cattv.ui.system.PlatformBackHandler
 import cattv.update.AppUpdateSession
 import cattv.update.rememberAppUpdateSession
+import cattv.util.suspendRunCatching
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -92,19 +94,19 @@ import kotlinx.coroutines.launch
 fun RootScaffold(appState: AppState) {
   val isTv = LocalIsTv
   var showBilibiliLoginDialog by remember { mutableStateOf(false) }
-  var bilibiliLoggedIn by remember { mutableStateOf(false) }
   var showDouyuLoginDialog by remember { mutableStateOf(false) }
-  var douyuLoggedIn by remember { mutableStateOf(false) }
+  val bilibiliLoggedIn = appState.bilibiliLoggedIn
+  val douyuLoggedIn = appState.douyuLoggedIn
+  val loginDialogOpen = showBilibiliLoginDialog || showDouyuLoginDialog
   val scope = rememberCoroutineScope()
   val updateSession = rememberAppUpdateSession()
 
   LaunchedEffect(Unit) {
     // Check GitHub Releases automatically on every app startup (silent if unreachable).
     updateSession.checkOnStartup()
-    bilibiliLoggedIn = !runCatching { appState.repo.getBilibiliCookie() }.getOrNull().isNullOrBlank()
-    douyuLoggedIn = !runCatching { appState.repo.getDouyuCookie() }.getOrNull().isNullOrBlank()
+    appState.refreshAuthStates()
     if (appState.followedStreamers.isNotEmpty()) {
-      runCatching { appState.refreshFollowedStreamerCards() }
+      suspendRunCatching { appState.refreshFollowedStreamerCards() }
     }
   }
 
@@ -120,10 +122,10 @@ fun RootScaffold(appState: AppState) {
       appState.platformSwitchLoading = false
     }
     if (appState.selectedPlatform == Platform.Bilibili || appState.currentScreen == Screen.Player) {
-      bilibiliLoggedIn = !runCatching { appState.repo.getBilibiliCookie() }.getOrNull().isNullOrBlank()
+      appState.refreshBilibiliLoginState()
     }
     if (appState.selectedPlatform == Platform.Douyu || appState.currentScreen == Screen.Player) {
-      douyuLoggedIn = !runCatching { appState.repo.getDouyuCookie() }.getOrNull().isNullOrBlank()
+      appState.refreshDouyuLoginState()
     }
   }
 
@@ -132,9 +134,7 @@ fun RootScaffold(appState: AppState) {
       repo = appState.repo,
       onDismissRequest = { showBilibiliLoginDialog = false },
       onLoginSuccess = {
-        scope.launch {
-          bilibiliLoggedIn = !runCatching { appState.repo.getBilibiliCookie() }.getOrNull().isNullOrBlank()
-        }
+        scope.launch { appState.refreshBilibiliLoginState() }
       },
     )
   }
@@ -144,9 +144,7 @@ fun RootScaffold(appState: AppState) {
       repo = appState.repo,
       onDismissRequest = { showDouyuLoginDialog = false },
       onLoginSuccess = {
-        scope.launch {
-          douyuLoggedIn = !runCatching { appState.repo.getDouyuCookie() }.getOrNull().isNullOrBlank()
-        }
+        scope.launch { appState.refreshDouyuLoginState() }
       },
     )
   }
@@ -158,19 +156,14 @@ fun RootScaffold(appState: AppState) {
       bilibiliLoggedIn = bilibiliLoggedIn,
       onOpenBilibiliLogin = { showBilibiliLoginDialog = true },
       onLogoutBilibili = {
-        scope.launch {
-          appState.repo.clearBilibiliCookie()
-          bilibiliLoggedIn = false
-        }
+        scope.launch { appState.logoutBilibili() }
       },
       douyuLoggedIn = douyuLoggedIn,
       onOpenDouyuLogin = { showDouyuLoginDialog = true },
       onLogoutDouyu = {
-        scope.launch {
-          appState.repo.clearDouyuCookie()
-          douyuLoggedIn = false
-        }
+        scope.launch { appState.logoutDouyu() }
       },
+      loginDialogOpen = loginDialogOpen,
     )
     return
   }
@@ -181,19 +174,14 @@ fun RootScaffold(appState: AppState) {
     bilibiliLoggedIn = bilibiliLoggedIn,
     onOpenBilibiliLogin = { showBilibiliLoginDialog = true },
     onLogoutBilibili = {
-      scope.launch {
-        appState.repo.clearBilibiliCookie()
-        bilibiliLoggedIn = false
-      }
+      scope.launch { appState.logoutBilibili() }
     },
     douyuLoggedIn = douyuLoggedIn,
     onOpenDouyuLogin = { showDouyuLoginDialog = true },
     onLogoutDouyu = {
-      scope.launch {
-        appState.repo.clearDouyuCookie()
-        douyuLoggedIn = false
-      }
+      scope.launch { appState.logoutDouyu() }
     },
+    loginDialogOpen = loginDialogOpen,
   )
 }
 
@@ -207,6 +195,7 @@ private fun TvRootLayout(
   douyuLoggedIn: Boolean,
   onOpenDouyuLogin: () -> Unit,
   onLogoutDouyu: () -> Unit,
+  loginDialogOpen: Boolean = false,
 ) {
   // On TV, PlayerScreen is always 100% immersive full-bleed without sidebars.
   if (appState.currentScreen == Screen.Player) {
@@ -218,6 +207,7 @@ private fun TvRootLayout(
       douyuLoggedIn = douyuLoggedIn,
       onOpenBilibiliLogin = onOpenBilibiliLogin,
       onOpenDouyuLogin = onOpenDouyuLogin,
+      loginDialogOpen = loginDialogOpen,
     )
     return
   }
@@ -225,7 +215,10 @@ private fun TvRootLayout(
   // Held as a State object and read only inside tiny child scopes / callbacks, so rail focus toggles
   // never recompose this root (and therefore never touch the content screens).
   val railFocusState = remember { mutableStateOf(false) }
-  var focusRailSignal by remember { mutableIntStateOf(1) }
+  // When returning from PlayerScreen to restore focus onto a watched card, avoid flashing the expanded rail open.
+  var focusRailSignal by remember {
+    mutableIntStateOf(if (appState.lastFocusedStreamerKey != null) 0 else 1)
+  }
   var exitConfirmPending by remember { mutableStateOf(false) }
 
   LaunchedEffect(exitConfirmPending) {
@@ -397,14 +390,18 @@ private fun MobileRootLayout(
   douyuLoggedIn: Boolean,
   onOpenDouyuLogin: () -> Unit,
   onLogoutDouyu: () -> Unit,
+  loginDialogOpen: Boolean = false,
 ) {
+  val deviceProfile = LocalDeviceProfile.current
   var dockHasFocus by remember { mutableStateOf(false) }
   var requestHomeDockFocusSignal by remember { mutableIntStateOf(0) }
-  val isHubScreen = appState.currentScreen == Screen.Home || appState.currentScreen == Screen.Platform
-  PlatformBackHandler(enabled = !isHubScreen || !dockHasFocus) {
-    if (isHubScreen && appState.currentScreen == Screen.Platform) {
-      appState.back()
-    } else if (isHubScreen) {
+  // On pure touch phones (dpadDetected == false), allow system Back on Home to exit the app normally.
+  val interceptBack = when (appState.currentScreen) {
+    Screen.Home -> deviceProfile.dpadDetected && !dockHasFocus
+    else -> true
+  }
+  PlatformBackHandler(enabled = interceptBack) {
+    if (appState.currentScreen == Screen.Home) {
       requestHomeDockFocusSignal += 1
     } else {
       appState.back()
@@ -553,6 +550,7 @@ private fun MobileRootLayout(
           douyuLoggedIn = douyuLoggedIn,
           onOpenBilibiliLogin = onOpenBilibiliLogin,
           onOpenDouyuLogin = onOpenDouyuLogin,
+          loginDialogOpen = loginDialogOpen,
         )
         Screen.Search -> SearchScreen(
           modifier = Modifier.padding(padding),

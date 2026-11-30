@@ -17,16 +17,26 @@ import cattv.repo.fake.FakeCatTvRepository
 import cattv.ui.player.VideoRenderMode
 import cattv.ui.player.VideoSharpenMode
 import cattv.ui.system.UiFormFactorMode
+import cattv.util.suspendRunCatching
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+
+private const val CATALOG_SNAPSHOT_TTL_MINUTES = 6L
+private const val CATALOG_SNAPSHOT_MAX_ROOMS = 120
+private const val CATALOG_SNAPSHOT_MAX_ENTRIES = 12
+private const val SCROLL_POSITION_MAX_ENTRIES = 16
 
 @Immutable
 @Serializable
@@ -74,6 +84,8 @@ class AppState(
   private var searchReturnScreen: Screen? by mutableStateOf(null)
   var playerFullscreen: Boolean by mutableStateOf(false)
   var currentPartition: SubscribedPartition? by mutableStateOf(null)
+  var bilibiliLoggedIn: Boolean by mutableStateOf(false)
+  var douyuLoggedIn: Boolean by mutableStateOf(false)
 
   val followedStreamers = mutableStateListOf<Streamer>()
   val pinnedFollowedStreamerKeys = mutableStateListOf<String>()
@@ -82,6 +94,9 @@ class AppState(
   val searchHistory = mutableStateListOf<String>()
   private val simpleModeByPlatform = mutableStateMapOf<Platform, Boolean>()
   private val catalogSnapshots = HashMap<String, PlatformCatalogSnapshot>()
+  private val scrollPositions = HashMap<String, Pair<Int, Int>>()
+  private val followRefreshLock = Mutex()
+  private var followRefreshInFlight: CompletableDeferred<Unit>? = null
 
   val followedKeySet: Set<String> by derivedStateOf {
     followedStreamers.asSequence().map { streamerKey(it) }.toHashSet()
@@ -161,12 +176,6 @@ class AppState(
     subscriptionStore.savePinnedFollowedStreamerKeys(pinnedFollowedStreamerKeys.toList())
   }
 
-  fun removePinnedFollowedStreamer(key: String) {
-    if (pinnedFollowedStreamerKeys.remove(key)) {
-      subscriptionStore.savePinnedFollowedStreamerKeys(pinnedFollowedStreamerKeys.toList())
-    }
-  }
-
   fun moveFollowedStreamerToTop(streamer: Streamer) {
     val key = streamerKey(streamer)
     val idx = followedStreamers.indexOfFirst { streamerKey(it) == key }
@@ -191,21 +200,49 @@ class AppState(
     subscriptionStore.saveSearchHistory(searchHistory.toList())
   }
 
-  fun removeSearchHistory(keyword: String) {
-    if (searchHistory.remove(keyword)) {
-      subscriptionStore.saveSearchHistory(searchHistory.toList())
-    }
-  }
-
   fun clearSearchHistory() {
     if (searchHistory.isEmpty()) return
     searchHistory.clear()
     subscriptionStore.saveSearchHistory(emptyList())
   }
 
+  fun consumeLastFocusedStreamerKey(expectedKey: String? = null): String? {
+    val current = lastFocusedStreamerKey ?: return null
+    if (expectedKey != null && current != expectedKey) return null
+    lastFocusedStreamerKey = null
+    return current
+  }
+
+  suspend fun refreshBilibiliLoginState(): Boolean {
+    val loggedIn = suspendRunCatching { repo.isBilibiliLoggedIn() }.getOrDefault(false)
+    bilibiliLoggedIn = loggedIn
+    return loggedIn
+  }
+
+  suspend fun refreshDouyuLoginState(): Boolean {
+    val loggedIn = suspendRunCatching { repo.isDouyuLoggedIn() }.getOrDefault(false)
+    douyuLoggedIn = loggedIn
+    return loggedIn
+  }
+
+  suspend fun refreshAuthStates() {
+    refreshBilibiliLoginState()
+    refreshDouyuLoginState()
+  }
+
+  suspend fun logoutBilibili() {
+    suspendRunCatching { repo.clearBilibiliCookie() }
+    bilibiliLoggedIn = false
+  }
+
+  suspend fun logoutDouyu() {
+    suspendRunCatching { repo.clearDouyuCookie() }
+    douyuLoggedIn = false
+  }
+
   fun getCatalogSnapshot(cacheKey: String): PlatformCatalogSnapshot? {
     val snap = catalogSnapshots[cacheKey] ?: return null
-    if (snap.rooms.isEmpty() || snap.savedAtMark.elapsedNow().inWholeMinutes >= 6L) {
+    if (snap.rooms.isEmpty() || snap.savedAtMark.elapsedNow().inWholeMinutes >= CATALOG_SNAPSHOT_TTL_MINUTES) {
       catalogSnapshots.remove(cacheKey)
       return null
     }
@@ -214,14 +251,41 @@ class AppState(
 
   fun saveCatalogSnapshot(cacheKey: String, snapshot: PlatformCatalogSnapshot) {
     if (snapshot.rooms.isEmpty()) return
-    catalogSnapshots[cacheKey] = snapshot
+    val iterator = catalogSnapshots.entries.iterator()
+    while (iterator.hasNext()) {
+      val entry = iterator.next()
+      if (entry.value.savedAtMark.elapsedNow().inWholeMinutes >= CATALOG_SNAPSHOT_TTL_MINUTES) {
+        iterator.remove()
+      }
+    }
+    val cappedRooms = snapshot.rooms.take(CATALOG_SNAPSHOT_MAX_ROOMS)
+    val clampedIndex = snapshot.firstVisibleIndex.coerceIn(0, (cappedRooms.size - 1).coerceAtLeast(0))
+    if (!catalogSnapshots.containsKey(cacheKey) && catalogSnapshots.size >= CATALOG_SNAPSHOT_MAX_ENTRIES) {
+      val oldestKey = catalogSnapshots.entries.maxByOrNull { it.value.savedAtMark.elapsedNow() }?.key
+      if (oldestKey != null) catalogSnapshots.remove(oldestKey)
+    }
+    catalogSnapshots[cacheKey] = snapshot.copy(
+      rooms = cappedRooms,
+      firstVisibleIndex = clampedIndex,
+    )
+    scrollPositions[cacheKey] = clampedIndex to snapshot.firstVisibleOffset
+  }
+
+  fun getScrollPosition(cacheKey: String): Pair<Int, Int> {
+    return scrollPositions[cacheKey] ?: (0 to 0)
   }
 
   fun updateCatalogScrollPosition(cacheKey: String, firstVisibleIndex: Int, firstVisibleOffset: Int) {
+    val safeIndex = firstVisibleIndex.coerceAtLeast(0)
+    val safeOffset = firstVisibleOffset.coerceAtLeast(0)
+    if (!scrollPositions.containsKey(cacheKey) && scrollPositions.size >= SCROLL_POSITION_MAX_ENTRIES) {
+      scrollPositions.keys.firstOrNull()?.let { scrollPositions.remove(it) }
+    }
+    scrollPositions[cacheKey] = safeIndex to safeOffset
     val existing = catalogSnapshots[cacheKey] ?: return
     catalogSnapshots[cacheKey] = existing.copy(
-      firstVisibleIndex = firstVisibleIndex,
-      firstVisibleOffset = firstVisibleOffset,
+      firstVisibleIndex = safeIndex,
+      firstVisibleOffset = safeOffset,
     )
   }
 
@@ -263,15 +327,6 @@ class AppState(
     subscriptionStore.saveTvOverscanSafeArea(enabled)
   }
 
-  fun toggleTheme() {
-    themeMode = when (themeMode) {
-      ThemeMode.System -> ThemeMode.Dark
-      ThemeMode.Dark -> ThemeMode.Light
-      ThemeMode.Light -> ThemeMode.System
-    }
-    subscriptionStore.saveThemeMode(themeMode)
-  }
-
   fun updateThemeMode(mode: ThemeMode) {
     if (themeMode == mode) return
     themeMode = mode
@@ -291,15 +346,6 @@ class AppState(
     subscriptionStore.saveUiFormFactorMode(mode)
   }
 
-  fun cycleUiFormFactorMode() {
-    val next = when (uiFormFactorMode) {
-      UiFormFactorMode.Auto -> UiFormFactorMode.Tv
-      UiFormFactorMode.Tv -> UiFormFactorMode.Mobile
-      UiFormFactorMode.Mobile -> UiFormFactorMode.Auto
-    }
-    updateUiFormFactorMode(next)
-  }
-
   fun isSimpleMode(platform: Platform): Boolean = simpleModeByPlatform[platform] ?: false
 
   val simpleModeForSelectedPlatform: Boolean
@@ -313,67 +359,61 @@ class AppState(
     subscriptionStore.saveSimpleModeByPlatform(entries)
   }
 
-  suspend fun refreshFollowedLiveStatus() {
-    val snapshot = followedStreamers.toList()
-    if (snapshot.isEmpty()) return
-    val gate = Semaphore(permits = 6)
-    var anyChanged = false
-    coroutineScope {
-      snapshot.map { streamer ->
-        async(Dispatchers.Default) {
-          gate.withPermit {
-            val live = runCatching { repo.fetchLiveStatus(streamer) }.getOrNull() ?: return@withPermit
-            val key = streamerKey(streamer)
-            withContext(Dispatchers.Main.immediate) {
-              val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
-              if (index >= 0) {
-                val current = followedStreamers[index]
-                if (current.isLive != live) {
-                  followedStreamers[index] = current.copy(isLive = live)
+  /**
+   * Streams followed-streamer updates in-place as each network call completes without ever calling `clear()`,
+   * preserving LazyVerticalGrid scroll offsets and Android TV D-pad focus!
+   * Concurrent callers coalesce onto the single in-flight refresh.
+   */
+  suspend fun refreshFollowedStreamerCards() {
+    val (existing, ours) = followRefreshLock.withLock {
+      val active = followRefreshInFlight
+      if (active != null && active.isActive) {
+        active to null
+      } else {
+        val created = CompletableDeferred<Unit>()
+        followRefreshInFlight = created
+        null to created
+      }
+    }
+    if (existing != null) {
+      existing.await()
+      return
+    }
+    try {
+      val snapshot = followedStreamers.toList()
+      if (snapshot.isEmpty()) return
+      val gate = Semaphore(permits = 6)
+      var anyChanged = false
+      coroutineScope {
+        snapshot.map { s ->
+          async(Dispatchers.Default) {
+            gate.withPermit {
+              val fresh = suspendRunCatching { repo.fetchFollowedStreamerSnapshot(s) }
+                .getOrNull()
+                ?.copy(platform = s.platform, roomId = s.roomId)
+                ?: return@withPermit
+              val key = streamerKey(s)
+              withContext(Dispatchers.Main.immediate) {
+                val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
+                if (index >= 0 && followedStreamers[index] != fresh) {
+                  followedStreamers[index] = fresh
                   anyChanged = true
                 }
               }
             }
           }
+        }.awaitAll()
+      }
+      if (anyChanged) {
+        subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+      }
+    } finally {
+      ours!!.complete(Unit)
+      withContext(NonCancellable) {
+        followRefreshLock.withLock {
+          if (followRefreshInFlight === ours) followRefreshInFlight = null
         }
-      }.awaitAll()
-    }
-    if (anyChanged) {
-      subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
-    }
-  }
-
-  /**
-   * Streams followed-streamer updates in-place as each network call completes without ever calling `clear()`,
-   * preserving LazyVerticalGrid scroll offsets and Android TV D-pad focus!
-   */
-  suspend fun refreshFollowedStreamerCards() {
-    val snapshot = followedStreamers.toList()
-    if (snapshot.isEmpty()) return
-    val gate = Semaphore(permits = 6)
-    var anyChanged = false
-    coroutineScope {
-      snapshot.map { s ->
-        async(Dispatchers.Default) {
-          gate.withPermit {
-            val fresh = runCatching { repo.fetchFollowedStreamerSnapshot(s) }
-              .getOrNull()
-              ?.copy(platform = s.platform, roomId = s.roomId)
-              ?: return@withPermit
-            val key = streamerKey(s)
-            withContext(Dispatchers.Main.immediate) {
-              val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
-              if (index >= 0 && followedStreamers[index] != fresh) {
-                followedStreamers[index] = fresh
-                anyChanged = true
-              }
-            }
-          }
-        }
-      }.awaitAll()
-    }
-    if (anyChanged) {
-      subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+      }
     }
   }
 
@@ -483,7 +523,9 @@ class AppState(
       platformSwitchLoading = false
       return
     }
-    val hasWarmCache = getCatalogSnapshot("catalog:${platform.name}") != null
+    val useSimpleCache = isSimpleMode(platform) && subscribedPartitions.any { it.platform == platform }
+    val cacheKey = if (useSimpleCache) "simple:${platform.name}" else "catalog:${platform.name}"
+    val hasWarmCache = getCatalogSnapshot(cacheKey) != null
     platformSwitchLoading = !hasWarmCache
     currentScreen = Screen.Platform
   }
@@ -499,8 +541,9 @@ class AppState(
     lastFocusedStreamerKey = streamerKey(streamer)
     currentStreamer = streamer
     currentPartition = partition ?: currentPartition
-    if (playlist.isNotEmpty()) {
-      val live = playlist.filter { it.isLive }
+    val dedupedPlaylist = playlist.distinctBy { streamerKey(it) }
+    if (dedupedPlaylist.isNotEmpty()) {
+      val live = dedupedPlaylist.filter { it.isLive }
       val key = streamerKey(streamer)
       playerPlaylist = when {
         live.isEmpty() -> listOf(streamer)

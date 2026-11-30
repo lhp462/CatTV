@@ -1,18 +1,29 @@
 package cattv.platform.bilibili
 
+import android.os.SystemClock
 import cattv.net.SharedOkHttp
-import cattv.util.AppLog
 import cattv.repo.DanmakuMessage
+import cattv.util.AppLog
 import cattv.util.ReusableZlibInflater
+import cattv.util.suspendRunCatching
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
 import io.ktor.client.statement.bodyAsText
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.min
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -25,14 +36,6 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.concurrent.atomic.AtomicReference
-import java.security.MessageDigest
-import kotlin.math.min
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.isActive
-import java.util.concurrent.atomic.AtomicBoolean
 
 class BilibiliDanmakuClientAndroid(
   private val httpClient: HttpClient,
@@ -58,8 +61,16 @@ class BilibiliDanmakuClientAndroid(
       val mid: Long?,
     )
 
-    @Volatile private var cachedNavInfo: NavInfo? = null
-    @Volatile private var cachedWbiAtMs: Long = 0L
+    private data class CachedNavEntry(
+      val nav: NavInfo,
+      val cookieHash: Int,
+      val cookieLen: Int,
+      val cachedAtElapsedMs: Long,
+    )
+
+    private const val NAV_CACHE_TTL_MS = 6 * 60 * 60 * 1000L
+
+    @Volatile private var cachedNavEntry: CachedNavEntry? = null
   }
 
   private data class DanmuInfo(
@@ -118,17 +129,26 @@ class BilibiliDanmakuClientAndroid(
   }
 
   private suspend fun getNavInfo(): NavInfo {
-    val now = System.currentTimeMillis()
-    val cached = cachedNavInfo
-    if (cached != null && now - cachedWbiAtMs < 6 * 60 * 60 * 1000L) return cached
+    val now = SystemClock.elapsedRealtime()
+    val cookie = cookieProvider()?.trim().orEmpty()
+    val cookieHash = cookie.hashCode()
+    val cookieLen = cookie.length
+    val cached = cachedNavEntry
+    if (
+      cached != null &&
+      cached.cookieHash == cookieHash &&
+      cached.cookieLen == cookieLen &&
+      now - cached.cachedAtElapsedMs < NAV_CACHE_TTL_MS
+    ) {
+      return cached.nav
+    }
 
     val url = "https://api.bilibili.com/x/web-interface/nav"
-    val cookie = cookieProvider()
     val text = httpClient.get(url) {
       headers {
         append("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:138.0) Gecko/20100101 Firefox/138.0")
         append("Referer", "https://www.bilibili.com/")
-        if (!cookie.isNullOrBlank()) append("Cookie", cookie)
+        if (cookie.isNotEmpty()) append("Cookie", cookie)
       }
     }.bodyAsText()
 
@@ -142,14 +162,18 @@ class BilibiliDanmakuClientAndroid(
     val subKey = takeFilename(subUrl) ?: error("B站 sub_key 解析失败")
     val nav = NavInfo(imgKey = imgKey, subKey = subKey, mid = mid)
 
-    cachedNavInfo = nav
-    cachedWbiAtMs = now
+    cachedNavEntry = CachedNavEntry(
+      nav = nav,
+      cookieHash = cookieHash,
+      cookieLen = cookieLen,
+      cachedAtElapsedMs = SystemClock.elapsedRealtime(),
+    )
     return nav
   }
 
-  private suspend fun signedWbiQuery(params: List<Pair<String, String>>): String {
-    val (imgKey, subKey, _) = getNavInfo()
-    val mixinKey = getMixinKey(imgKey + subKey)
+  private suspend fun signedWbiQuery(params: List<Pair<String, String>>): Pair<String, Long?> {
+    val nav = getNavInfo()
+    val mixinKey = getMixinKey(nav.imgKey + nav.subKey)
     val wts = (System.currentTimeMillis() / 1000L).toString()
 
     val all = (params + ("wts" to wts)).sortedBy { it.first }
@@ -157,11 +181,11 @@ class BilibiliDanmakuClientAndroid(
       "${urlEncodedWbiComponent(k)}=${urlEncodedWbiComponent(v)}"
     }
     val wRid = md5Hex(query + mixinKey)
-    return "$query&w_rid=$wRid"
+    return "$query&w_rid=$wRid" to nav.mid
   }
 
   private suspend fun fetchDanmuInfo(roomId: String): DanmuInfo {
-    val query = signedWbiQuery(
+    val (query, navMid) = signedWbiQuery(
       listOf(
         "id" to roomId,
         "type" to "0",
@@ -169,12 +193,12 @@ class BilibiliDanmakuClientAndroid(
       ),
     )
     val url = "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?$query"
-    val cookie = cookieProvider()
+    val cookie = cookieProvider()?.trim().orEmpty()
     val text = httpClient.get(url) {
       headers {
         append("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
         append("Referer", "https://live.bilibili.com/")
-        if (!cookie.isNullOrBlank()) append("Cookie", cookie)
+        if (cookie.isNotEmpty()) append("Cookie", cookie)
       }
     }.bodyAsText()
 
@@ -205,7 +229,7 @@ class BilibiliDanmakuClientAndroid(
     if (token.isBlank()) error("B站弹幕 token 为空")
 
     val resolvedEndpoints = endpoints.ifEmpty { listOf(Endpoint(host = "broadcastlv.chat.bilibili.com", wssPort = 443)) }
-    val uid = runCatching { getNavInfo().mid }.getOrNull() ?: 0L
+    val uid = navMid ?: 0L
     return DanmuInfo(roomId = realRoomId, uid = uid, token = token, endpoints = resolvedEndpoints)
   }
 
@@ -238,15 +262,15 @@ class BilibiliDanmakuClientAndroid(
     onPacket: (ver: Int, op: Int, bodyOffset: Int, bodyLen: Int) -> Unit,
   ) {
     var offset = 0
-    while (offset + 16 <= limit) {
+    while (offset <= limit - 16) {
       val len = readInt32BE(bytes, offset)
-      if (len < 16 || offset + len > limit) break
+      if (len < 16 || len > limit - offset) break
       val headerLen = readUInt16BE(bytes, offset + 4)
       val ver = readUInt16BE(bytes, offset + 6)
       val op = readInt32BE(bytes, offset + 8)
       val bodyStart = offset + headerLen
       val bodyEnd = offset + len
-      if (bodyStart in offset..bodyEnd && bodyEnd <= limit) {
+      if (headerLen <= len && bodyStart in offset..bodyEnd && bodyEnd <= limit) {
         onPacket(ver, op, bodyStart, bodyEnd - bodyStart)
       }
       offset += len
@@ -301,28 +325,33 @@ class BilibiliDanmakuClientAndroid(
   fun observe(roomId: String): Flow<DanmakuMessage> = callbackFlow {
     val socketRef = AtomicReference<WebSocket?>(null)
     val zlibInflater = ReusableZlibInflater(nowrap = false, initialCapacity = 32 * 1024)
+    val heartbeatPacket = ByteString.of(*buildPacket(op = 2, body = ByteArray(0), ver = 1, seq = 1))
 
     val job = launch(Dispatchers.IO) {
-      val info = runCatching { fetchDanmuInfo(roomId) }
-        .onFailure { AppLog.e("CatTV-Bilibili", "fetch danmu info failed roomId=$roomId", it) }
-        .getOrNull()
-        ?: return@launch
-
-      val authJson =
-        // protover=1 requests plain JSON (avoid zlib/brotli differences across regions).
-        """{"uid":${info.uid.coerceAtLeast(0L)},"roomid":${info.roomId},"protover":1,"platform":"web","type":2,"key":"${info.token}"}""".encodeToByteArray()
-      val authPacket = buildPacket(op = 7, body = authJson, ver = 1, seq = 1)
-      val heartbeatPacket = buildPacket(op = 2, body = ByteArray(0), ver = 1, seq = 1)
-
       var backoffMs = 1_200L
       while (isActive) {
-        var connectedOnce = false
-        var sessionHadAuthOk = false
+        val info = suspendRunCatching { fetchDanmuInfo(roomId) }
+          .onFailure { AppLog.e("CatTV-Bilibili", "fetch danmu info failed roomId=$roomId", it) }
+          .getOrNull()
+
+        if (info == null) {
+          delay(backoffMs)
+          backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+          continue
+        }
+
+        val authJson =
+          // protover=1 requests plain JSON (avoid zlib/brotli differences across regions).
+          """{"uid":${info.uid.coerceAtLeast(0L)},"roomid":${info.roomId},"protover":1,"platform":"web","type":2,"key":"${info.token}"}""".encodeToByteArray()
+        val authPacket = ByteString.of(*buildPacket(op = 7, body = authJson, ver = 1, seq = 1))
+
+        val connectedOnce = AtomicBoolean(false)
+        val healthySession = AtomicBoolean(false)
 
         for (ep in info.endpoints) {
           if (!isActive) break
           val wsUrl = if (ep.wssPort == 443) "wss://${ep.host}/sub" else "wss://${ep.host}:${ep.wssPort}/sub"
-          val cookieForWs = cookieProvider()?.trim().orEmpty().ifBlank { "" }
+          val cookieForWs = cookieProvider()?.trim().orEmpty()
           AppLog.i(
             "CatTV-Bilibili",
             "danmaku ws connecting url=$wsUrl roomId=$roomId(real=${info.roomId}) cookie(${cookieFlagsForLog(cookieForWs)})",
@@ -331,21 +360,29 @@ class BilibiliDanmakuClientAndroid(
           val sessionClosed = CompletableDeferred<Throwable?>()
           val authOk = AtomicBoolean(false)
 
-          val req = Request.Builder()
+          val reqBuilder = Request.Builder()
             .url(wsUrl)
             .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
             .addHeader("Referer", "https://live.bilibili.com/")
             .addHeader("Origin", "https://live.bilibili.com")
-            .build()
+          if (cookieForWs.isNotEmpty()) {
+            reqBuilder.addHeader("Cookie", cookieForWs)
+          }
+          val req = reqBuilder.build()
 
           val listener = object : WebSocketListener() {
             var msgCount = 0
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
+              if (!isActive || sessionClosed.isCompleted) {
+                runCatching { webSocket.close(1000, "cancelled") }
+                sessionClosed.complete(null)
+                return
+              }
               socketRef.set(webSocket)
-              connectedOnce = true
+              connectedOnce.set(true)
               AppLog.i("CatTV-Bilibili", "danmaku ws opened roomId=$roomId url=$wsUrl")
-              webSocket.send(ByteString.of(*authPacket))
+              webSocket.send(authPacket)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -354,7 +391,7 @@ class BilibiliDanmakuClientAndroid(
                 when (op) {
                   8 -> {
                     authOk.set(true)
-                    sessionHadAuthOk = true
+                    healthySession.set(true)
                     AppLog.i("CatTV-Bilibili", "danmaku auth ok roomId=$roomId ver=$ver bodyLen=$bodyLen")
                   }
                   5 -> {
@@ -363,9 +400,7 @@ class BilibiliDanmakuClientAndroid(
                       AppLog.i("CatTV-Bilibili", "danmaku messages received roomId=$roomId count=$msgCount ver=$ver bodyLen=$bodyLen")
                     }
                     if (ver == 2) {
-                      val inflatedLen = zlibInflater.inflateZlibSlice(raw, bodyOff, bodyLen)
-                      if (inflatedLen > 0) {
-                        val inflatedBuf = zlibInflater.outputBuffer
+                      zlibInflater.inflateZlib(raw, bodyOff, bodyLen) { inflatedBuf, inflatedLen ->
                         forEachPacketSlice(inflatedBuf, inflatedLen) { _, innerOp, innerOff, innerLen ->
                           if (innerOp == 5) {
                             decodeChatMessageSliceOrNull(inflatedBuf, innerOff, innerLen, roomId)?.let(::trySend)
@@ -380,8 +415,15 @@ class BilibiliDanmakuClientAndroid(
               }
             }
 
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+              runCatching { webSocket.close(code, reason) }
+              sessionClosed.complete(null)
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-              AppLog.e("CatTV-Bilibili", "bilibili danmaku ws failure roomId=$roomId url=$wsUrl", t)
+              if (isActive && !sessionClosed.isCompleted) {
+                AppLog.e("CatTV-Bilibili", "bilibili danmaku ws failure roomId=$roomId url=$wsUrl", t)
+              }
               sessionClosed.complete(t)
             }
 
@@ -395,29 +437,42 @@ class BilibiliDanmakuClientAndroid(
           socketRef.set(socket)
 
           val heartbeatJob = launch(Dispatchers.IO) {
-            while (isActive) {
+            while (isActive && !sessionClosed.isCompleted) {
               delay(30_000)
+              if (sessionClosed.isCompleted) break
               val s = socketRef.get() ?: break
               if (s != socket) break
-              val ok = s.send(ByteString.of(*heartbeatPacket))
-              if (!ok) break
+              val ok = runCatching { s.send(heartbeatPacket) }.getOrDefault(false)
+              if (!ok) {
+                sessionClosed.complete(null)
+                break
+              }
             }
           }
 
-          sessionClosed.await()
-          heartbeatJob.cancel()
-          runCatching { socket.close(1000, "reconnect") }
+          try {
+            sessionClosed.await()
+          } catch (ce: CancellationException) {
+            throw ce
+          } finally {
+            heartbeatJob.cancel()
+            if (socketRef.compareAndSet(socket, null)) {
+              runCatching { socket.close(1000, "reconnect") }
+            }
+          }
 
           if (authOk.get()) {
-            // This endpoint worked. Break endpoint loop and reconnect with backoff when needed.
+            // This endpoint worked. Break endpoint loop and refresh DanmuInfo/token on next reconnect.
             break
           }
         }
 
-        // If we never connected at all, expand backoff a bit; otherwise keep it small.
-        backoffMs = if (!connectedOnce) (backoffMs * 2).coerceAtMost(12_000L) else 1_600L
+        backoffMs = when {
+          healthySession.get() -> 1_200L
+          connectedOnce.get() -> 1_600L
+          else -> (backoffMs * 2).coerceAtMost(30_000L)
+        }
         if (!isActive) break
-        // If we had a successful session before, wait a bit before reconnecting.
         delay(backoffMs)
       }
     }

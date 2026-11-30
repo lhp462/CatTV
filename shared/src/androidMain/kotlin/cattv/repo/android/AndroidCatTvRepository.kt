@@ -45,14 +45,17 @@ import cattv.repo.DanmakuMessage
 import cattv.repo.HuyaCate1
 import cattv.repo.HuyaCate2
 import cattv.repo.PagedResult
-import cattv.repo.fake.FakeCatTvRepository
 import cattv.util.formatViewerCountWanIfNeeded
 import cattv.util.normalizeHttpUrl
+import cattv.util.suspendRunCatching
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
 import io.ktor.client.statement.bodyAsText
+import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -65,7 +68,18 @@ import kotlinx.serialization.json.longOrNull
 
 class AndroidCatTvRepository(
   private val appContext: Context,
-) : CatTvRepository {
+) : CatTvRepository, Closeable {
+  private companion object {
+    const val DOUYU_CATE_CACHE_TTL_MS = 15 * 60_000L
+    const val DOUYU_CATE3_CACHE_TTL_MS = 15 * 60_000L
+    const val DOUYU_CATE3_CACHE_MAX_ENTRIES = 64
+  }
+
+  private data class CachedDouyuCate3(
+    val items: List<DouyuCate3>,
+    val cachedAtElapsedMs: Long,
+  )
+
   private val client = createHttpClient()
   private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -79,7 +93,7 @@ class AndroidCatTvRepository(
   @Volatile private var cachedDouyinCategories: List<DouyinCate1>? = null
   @Volatile private var cachedDouyuCategories: DouyuCategories? = null
   @Volatile private var cachedDouyuCategoriesAtElapsedMs: Long = 0L
-  private val cachedDouyuThreeCate = ConcurrentHashMap<String, List<DouyuCate3>>()
+  private val cachedDouyuThreeCate = ConcurrentHashMap<String, CachedDouyuCate3>()
   private val douyuCookieStore = DouyuCookieStoreAndroid(appContext)
   private val douyuStreamResolver = DouyuStreamUrlResolverAndroid(
     appContext = appContext,
@@ -112,7 +126,14 @@ class AndroidCatTvRepository(
     cookieProvider = { bilibiliCookieStore.getCookie() },
   )
 
-  private val fallback = FakeCatTvRepository()
+  override fun close() {
+    runCatching { (douyuStreamResolver as? Closeable)?.close() }
+    runCatching { (douyinDanmakuClient as? Closeable)?.close() }
+    runCatching { (huyaDanmakuClient as? Closeable)?.close() }
+    runCatching { (douyuDanmakuClient as? Closeable)?.close() }
+    runCatching { (bilibiliDanmakuClient as? Closeable)?.close() }
+    runCatching { client.close() }
+  }
 
   private fun readAssetText(path: String): String {
     return appContext.assets.open(path).bufferedReader().use { it.readText() }
@@ -128,10 +149,10 @@ class AndroidCatTvRepository(
     val trimmed = keyword.trim()
     if (trimmed.isEmpty()) return emptyList()
     return when (platform) {
-      Platform.Douyu -> runCatching { douyuSearchApi.searchAnchors(trimmed) }.getOrElse { emptyList() }
-      Platform.Huya -> runCatching { huyaSearchApi.searchAnchors(trimmed) }.getOrElse { emptyList() }
-      Platform.Bilibili -> runCatching { bilibiliSearchApi.searchRooms(trimmed) }.getOrElse { emptyList() }
-      Platform.Douyin -> runCatching {
+      Platform.Douyu -> suspendRunCatching { douyuSearchApi.searchAnchors(trimmed) }.getOrElse { emptyList() }
+      Platform.Huya -> suspendRunCatching { huyaSearchApi.searchAnchors(trimmed) }.getOrElse { emptyList() }
+      Platform.Bilibili -> suspendRunCatching { bilibiliSearchApi.searchRooms(trimmed) }.getOrElse { emptyList() }
+      Platform.Douyin -> suspendRunCatching {
         val info = douyinWebApi.fetchRoomEnter(trimmed)
         val title = info.title?.trim().orEmpty().ifBlank { "直播中" }
         val name = info.anchorName?.trim().orEmpty().ifBlank { "抖音主播" }
@@ -155,13 +176,13 @@ class AndroidCatTvRepository(
 
   override suspend fun fetchLiveStatus(streamer: Streamer): Boolean? {
     return when (streamer.platform) {
-      Platform.Douyu -> runCatching { douyuStreamResolver.isLive(streamer.roomId) }.getOrNull()
-      Platform.Huya -> runCatching { huyaStreamResolver.isLive(streamer.roomId) }.getOrNull()
-      Platform.Douyin -> runCatching {
+      Platform.Douyu -> suspendRunCatching { douyuStreamResolver.isLive(streamer.roomId) }.getOrNull()
+      Platform.Huya -> suspendRunCatching { huyaStreamResolver.isLive(streamer.roomId) }.getOrNull()
+      Platform.Douyin -> suspendRunCatching {
         val info = douyinWebApi.fetchRoomEnter(streamer.roomId)
         info.hasPlayableStream
       }.getOrNull()
-      Platform.Bilibili -> runCatching { fetchBilibiliLiveStatus(streamer.roomId) }.getOrNull()
+      Platform.Bilibili -> suspendRunCatching { fetchBilibiliLiveStatus(streamer.roomId) }.getOrNull()
       else -> null
     }
   }
@@ -171,7 +192,7 @@ class AndroidCatTvRepository(
     if (roomId.isBlank()) return null
 
     return when (streamer.platform) {
-      Platform.Douyu -> runCatching {
+      Platform.Douyu -> suspendRunCatching {
         val info = fetchDouyuFollowInfo(roomId)
         streamer.copy(
           name = info.name ?: streamer.name,
@@ -183,7 +204,7 @@ class AndroidCatTvRepository(
         )
       }.getOrNull()
 
-      Platform.Huya -> runCatching {
+      Platform.Huya -> suspendRunCatching {
         val info = fetchHuyaFollowInfo(roomId)
         streamer.copy(
           name = info.name ?: streamer.name,
@@ -195,7 +216,7 @@ class AndroidCatTvRepository(
         )
       }.getOrNull()
 
-      Platform.Bilibili -> runCatching {
+      Platform.Bilibili -> suspendRunCatching {
         val info = fetchBilibiliFollowInfo(roomId)
         streamer.copy(
           name = info.name ?: streamer.name,
@@ -207,7 +228,7 @@ class AndroidCatTvRepository(
         )
       }.getOrNull()
 
-      Platform.Douyin -> runCatching {
+      Platform.Douyin -> suspendRunCatching {
         val info = douyinWebApi.fetchRoomEnter(roomId)
         val isLive = info.hasPlayableStream
         streamer.copy(
@@ -299,7 +320,7 @@ class AndroidCatTvRepository(
     } else {
       null
     }
-    val isLive = liveStatus ?: runCatching { douyuStreamResolver.isLive(roomId) }.getOrNull()
+    val isLive = liveStatus ?: suspendRunCatching { douyuStreamResolver.isLive(roomId) }.getOrNull()
 
     val online = (
       roomObj["iol"].stringValueOrNull()
@@ -345,7 +366,7 @@ class AndroidCatTvRepository(
     val isLive = when (liveStatus) {
       "ON" -> true
       "OFF" -> false
-      else -> runCatching { huyaStreamResolver.isLive(roomId) }.getOrNull()
+      else -> suspendRunCatching { huyaStreamResolver.isLive(roomId) }.getOrNull()
     }
 
     val totalCount = liveData?.get("totalCount")?.jsonPrimitive?.longOrNull?.toString()
@@ -407,117 +428,129 @@ class AndroidCatTvRepository(
 
   override suspend fun fetchHuyaCategories(): List<HuyaCate1> {
     cachedHuyaCategories?.takeIf { it.isNotEmpty() }?.let { return it }
-    return runCatching {
-      val text = readAssetText("categories/huya_categories.json")
-      val root = json.parseToJsonElement(text)
-      val arr = root as? JsonArray ?: return emptyList()
-      arr.mapNotNull { c1El ->
-        val obj = c1El.jsonObject
-        val name = obj["title"].stringValueOrNull()?.trim().orEmpty()
-        if (name.isBlank()) return@mapNotNull null
-        val href = obj["href"].stringValueOrNull()
-        val sub = obj["subcategories"]?.jsonArray.orEmpty().mapNotNull { c2El ->
-          val c2Obj = c2El.jsonObject
-          val gid = c2Obj["id"].stringValueOrNull()?.trim().orEmpty()
-          val c2Name = c2Obj["title"].stringValueOrNull()?.trim().orEmpty()
-          if (gid.isBlank() || c2Name.isBlank()) return@mapNotNull null
-          HuyaCate2(
-            gid = gid,
-            name = c2Name,
-            href = c2Obj["href"].stringValueOrNull(),
-          )
-        }
-        HuyaCate1(name = name, href = href, cate2List = sub)
-      }.filter { it.cate2List.isNotEmpty() }
-        .also { if (it.isNotEmpty()) cachedHuyaCategories = it }
-    }.getOrElse { emptyList() }
+    return withContext(Dispatchers.IO) {
+      suspendRunCatching {
+        val text = readAssetText("categories/huya_categories.json")
+        val root = json.parseToJsonElement(text)
+        val arr = root as? JsonArray ?: return@suspendRunCatching emptyList()
+        arr.mapNotNull { c1El ->
+          val obj = c1El.jsonObject
+          val name = obj["title"].stringValueOrNull()?.trim().orEmpty()
+          if (name.isBlank()) return@mapNotNull null
+          val href = obj["href"].stringValueOrNull()
+          val sub = obj["subcategories"]?.jsonArray.orEmpty().mapNotNull { c2El ->
+            val c2Obj = c2El.jsonObject
+            val gid = c2Obj["id"].stringValueOrNull()?.trim().orEmpty()
+            val c2Name = c2Obj["title"].stringValueOrNull()?.trim().orEmpty()
+            if (gid.isBlank() || c2Name.isBlank()) return@mapNotNull null
+            HuyaCate2(
+              gid = gid,
+              name = c2Name,
+              href = c2Obj["href"].stringValueOrNull(),
+            )
+          }
+          HuyaCate1(name = name, href = href, cate2List = sub)
+        }.filter { it.cate2List.isNotEmpty() }
+          .also { if (it.isNotEmpty()) cachedHuyaCategories = it }
+      }.getOrElse { emptyList() }
+    }
   }
 
   override suspend fun fetchBilibiliCategories(): List<BilibiliCate1> {
     cachedBilibiliCategories?.takeIf { it.isNotEmpty() }?.let { return it }
-    return runCatching {
-      val text = readAssetText("categories/bilibili_categories.json")
-      val root = json.parseToJsonElement(text)
-      val arr = root as? JsonArray ?: return emptyList()
+    return withContext(Dispatchers.IO) {
+      suspendRunCatching {
+        val text = readAssetText("categories/bilibili_categories.json")
+        val root = json.parseToJsonElement(text)
+        val arr = root as? JsonArray ?: return@suspendRunCatching emptyList()
 
-      val list = arr.mapNotNull { c1El ->
-        val obj = c1El.jsonObject
-        val parentId = obj["id"]?.jsonPrimitive?.intOrNull ?: obj["id"].stringValueOrNull()?.toIntOrNull() ?: return@mapNotNull null
-        val name = obj["title"].stringValueOrNull()?.trim().orEmpty()
-        if (name.isBlank()) return@mapNotNull null
-        val href = obj["href"].stringValueOrNull()
-        val sub = obj["subcategories"]?.jsonArray.orEmpty().mapNotNull { c2El ->
-          val c2Obj = c2El.jsonObject
-          val areaId = c2Obj["id"].stringValueOrNull()?.toIntOrNull()
-            ?: c2Obj["id"]?.jsonPrimitive?.intOrNull
-            ?: return@mapNotNull null
-          val c2Name = c2Obj["title"].stringValueOrNull()?.trim().orEmpty()
-          if (c2Name.isBlank()) return@mapNotNull null
-          BilibiliCate2(
-            areaId = areaId,
-            parentAreaId = c2Obj["parent_id"].stringValueOrNull()?.toIntOrNull() ?: parentId,
-            name = c2Name,
-            href = c2Obj["href"].stringValueOrNull(),
-          )
-        }
-        BilibiliCate1(parentAreaId = parentId, name = name, href = href, cate2List = sub)
-      }.filter { it.cate2List.isNotEmpty() }
-      if (list.isNotEmpty()) cachedBilibiliCategories = list
-      list
-    }.getOrElse { emptyList() }
+        val list = arr.mapNotNull { c1El ->
+          val obj = c1El.jsonObject
+          val parentId = obj["id"]?.jsonPrimitive?.intOrNull ?: obj["id"].stringValueOrNull()?.toIntOrNull() ?: return@mapNotNull null
+          val name = obj["title"].stringValueOrNull()?.trim().orEmpty()
+          if (name.isBlank()) return@mapNotNull null
+          val href = obj["href"].stringValueOrNull()
+          val sub = obj["subcategories"]?.jsonArray.orEmpty().mapNotNull { c2El ->
+            val c2Obj = c2El.jsonObject
+            val areaId = c2Obj["id"].stringValueOrNull()?.toIntOrNull()
+              ?: c2Obj["id"]?.jsonPrimitive?.intOrNull
+              ?: return@mapNotNull null
+            val c2Name = c2Obj["title"].stringValueOrNull()?.trim().orEmpty()
+            if (c2Name.isBlank()) return@mapNotNull null
+            BilibiliCate2(
+              areaId = areaId,
+              parentAreaId = c2Obj["parent_id"].stringValueOrNull()?.toIntOrNull() ?: parentId,
+              name = c2Name,
+              href = c2Obj["href"].stringValueOrNull(),
+            )
+          }
+          BilibiliCate1(parentAreaId = parentId, name = name, href = href, cate2List = sub)
+        }.filter { it.cate2List.isNotEmpty() }
+        if (list.isNotEmpty()) cachedBilibiliCategories = list
+        list
+      }.getOrElse { emptyList() }
+    }
   }
 
   override suspend fun fetchDouyinCategories(): List<DouyinCate1> {
     cachedDouyinCategories?.takeIf { it.isNotEmpty() }?.let { return it }
-    return runCatching {
-      val text = readAssetText("categories/douyin_categories.json")
-      val root = json.parseToJsonElement(text)
-      val arr = root as? JsonArray ?: return emptyList()
+    return withContext(Dispatchers.IO) {
+      suspendRunCatching {
+        val text = readAssetText("categories/douyin_categories.json")
+        val root = json.parseToJsonElement(text)
+        val arr = root as? JsonArray ?: return@suspendRunCatching emptyList()
 
-      fun parseHrefToPartition(href: String): Pair<String, String>? {
-        val parts = href.split("_")
-        if (parts.size < 2) return null
-        val partition = parts.last().trim()
-        val partitionType = parts[parts.size - 2].trim()
-        if (partition.isEmpty() || partitionType.isEmpty()) return null
-        if (partition.toLongOrNull() == null || partitionType.toLongOrNull() == null) return null
-        return partition to partitionType
-      }
-
-      arr.mapNotNull { c1El ->
-        val obj = c1El.jsonObject
-        val name = obj["title"].stringValueOrNull()?.trim().orEmpty()
-        if (name.isBlank()) return@mapNotNull null
-        val href = obj["href"].stringValueOrNull()
-        val sub = obj["subcategories"]?.jsonArray.orEmpty().mapNotNull { c2El ->
-          val c2Obj = c2El.jsonObject
-          val c2Name = c2Obj["title"].stringValueOrNull()?.trim().orEmpty()
-          val c2Href = c2Obj["href"].stringValueOrNull()?.trim().orEmpty()
-          if (c2Name.isBlank() || c2Href.isBlank()) return@mapNotNull null
-          val parsed = parseHrefToPartition(c2Href) ?: return@mapNotNull null
-          DouyinCate2(
-            partition = parsed.first,
-            partitionType = parsed.second,
-            name = c2Name,
-            href = c2Href,
-          )
+        fun parseHrefToPartition(href: String): Pair<String, String>? {
+          val parts = href.split("_")
+          if (parts.size < 2) return null
+          val partition = parts.last().trim()
+          val partitionType = parts[parts.size - 2].trim()
+          if (partition.isEmpty() || partitionType.isEmpty()) return null
+          if (partition.toLongOrNull() == null || partitionType.toLongOrNull() == null) return null
+          return partition to partitionType
         }
-        DouyinCate1(name = name, href = href, cate2List = sub)
-      }.filter { it.cate2List.isNotEmpty() }
-        .also { if (it.isNotEmpty()) cachedDouyinCategories = it }
-    }.getOrElse { emptyList() }
+
+        arr.mapNotNull { c1El ->
+          val obj = c1El.jsonObject
+          val name = obj["title"].stringValueOrNull()?.trim().orEmpty()
+          if (name.isBlank()) return@mapNotNull null
+          val href = obj["href"].stringValueOrNull()
+          val sub = obj["subcategories"]?.jsonArray.orEmpty().mapNotNull { c2El ->
+            val c2Obj = c2El.jsonObject
+            val c2Name = c2Obj["title"].stringValueOrNull()?.trim().orEmpty()
+            val c2Href = c2Obj["href"].stringValueOrNull()?.trim().orEmpty()
+            if (c2Name.isBlank() || c2Href.isBlank()) return@mapNotNull null
+            val parsed = parseHrefToPartition(c2Href) ?: return@mapNotNull null
+            DouyinCate2(
+              partition = parsed.first,
+              partitionType = parsed.second,
+              name = c2Name,
+              href = c2Href,
+            )
+          }
+          DouyinCate1(name = name, href = href, cate2List = sub)
+        }.filter { it.cate2List.isNotEmpty() }
+          .also { if (it.isNotEmpty()) cachedDouyinCategories = it }
+      }.getOrElse { emptyList() }
+    }
   }
 
   override suspend fun fetchDouyuCategories(): DouyuCategories {
     val now = SystemClock.elapsedRealtime()
     cachedDouyuCategories?.takeIf {
-      it.cate1List.isNotEmpty() && now - cachedDouyuCategoriesAtElapsedMs <= 15 * 60_000L
+      it.cate1List.isNotEmpty() && now - cachedDouyuCategoriesAtElapsedMs <= DOUYU_CATE_CACHE_TTL_MS
     }?.let { return it }
 
-    return runCatching {
+    return suspendRunCatching {
       val resp = douyuCategoriesApi.fetchCateList()
-      if (resp.code != 0) return fallback.fetchDouyuCategories()
-      val data = resp.data ?: return fallback.fetchDouyuCategories()
+      if (resp.code != 0) {
+        AppLog.e("CatTV-Douyu", "fetchDouyuCategories bad code=${resp.code}")
+        return@suspendRunCatching cachedDouyuCategories ?: DouyuCategories(emptyList())
+      }
+      val data = resp.data ?: run {
+        AppLog.e("CatTV-Douyu", "fetchDouyuCategories missing data")
+        return@suspendRunCatching cachedDouyuCategories ?: DouyuCategories(emptyList())
+      }
 
       val cate2ByCate1 = data.cate2Info.groupBy { it.cate1Id }
       val cate1List = data.cate1Info.map { c1 ->
@@ -556,15 +589,25 @@ class AndroidCatTvRepository(
           cachedDouyuCategoriesAtElapsedMs = SystemClock.elapsedRealtime()
         }
       }
-    }.getOrElse { cachedDouyuCategories ?: fallback.fetchDouyuCategories() }
+    }.getOrElse { err ->
+      AppLog.e("CatTV-Douyu", "fetchDouyuCategories failed", err)
+      cachedDouyuCategories ?: DouyuCategories(emptyList())
+    }
   }
 
   override suspend fun fetchDouyuThreeCate(cate2Id: String): List<DouyuCate3> {
     val key = cate2Id.trim()
-    cachedDouyuThreeCate[key]?.let { return it }
-    return runCatching {
+    if (key.isEmpty()) return emptyList()
+    val now = SystemClock.elapsedRealtime()
+    cachedDouyuThreeCate[key]?.let { entry ->
+      if (now - entry.cachedAtElapsedMs <= DOUYU_CATE3_CACHE_TTL_MS && entry.items.isNotEmpty()) {
+        return entry.items
+      }
+      cachedDouyuThreeCate.remove(key, entry)
+    }
+    return suspendRunCatching {
       val resp = douyuThreeCateApi.fetchThreeCate(key)
-      if (resp.error != 0) return emptyList()
+      if (resp.error != 0) return@suspendRunCatching emptyList()
       resp.data.orEmpty()
         .mapNotNull { raw ->
           val id = raw.id.trim()
@@ -572,17 +615,29 @@ class AndroidCatTvRepository(
           if (id.isEmpty() || name.isEmpty()) return@mapNotNull null
           DouyuCate3(id = id, name = name, iconUrl = raw.iconResolved)
         }
-        .also { cachedDouyuThreeCate[key] = it }
+        .also { items ->
+          if (items.isNotEmpty()) {
+            val savedAt = SystemClock.elapsedRealtime()
+            if (cachedDouyuThreeCate.size >= DOUYU_CATE3_CACHE_MAX_ENTRIES && !cachedDouyuThreeCate.containsKey(key)) {
+              cachedDouyuThreeCate.entries.removeIf { savedAt - it.value.cachedAtElapsedMs > DOUYU_CATE3_CACHE_TTL_MS }
+              if (cachedDouyuThreeCate.size >= DOUYU_CATE3_CACHE_MAX_ENTRIES) {
+                val oldestKey = cachedDouyuThreeCate.entries.minByOrNull { it.value.cachedAtElapsedMs }?.key
+                if (oldestKey != null) cachedDouyuThreeCate.remove(oldestKey)
+              }
+            }
+            cachedDouyuThreeCate[key] = CachedDouyuCate3(items = items, cachedAtElapsedMs = savedAt)
+          }
+        }
     }.getOrDefault(emptyList())
   }
 
   override suspend fun fetchDouyuLiveListByCate2(cate2Id: String, offset: Int, limit: Int): PagedResult<Streamer> {
-    return runCatching {
+    return suspendRunCatching {
       // Douyu 的 `m.douyu.com/hgapi/.../newRecList` 近期经常返回 “系统异常”，改用网页目录接口 mixListV1 更稳定。
       val page = (offset / limit) + 1
       val resp = douyuCate2DirectoryApi.fetchMixListV1(cate2Id = cate2Id, page = page, limit = limit)
-      if (resp.code != 0) return PagedResult(emptyList(), total = null)
-      val data = resp.data ?: return PagedResult(emptyList(), total = null)
+      if (resp.code != 0) return@suspendRunCatching PagedResult(emptyList(), total = null)
+      val data = resp.data ?: return@suspendRunCatching PagedResult(emptyList(), total = null)
       val items = data.rl.map { s ->
         Streamer(
           platform = Platform.Douyu,
@@ -602,10 +657,10 @@ class AndroidCatTvRepository(
   }
 
   override suspend fun fetchDouyuLiveListByCate3(cate3Id: String, page: Int, limit: Int): PagedResult<Streamer> {
-    return runCatching {
+    return suspendRunCatching {
       val resp = douyuCate3DirectoryApi.fetchMixListV1(cate3Id = cate3Id, page = page, limit = limit)
-      if (resp.code != 0) return PagedResult(emptyList(), total = null)
-      val data = resp.data ?: return PagedResult(emptyList(), total = null)
+      if (resp.code != 0) return@suspendRunCatching PagedResult(emptyList(), total = null)
+      val data = resp.data ?: return@suspendRunCatching PagedResult(emptyList(), total = null)
       val items = data.rl.map { s ->
         Streamer(
           platform = Platform.Douyu,
@@ -625,7 +680,7 @@ class AndroidCatTvRepository(
   }
 
   override suspend fun fetchDouyuPlayInfo(roomId: String): DouyuPlayInfo {
-    return runCatching { douyuStreamResolver.fetchPlayInfo(roomId) }
+    return suspendRunCatching { douyuStreamResolver.fetchPlayInfo(roomId) }
       .onFailure { AppLog.e("CatTV-Douyu", "fetchPlayInfo failed roomId=$roomId", it) }
       .getOrThrow()
   }
@@ -641,7 +696,7 @@ class AndroidCatTvRepository(
     forceRefresh: Boolean,
     preferHevc: Boolean,
   ): String {
-    return runCatching {
+    return suspendRunCatching {
       douyuStreamResolver.resolve(
         roomId = roomId,
         quality = quality,
@@ -651,9 +706,10 @@ class AndroidCatTvRepository(
       )
     }
       .onSuccess {
+        val loggedIn = isDouyuLoggedIn()
         AppLog.i(
           "CatTV-Douyu",
-          "resolved stream url roomId=$roomId quality=$quality cdn=$cdn force=$forceRefresh hevc=$preferHevc loggedIn=${douyuCookieStore.isLoggedIn()} url=$it",
+          "resolved stream url roomId=$roomId quality=$quality cdn=$cdn force=$forceRefresh hevc=$preferHevc loggedIn=$loggedIn url=${it.substringBefore('?')}",
         )
       }
       .onFailure { AppLog.e("CatTV-Douyu", "resolve stream url failed roomId=$roomId quality=$quality cdn=$cdn", it) }
@@ -673,7 +729,7 @@ class AndroidCatTvRepository(
   }
 
   override suspend fun fetchHuyaLiveList(gid: String, page: Int, limit: Int): PagedResult<Streamer> {
-    return runCatching {
+    return suspendRunCatching {
       val items = huyaLiveListApi.fetchLiveList(gid = gid, page = page, pageSize = limit)
       PagedResult(items = items, total = null)
     }.getOrElse { PagedResult(items = emptyList(), total = null) }
@@ -694,7 +750,7 @@ class AndroidCatTvRepository(
     forceRefresh: Boolean,
     preferHevc: Boolean,
   ): String {
-    return runCatching {
+    return suspendRunCatching {
       huyaStreamResolver.resolve(
         roomId = roomId,
         quality = quality,
@@ -708,7 +764,7 @@ class AndroidCatTvRepository(
   }
 
   override suspend fun fetchHuyaPlayInfo(roomId: String): DouyuPlayInfo {
-    return runCatching { huyaStreamResolver.fetchPlayInfo(roomId) }
+    return suspendRunCatching { huyaStreamResolver.fetchPlayInfo(roomId) }
       .onFailure { AppLog.e("CatTV-Huya", "fetchPlayInfo failed roomId=$roomId", it) }
       .getOrElse { DouyuPlayInfo(cdns = emptyList(), variants = emptyList()) }
   }
@@ -720,7 +776,7 @@ class AndroidCatTvRepository(
     limit: Int,
     msToken: String,
   ): PagedResult<Streamer> {
-    return runCatching {
+    return suspendRunCatching {
       AppLog.i("CatTV-Douyin", "fetch partition list partition=$partition type=$partitionType offset=$offset limit=$limit")
       val resp = douyinWebApi.fetchPartitionRooms(
         partition = partition,
@@ -750,7 +806,7 @@ class AndroidCatTvRepository(
   }
 
   override suspend fun resolveDouyinStreamUrl(webRid: String, desiredQuality: String?): String {
-    return runCatching {
+    return suspendRunCatching {
       val room = douyinWebApi.fetchRoomEnter(webRid)
       room.roomId?.takeIf { it.isNotBlank() }?.let { roomId ->
         douyinDanmakuClient.prime(webRid = webRid, roomId = roomId, msToken = room.msToken)
@@ -790,9 +846,9 @@ class AndroidCatTvRepository(
           if (!chosen.isNullOrBlank()) {
             AppLog.i(
               "CatTV-Douyin",
-              "selected sdk stream_data webRid=$webRid tier=$tierKey codec=${v.vCodec} bitrate=${v.bitrateBps} res=${v.resolution} url=${chosen.take(88)}",
+              "selected sdk stream_data webRid=$webRid tier=$tierKey codec=${v.vCodec} bitrate=${v.bitrateBps} res=${v.resolution} url=${chosen.substringBefore('?').take(88)}",
             )
-            return@runCatching chosen
+            return@suspendRunCatching chosen
           }
         }
       }
@@ -800,14 +856,14 @@ class AndroidCatTvRepository(
       // 2. Fallback to `hls_pull_url_map` and `flv_pull_url` in strict descending quality order (never arbitrary firstOrNull).
       for (key in mapPriorityOrder) {
         room.hlsPullUrlMap[key]?.takeIf { it.isNotBlank() }?.let { chosen ->
-          AppLog.i("CatTV-Douyin", "selected hls_pull_url_map webRid=$webRid tier=$key url=${chosen.take(88)}")
-          return@runCatching chosen
+          AppLog.i("CatTV-Douyin", "selected hls_pull_url_map webRid=$webRid tier=$key url=${chosen.substringBefore('?').take(88)}")
+          return@suspendRunCatching chosen
         }
       }
       for (key in mapPriorityOrder) {
         room.flvPullUrlMap[key]?.takeIf { it.isNotBlank() }?.let { chosen ->
-          AppLog.i("CatTV-Douyin", "selected flv_pull_url webRid=$webRid tier=$key url=${chosen.take(88)}")
-          return@runCatching chosen
+          AppLog.i("CatTV-Douyin", "selected flv_pull_url webRid=$webRid tier=$key url=${chosen.substringBefore('?').take(88)}")
+          return@suspendRunCatching chosen
         }
       }
 
@@ -820,7 +876,7 @@ class AndroidCatTvRepository(
   }
 
   override suspend fun fetchBilibiliLiveList(parentAreaId: Int, areaId: Int, page: Int, pageSize: Int): PagedResult<Streamer> {
-    return runCatching {
+    return suspendRunCatching {
       val items = bilibiliLiveListApi.fetchLiveList(parentAreaId = parentAreaId, areaId = areaId, page = page, pageSize = pageSize)
       PagedResult(items = items, total = null)
     }.getOrElse { err ->
@@ -830,7 +886,7 @@ class AndroidCatTvRepository(
   }
 
   override suspend fun resolveBilibiliStreamUrl(roomId: String, qn: Int?, preferHevc: Boolean): String {
-    return runCatching { bilibiliStreamResolver.resolve(roomId = roomId, qn = qn, preferHevc = preferHevc) }
+    return suspendRunCatching { bilibiliStreamResolver.resolve(roomId = roomId, qn = qn, preferHevc = preferHevc) }
       .onFailure { AppLog.e("CatTV-Bilibili", "resolve stream url failed roomId=$roomId", it) }
       .getOrThrow()
   }
@@ -845,16 +901,24 @@ class AndroidCatTvRepository(
     return bilibiliAuthApi.pollQrCode(qrcodeKey)
   }
 
-  override suspend fun getBilibiliCookie(): String? {
-    return bilibiliCookieStore.getCookie()
+  override suspend fun getBilibiliCookie(): String? = withContext(Dispatchers.IO) {
+    bilibiliCookieStore.getCookie()
+  }
+
+  override suspend fun isBilibiliLoggedIn(): Boolean = withContext(Dispatchers.IO) {
+    bilibiliCookieStore.isLoggedIn()
   }
 
   override suspend fun mergeBilibiliCookie(cookieHeader: String) {
-    bilibiliCookieStore.mergeFromCookieHeader(cookieHeader)
+    withContext(Dispatchers.IO) {
+      bilibiliCookieStore.mergeFromCookieHeader(cookieHeader)
+    }
   }
 
   override suspend fun clearBilibiliCookie() {
-    bilibiliCookieStore.clear()
+    withContext(Dispatchers.IO) {
+      bilibiliCookieStore.clear()
+    }
   }
 
   override suspend fun generateDouyuQrCode(): DouyuQrCode {
@@ -865,17 +929,25 @@ class AndroidCatTvRepository(
     return douyuAuthApi.pollQrCode(code)
   }
 
-  override suspend fun getDouyuCookie(): String? {
-    return douyuCookieStore.getCookie()
+  override suspend fun getDouyuCookie(): String? = withContext(Dispatchers.IO) {
+    douyuCookieStore.getCookie()
+  }
+
+  override suspend fun isDouyuLoggedIn(): Boolean = withContext(Dispatchers.IO) {
+    douyuCookieStore.isLoggedIn()
   }
 
   override suspend fun mergeDouyuCookie(cookieHeader: String) {
-    douyuCookieStore.mergeFromCookieHeader(cookieHeader)
-    douyuStreamResolver.clearSessionCache()
+    withContext(Dispatchers.IO) {
+      douyuCookieStore.mergeFromCookieHeader(cookieHeader)
+      douyuStreamResolver.clearSessionCache()
+    }
   }
 
   override suspend fun clearDouyuCookie() {
-    douyuCookieStore.clear()
-    douyuStreamResolver.clearSessionCache()
+    withContext(Dispatchers.IO) {
+      douyuCookieStore.clear()
+      douyuStreamResolver.clearSessionCache()
+    }
   }
 }

@@ -3,6 +3,7 @@ package cattv.platform.bilibili
 import cattv.net.CdnHealthTracker
 import cattv.ui.system.DeviceMediaCapabilities
 import cattv.util.AppLog
+import cattv.util.suspendRunCatching
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
@@ -44,10 +45,14 @@ class BilibiliStreamUrlResolverAndroid(
     return (this as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull
   }
 
-  private suspend fun fetchCandidates(roomId: String, quality: Int, cookie: String): List<Candidate> {
-    // codec=0,1,2 requests AVC (0), HEVC (1), and AV1 (2) so hardware-AV1 TV boxes (e.g. Amlogic S905X4) unlock AV1 streams.
+  private suspend fun fetchCandidates(
+    roomId: String,
+    quality: Int,
+    cookie: String,
+    codecParam: String,
+  ): List<Candidate> {
     val url =
-      "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=$roomId&protocol=0,1&format=0,1,2&codec=0,1,2&qn=$quality&platform=web"
+      "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=$roomId&protocol=0,1&format=0,1,2&codec=$codecParam&qn=$quality&platform=web"
     val text = client.get(url) {
       headers {
         append("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
@@ -107,22 +112,39 @@ class BilibiliStreamUrlResolverAndroid(
 
   suspend fun resolve(roomId: String, qn: Int? = null, preferHevc: Boolean = true): String {
     val cookie = cookieProvider()?.trim().orEmpty()
+    val useHardwareHevc = preferHevc && DeviceMediaCapabilities.supportsHardwareHevc
+    val useHardwareAv1 = preferHevc && DeviceMediaCapabilities.supportsHardwareAv1
+    val codecParam = when {
+      useHardwareHevc && useHardwareAv1 -> "0,1,2"
+      useHardwareHevc -> "0,1"
+      useHardwareAv1 -> "0,2"
+      else -> "0"
+    }
+
+    fun isCodecAllowed(codecName: String): Boolean = when (codecName) {
+      "avc" -> true
+      "hevc" -> useHardwareHevc
+      "av1" -> useHardwareAv1
+      else -> false
+    }
+
     val initialQuality = qn ?: 10000
-    var all = fetchCandidates(roomId = roomId, quality = initialQuality, cookie = cookie)
+    var all = fetchCandidates(roomId = roomId, quality = initialQuality, cookie = cookie, codecParam = codecParam)
     if (all.isEmpty()) error("B站未解析到播放地址")
 
     // When auto-selecting quality and logged in, automatically upgrade up to 4K SDR (20000) / 2K (15000).
     // Intentionally exclude 25000 (真彩 HDR) & 30000 (杜比) from auto-upgrade so live streams don't trigger
     // uncalibrated HDR/Dolby Vision overexposure on smart TVs (users can still select them explicitly).
     if (qn == null && cookie.isNotEmpty()) {
-      val maxSdrAccept = all.asSequence()
+      val allowedForUpgrade = all.filter { isCodecAllowed(it.codecName) }.ifEmpty { all }
+      val maxSdrAccept = allowedForUpgrade.asSequence()
         .flatMap { it.acceptQn.asSequence() }
         .filter { it <= 20000 }
         .maxOrNull() ?: 0
-      val curBest = all.maxOfOrNull { it.currentQn } ?: 0
+      val curBest = allowedForUpgrade.maxOfOrNull { it.currentQn } ?: 0
       if (maxSdrAccept > curBest && maxSdrAccept > initialQuality) {
-        val upgraded = runCatching {
-          fetchCandidates(roomId = roomId, quality = maxSdrAccept, cookie = cookie)
+        val upgraded = suspendRunCatching {
+          fetchCandidates(roomId = roomId, quality = maxSdrAccept, cookie = cookie, codecParam = codecParam)
         }.getOrNull()
         if (!upgraded.isNullOrEmpty()) {
           all = upgraded
@@ -130,14 +152,13 @@ class BilibiliStreamUrlResolverAndroid(
       }
     }
 
-    val useHardwareHevc = preferHevc && DeviceMediaCapabilities.supportsHardwareHevc
-    val useHardwareAv1 = preferHevc && DeviceMediaCapabilities.supportsHardwareAv1
-    val maxQnReturned = all.maxOfOrNull { it.currentQn } ?: 0
+    val allowedCandidates = all.filter { isCodecAllowed(it.codecName) }
+    val maxQnReturned = (if (allowedCandidates.isNotEmpty()) allowedCandidates else all).maxOfOrNull { it.currentQn } ?: 0
 
     fun score(c: Candidate): Int {
       val b = c.baseUrl.lowercase()
       val h = c.host.lowercase()
-      // Always prefer the highest actual returned quality tier first (e.g., if HEVC/AV1 has 4K/20000 while AVC is 10000).
+      // Always prefer the highest actual returned quality tier among allowed/hardware-supported codecs.
       val qnPenalty = if (maxQnReturned > 0 && c.currentQn < maxQnReturned) 200 else 0
       // Deprioritize Bilibili P2P mcdn / ov-gotcha nodes which frequently throttle and stutter on Android TV.
       val cdnPenalty = when {
@@ -147,17 +168,17 @@ class BilibiliStreamUrlResolverAndroid(
       }
       // Factor live CDN node health (recent TTFB / stall history) so congested edge servers are avoided automatically.
       val healthPenalty = CdnHealthTracker.scoreAdjustmentForUrl(c.host)
-      // On hardware-AV1/HEVC capable devices (e.g. Amlogic S905X4), prefer AV1 >= HEVC > AVC for maximum clarity at 60fps.
-      // On legacy devices without hardware HEVC/AV1, strongly stick to AVC to guarantee smooth hardware 60fps decoding.
+      // Unsupported codec penalty (500) strictly outweighs qnPenalty (200) so devices without hardware HEVC/AV1
+      // never fall back to software decoding just because an unsupported codec returned a higher qn.
       val codecPenalty = when (c.codecName) {
-        "av1" -> if (useHardwareAv1) 0 else 80
+        "av1" -> if (useHardwareAv1) 0 else 500
         "hevc" -> when {
           useHardwareHevc && useHardwareAv1 -> 2
           useHardwareHevc -> 0
-          else -> 65
+          else -> 500
         }
         "avc" -> if (useHardwareHevc || useHardwareAv1) 8 else 0
-        else -> 40
+        else -> 500
       }
       // fmp4 HLS supports AV1 & HEVC natively in Media3 and avoids MPEG-TS 188B overhead; FLV uses HevcFlvExtractor.
       val formatScore = when {

@@ -1,40 +1,38 @@
 package cattv.platform.huya
 
+import android.os.SystemClock
 import cattv.net.SharedOkHttp
 import cattv.repo.DanmakuMessage
 import cattv.util.AppLog
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
-import io.ktor.client.plugins.websocket.WebSockets
-import io.ktor.client.plugins.websocket.webSocket
-import io.ktor.client.request.header
-import io.ktor.websocket.Frame
+import cattv.util.suspendRunCatching
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
-import java.net.Proxy
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 
 class HuyaDanmakuClientAndroid(
   private val http: OkHttpClient = SharedOkHttp.directNoProxyClient,
+  private val wsClient: OkHttpClient = SharedOkHttp.wsClient,
 ) {
-  private val wsClient: HttpClient = HttpClient(CIO) {
-    install(WebSockets)
-  }
-
   companion object {
     // Copied from CatTV-heroui desktop backend (src-tauri/src/platforms/huya/danmaku.rs).
     // Do not modify unless upstream changes.
@@ -48,12 +46,19 @@ class HuyaDanmakuClientAndroid(
       0x6d, 0x52, 0x02, 0x60, 0x5c, 0x60, 0x01, 0x7c, 0x82.toByte(), 0x00, 0x0b, 0xb0.toByte(), 0x1f,
       0x9c.toByte(), 0xac.toByte(), 0x0b, 0x8c.toByte(), 0x98.toByte(), 0x0c, 0xa8.toByte(), 0x0c,
     )
+    private val HEARTBEAT_BYTES: ByteString = HEARTBEAT.toByteString()
+
+    private const val HEARTBEAT_INTERVAL_MS = 20_000L
+    private const val RESUBSCRIBE_IDLE_MS = 35_000L
+    private const val WATCHDOG_IDLE_MS = 55_000L
+    private const val STATS_INTERVAL_MS = 60_000L
 
     private const val UA =
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
   }
 
   fun observe(roomId: String): Flow<DanmakuMessage> = callbackFlow {
+    val wsRef = AtomicReference<WebSocket?>(null)
     val heartbeatJobRef = AtomicReference<Job?>(null)
     val watchdogJobRef = AtomicReference<Job?>(null)
     val statsJobRef = AtomicReference<Job?>(null)
@@ -68,7 +73,7 @@ class HuyaDanmakuClientAndroid(
     val job = launch(Dispatchers.IO) {
       var backoffMs = 1000L
       while (isActive) {
-        val wsInfo = runCatching { HuyaHerouiAlgo.fetchWsInfo(http, roomId) }
+        val wsInfo = suspendRunCatching { HuyaHerouiAlgo.fetchWsInfo(http, roomId) }
           .onFailure { AppLog.e("CatTV-Huya", "fetch huya ws info failed roomId=$roomId", it) }
           .getOrNull()
 
@@ -80,162 +85,189 @@ class HuyaDanmakuClientAndroid(
 
         AppLog.i("CatTV-Huya", "huya danmaku connecting roomId=$roomId ayyuid=${wsInfo.ayyuid} regLen=${wsInfo.registerPayload.size}")
 
+        val registerBytes = wsInfo.registerPayload.toByteString()
         val done = CompletableDeferred<Unit>()
-        try {
-          wsClient.webSocket(
-            urlString = "wss://cdnws.api.huya.com",
-            request = {
-              header("Origin", "https://www.huya.com")
-              header("Referer", "https://www.huya.com/")
-              header("User-Agent", UA)
-            },
-          ) {
-            AppLog.i("CatTV-Huya", "huya danmaku ws opened roomId=$roomId")
-            val session = this
-            session.send(Frame.Binary(fin = true, data = wsInfo.registerPayload))
-            lastBinaryAtMs.set(System.currentTimeMillis())
-            resubscribeSent.set(false)
-            resubscribeAtMs.set(0)
+        val openedAtMs = AtomicLong(0L)
+        val sessionHealthy = AtomicBoolean(false)
+        val peeked = AtomicInteger(0)
 
-            heartbeatJobRef.getAndSet(
-              this@callbackFlow.launch(Dispatchers.IO) {
-                var hb = 0
-                while (isActive && !done.isCompleted) {
-                  hb += 1
-                  try {
-                    session.send(Frame.Binary(fin = true, data = HEARTBEAT))
-                  } catch (t: Throwable) {
-                    AppLog.w("CatTV-Huya", "huya heartbeat send failed roomId=$roomId hb=$hb", t)
-                    done.complete(Unit)
-                    break
-                  }
-                  if (hb <= 3 || hb % 6 == 0) {
-                    AppLog.i("CatTV-Huya", "huya heartbeat sent roomId=$roomId hb=$hb")
-                  }
-                  delay(20_000L)
-                }
-              },
-            )?.cancel()
+        val request = Request.Builder()
+          .url(wsInfo.wsUrl)
+          .header("Origin", "https://www.huya.com")
+          .header("Referer", "https://www.huya.com/")
+          .header("User-Agent", UA)
+          .build()
 
-            watchdogJobRef.getAndSet(
-              this@callbackFlow.launch(Dispatchers.IO) {
-                while (isActive && !done.isCompleted) {
-                  delay(3_000L)
-                  val last = lastBinaryAtMs.get()
-                  if (last <= 0L) continue
-                  val idleMs = System.currentTimeMillis() - last
-                  val sinceResub = resubscribeAtMs.get().let { if (it <= 0L) Long.MAX_VALUE else (System.currentTimeMillis() - it) }
-
-                  if (idleMs >= 12_000L && !resubscribeSent.get() && recvCount.get() > 0) {
-                    resubscribeSent.set(true)
-                    resubscribeAtMs.set(System.currentTimeMillis())
-                    AppLog.w(
-                      "CatTV-Huya",
-                      "huya danmaku idle, re-send subscribe roomId=$roomId idleMs=$idleMs recv=${recvCount.get()} decoded=${decodedCount.get()}",
-                    )
-                    try {
-                      session.send(Frame.Binary(fin = true, data = wsInfo.registerPayload))
-                    } catch (_: Throwable) {
-                      // ignore
-                    }
-                    try {
-                      session.send(Frame.Binary(fin = true, data = HEARTBEAT))
-                    } catch (_: Throwable) {
-                      // ignore
-                    }
-                    continue
-                  }
-
-                  if (idleMs >= 18_000L && sinceResub >= 6_000L) {
-                    AppLog.w(
-                      "CatTV-Huya",
-                      "huya danmaku idle too long, force reconnect roomId=$roomId idleMs=$idleMs recv=${recvCount.get()} decoded=${decodedCount.get()} decodeErr=${decodeErrCount.get()} dropped=${droppedCount.get()}",
-                    )
-                    runCatching { session.cancel("idle") }
-                    done.complete(Unit)
-                    break
-                  }
-                }
-              },
-            )?.cancel()
-
-            statsJobRef.getAndSet(
-              this@callbackFlow.launch(Dispatchers.IO) {
-                while (isActive && !done.isCompleted) {
-                  delay(10_000L)
-                  val last = lastBinaryAtMs.get()
-                  val idleMs = if (last <= 0L) -1L else (System.currentTimeMillis() - last)
-                  AppLog.i(
-                    "CatTV-Huya",
-                    "huya danmaku stats roomId=$roomId recv=${recvCount.get()} decoded=${decodedCount.get()} decodeErr=${decodeErrCount.get()} dropped=${droppedCount.get()} idleMs=$idleMs",
-                  )
-                }
-              },
-            )?.cancel()
-
-            var peeked = 0
-            runCatching {
-              for (frame in incoming) {
-                if (done.isCompleted) break
-                when (frame) {
-                  is Frame.Binary -> {
-                    lastBinaryAtMs.set(System.currentTimeMillis())
-                    val recv = recvCount.incrementAndGet()
-                    val data = frame.data
-                    if (peeked < 8 || recv % 200L == 0L) {
-                      peeked += 1
-                      runCatching { HuyaHerouiAlgo.peekCmds(data) }
-                        .onSuccess { (top, nested) ->
-                          AppLog.i("CatTV-Huya", "huya ws msg len=${data.size} top=$top nested=$nested roomId=$roomId")
-                        }
-                        .onFailure { e ->
-                          AppLog.w("CatTV-Huya", "huya ws msg peek failed len=${data.size} roomId=$roomId err=${e::class.java.simpleName}:${e.message}")
-                        }
-                    }
-
-                    val chats = runCatching { HuyaHerouiAlgo.decodeChats(data) }
-                      .onFailure {
-                        val err = decodeErrCount.incrementAndGet()
-                        if (err <= 5 || err % 50L == 0L) {
-                          AppLog.w("CatTV-Huya", "huya danmaku decode error roomId=$roomId recv=$recv errCount=$err len=${data.size}", it)
-                        }
-                      }
-                      .getOrDefault(emptyList())
-                    if (chats.isEmpty()) continue
-
-                    for (chat in chats) {
-                      decodedCount.incrementAndGet()
-                      val r = trySend(DanmakuMessage(roomId = roomId, user = chat.user, content = chat.content))
-                      if (r.isFailure) {
-                        val dropped = droppedCount.incrementAndGet()
-                        if (dropped <= 5 || dropped % 100L == 0L) {
-                          AppLog.w("CatTV-Huya", "huya danmaku dropped (channel backpressure) roomId=$roomId dropped=$dropped")
-                        }
-                      }
-                    }
-                  }
-                  is Frame.Close -> {
-                    done.complete(Unit)
-                    break
-                  }
-                  else -> Unit
-                }
+        val ws = wsClient.newWebSocket(
+          request,
+          object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+              if (!isActive || done.isCompleted) {
+                runCatching { webSocket.close(1000, "cancelled") }
+                done.complete(Unit)
+                return
               }
-            }.onFailure { err ->
-              AppLog.e("CatTV-Huya", "huya danmaku ws receive loop failed roomId=$roomId", err)
+              AppLog.i("CatTV-Huya", "huya danmaku ws opened roomId=$roomId")
+              val now = SystemClock.elapsedRealtime()
+              openedAtMs.set(now)
+              lastBinaryAtMs.set(now)
+              resubscribeSent.set(false)
+              resubscribeAtMs.set(0L)
+
+              if (!webSocket.send(registerBytes)) {
+                done.complete(Unit)
+                return
+              }
+
+              heartbeatJobRef.getAndSet(
+                this@callbackFlow.launch(Dispatchers.IO) {
+                  var hb = 0
+                  while (isActive && !done.isCompleted) {
+                    hb += 1
+                    val ok = runCatching { webSocket.send(HEARTBEAT_BYTES) }.getOrDefault(false)
+                    if (!ok) {
+                      AppLog.w("CatTV-Huya", "huya heartbeat send failed roomId=$roomId hb=$hb")
+                      done.complete(Unit)
+                      break
+                    }
+                    if (hb <= 3 || hb % 6 == 0) {
+                      AppLog.i("CatTV-Huya", "huya heartbeat sent roomId=$roomId hb=$hb")
+                    }
+                    delay(HEARTBEAT_INTERVAL_MS)
+                  }
+                },
+              )?.cancel()
+
+              watchdogJobRef.getAndSet(
+                this@callbackFlow.launch(Dispatchers.IO) {
+                  while (isActive && !done.isCompleted) {
+                    delay(5_000L)
+                    val last = lastBinaryAtMs.get()
+                    if (last <= 0L) continue
+                    val currentNow = SystemClock.elapsedRealtime()
+                    val idleMs = currentNow - last
+                    val sinceResub = resubscribeAtMs.get().let { if (it <= 0L) Long.MAX_VALUE else (currentNow - it) }
+
+                    if (idleMs >= RESUBSCRIBE_IDLE_MS && !resubscribeSent.get() && recvCount.get() > 0) {
+                      resubscribeSent.set(true)
+                      resubscribeAtMs.set(currentNow)
+                      AppLog.w(
+                        "CatTV-Huya",
+                        "huya danmaku idle, re-send subscribe roomId=$roomId idleMs=$idleMs recv=${recvCount.get()} decoded=${decodedCount.get()}",
+                      )
+                      runCatching { webSocket.send(registerBytes) }
+                      runCatching { webSocket.send(HEARTBEAT_BYTES) }
+                      continue
+                    }
+
+                    if (idleMs >= WATCHDOG_IDLE_MS && sinceResub >= 10_000L) {
+                      AppLog.w(
+                        "CatTV-Huya",
+                        "huya danmaku idle too long, force reconnect roomId=$roomId idleMs=$idleMs recv=${recvCount.get()} decoded=${decodedCount.get()} decodeErr=${decodeErrCount.get()} dropped=${droppedCount.get()}",
+                      )
+                      runCatching { webSocket.cancel() }
+                      done.complete(Unit)
+                      break
+                    }
+                  }
+                },
+              )?.cancel()
+
+              statsJobRef.getAndSet(
+                this@callbackFlow.launch(Dispatchers.IO) {
+                  while (isActive && !done.isCompleted) {
+                    delay(STATS_INTERVAL_MS)
+                    val last = lastBinaryAtMs.get()
+                    val idleMs = if (last <= 0L) -1L else (SystemClock.elapsedRealtime() - last)
+                    AppLog.i(
+                      "CatTV-Huya",
+                      "huya danmaku stats roomId=$roomId recv=${recvCount.get()} decoded=${decodedCount.get()} decodeErr=${decodeErrCount.get()} dropped=${droppedCount.get()} idleMs=$idleMs",
+                    )
+                  }
+                },
+              )?.cancel()
             }
 
-            done.complete(Unit)
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+              if (done.isCompleted) return
+              lastBinaryAtMs.set(SystemClock.elapsedRealtime())
+              resubscribeSent.set(false)
+              resubscribeAtMs.set(0L)
+              sessionHealthy.set(true)
+
+              val recv = recvCount.incrementAndGet()
+              val data = bytes.toByteArray()
+              if (peeked.get() < 8 || recv % 200L == 0L) {
+                peeked.incrementAndGet()
+                runCatching { HuyaHerouiAlgo.peekCmds(data) }
+                  .onSuccess { (top, nested) ->
+                    AppLog.i("CatTV-Huya", "huya ws msg len=${data.size} top=$top nested=$nested roomId=$roomId")
+                  }
+                  .onFailure { e ->
+                    AppLog.w("CatTV-Huya", "huya ws msg peek failed len=${data.size} roomId=$roomId err=${e::class.java.simpleName}:${e.message}")
+                  }
+              }
+
+              val chats = runCatching { HuyaHerouiAlgo.decodeChats(data) }
+                .onFailure {
+                  val err = decodeErrCount.incrementAndGet()
+                  if (err <= 5 || err % 50L == 0L) {
+                    AppLog.w("CatTV-Huya", "huya danmaku decode error roomId=$roomId recv=$recv errCount=$err len=${data.size}", it)
+                  }
+                }
+                .getOrDefault(emptyList())
+              if (chats.isEmpty()) return
+
+              for (chat in chats) {
+                decodedCount.incrementAndGet()
+                val r = trySend(DanmakuMessage(roomId = roomId, user = chat.user, content = chat.content))
+                if (r.isFailure) {
+                  val dropped = droppedCount.incrementAndGet()
+                  if (dropped <= 5 || dropped % 100L == 0L) {
+                    AppLog.w("CatTV-Huya", "huya danmaku dropped (channel backpressure) roomId=$roomId dropped=$dropped")
+                  }
+                }
+              }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+              runCatching { webSocket.close(code, reason) }
+              done.complete(Unit)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+              done.complete(Unit)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+              if (isActive && !done.isCompleted) {
+                AppLog.w("CatTV-Huya", "huya danmaku ws failure roomId=$roomId code=${response?.code} err=${t.message}")
+              }
+              done.complete(Unit)
+            }
+          },
+        )
+        wsRef.getAndSet(ws)?.let { runCatching { it.close(1000, "replaced") } }
+
+        try {
+          done.await()
+        } catch (ce: CancellationException) {
+          throw ce
+        } finally {
+          statsJobRef.getAndSet(null)?.cancel()
+          watchdogJobRef.getAndSet(null)?.cancel()
+          heartbeatJobRef.getAndSet(null)?.cancel()
+          if (wsRef.compareAndSet(ws, null)) {
+            runCatching { ws.close(1000, "reconnect") }
           }
-        } catch (t: Throwable) {
-          AppLog.e("CatTV-Huya", "huya danmaku ws connect failed roomId=$roomId", t)
         }
 
-        statsJobRef.getAndSet(null)?.cancel()
-        watchdogJobRef.getAndSet(null)?.cancel()
-        heartbeatJobRef.getAndSet(null)?.cancel()
-
         if (!isActive) break
+        val openedAt = openedAtMs.get()
+        val healthy = sessionHealthy.get() || (openedAt > 0L && SystemClock.elapsedRealtime() - openedAt >= 15_000L)
+        if (healthy) {
+          backoffMs = 1000L
+        }
         AppLog.i(
           "CatTV-Huya",
           "huya danmaku reconnecting roomId=$roomId backoffMs=$backoffMs recv=${recvCount.get()} decoded=${decodedCount.get()} decodeErr=${decodeErrCount.get()} dropped=${droppedCount.get()}",
@@ -249,6 +281,7 @@ class HuyaDanmakuClientAndroid(
       statsJobRef.getAndSet(null)?.cancel()
       watchdogJobRef.getAndSet(null)?.cancel()
       heartbeatJobRef.getAndSet(null)?.cancel()
+      wsRef.getAndSet(null)?.let { runCatching { it.close(1000, "closed") } }
       job.cancel()
       AppLog.i(
         "CatTV-Huya",

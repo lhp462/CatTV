@@ -1,16 +1,18 @@
 package cattv.platform.huya
 
+import cattv.net.awaitCancellable
+import java.net.URI
+import java.nio.charset.Charset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.net.URI
-import java.nio.charset.Charset
 
 internal data class HuyaWsInfo(
   val wsUrl: String,
@@ -30,6 +32,11 @@ internal object HuyaHerouiAlgo {
   private const val WS_URL = "wss://cdnws.api.huya.com"
 
   private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+  private val TT_PROFILE_INFO_REGEX = Regex("""var\s+TT_PROFILE_INFO\s*=\s*(\{[\s\S]*?\});""")
+  private val LP_REGEX = Regex("""\\?"lp\\?"\s*:\s*\\?"?(\d+)\\?"?""")
+  private val AYYUID_REGEX = Regex("""\\?"ayyuid\\?"\s*:\s*\\?"?(\d+)\\?"?""")
+  private val YYUID_REGEX = Regex("""\\?"yyuid\\?"\s*:\s*\\?"?(\d+)\\?"?""")
+  private val PREFERRED_UID_KEYS = arrayOf("ayyuid", "lp", "yyuid")
 
   suspend fun fetchWsInfo(client: OkHttpClient, roomIdOrUrl: String): HuyaWsInfo {
     val rid = roomIdOrUrl.toRoomId()
@@ -59,7 +66,7 @@ internal object HuyaHerouiAlgo {
   }
 
   private fun decodeMessageNotice(data: ByteArray, start: Int, len: Int): HuyaChatDecoded? {
-    if (len <= 0 || start < 0 || start + len > data.size) return null
+    if (len <= 0 || start < 0 || len > data.size - start) return null
     val payloadInput = Tars.Input(data, start, start + len)
     val user = payloadInput.readStruct(0, required = false) { sr ->
       val nameRange = sr.readStringSliceRange(2)
@@ -96,7 +103,7 @@ internal object HuyaHerouiAlgo {
       if (b1Range < 0L) return emptyList()
       val b1Start = (b1Range ushr 32).toInt()
       val b1Len = b1Range.toInt()
-      if (b1Len <= 0) return emptyList()
+      if (b1Len <= 0 || b1Start < 0 || b1Len > data.size - b1Start) return emptyList()
 
       val inner = Tars.Input(data, b1Start, b1Start + b1Len)
       if (top == 7) {
@@ -132,8 +139,13 @@ internal object HuyaHerouiAlgo {
     val b1Range = ios.readSimpleBytesSliceRange(1)
     val nested = if (b1Range > 0L) {
       val s = (b1Range ushr 32).toInt()
-      val inner = Tars.Input(data, s, s + b1Range.toInt())
-      runCatching { inner.readInt64(1, required = false, defaultValue = -1L).toInt() }.getOrNull()
+      val l = b1Range.toInt()
+      if (s >= 0 && l > 0 && l <= data.size - s) {
+        val inner = Tars.Input(data, s, s + l)
+        runCatching { inner.readInt64(1, required = false, defaultValue = -1L).toInt() }.getOrNull()
+      } else {
+        null
+      }
     } else {
       null
     }
@@ -152,28 +164,27 @@ internal object HuyaHerouiAlgo {
     return if (gbkBad < utf8Bad) gbk else utf8
   }
 
+  private fun isValidNumericUid(value: String?): Boolean {
+    if (value.isNullOrBlank() || value == "0") return false
+    return value.all { it.isDigit() }
+  }
+
   private suspend fun resolveAyyuid(client: OkHttpClient, rid: String, page: String): String {
-    Regex("""var\s+TT_PROFILE_INFO\s*=\s*(\{[\s\S]*?\});""")
+    TT_PROFILE_INFO_REGEX
       .find(page)
       ?.groupValues
       ?.getOrNull(1)
       ?.let { raw ->
         runCatching {
           val j = json.parseToJsonElement(raw)
-          (j as? JsonObject)?.get("lp")?.asString()?.takeIf { it.isNotBlank() }
+          (j as? JsonObject)?.get("lp")?.asString()?.trim()?.takeIf { isValidNumericUid(it) }
         }.getOrNull()
       }
       ?.let { return it }
 
-    Regex("""\\\"lp\\\"\s*:\s*\\\"?(\d+)\\\"?""")
-      .find(page)
-      ?.groupValues
-      ?.getOrNull(1)
-      ?.takeIf { it.isNotBlank() }
-      ?.let { return it }
-
-    Regex("""\\\"ayyuid\\\"\s*:\s*\\\"?(\d+)\\\"?""").find(page)?.groupValues?.getOrNull(1)?.let { return it }
-    Regex("""\\\"yyuid\\\"\s*:\s*\\\"?(\d+)\\\"?""").find(page)?.groupValues?.getOrNull(1)?.let { return it }
+    LP_REGEX.find(page)?.groupValues?.getOrNull(1)?.takeIf { isValidNumericUid(it) }?.let { return it }
+    AYYUID_REGEX.find(page)?.groupValues?.getOrNull(1)?.takeIf { isValidNumericUid(it) }?.let { return it }
+    YYUID_REGEX.find(page)?.groupValues?.getOrNull(1)?.takeIf { isValidNumericUid(it) }?.let { return it }
 
     val api = "https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=$rid"
     val body = fetchText(client, api, headers = mapOf("User-Agent" to genUa()))
@@ -186,24 +197,34 @@ internal object HuyaHerouiAlgo {
   }
 
   private fun findUidInJson(v: JsonElement): String? {
+    for (preferredKey in PREFERRED_UID_KEYS) {
+      findNumericKeyInJson(v, preferredKey)?.let { return it }
+    }
+    return findNumericKeyInJson(v, "uid")
+  }
+
+  private fun findNumericKeyInJson(v: JsonElement, targetKey: String): String? {
     return when (v) {
       is JsonObject -> {
         for ((k, value) in v) {
-          val key = k.lowercase()
-          if (key == "ayyuid" || key == "yyuid" || key == "lp" || key == "uid") {
-            value.asString()?.takeIf { it.isNotBlank() }?.let { return it }
+          if (k.equals(targetKey, ignoreCase = true)) {
+            val candidate = value.asString()?.trim()
+            if (isValidNumericUid(candidate)) return candidate
           }
-          findUidInJson(value)?.let { return it }
+        }
+        for ((_, value) in v) {
+          findNumericKeyInJson(value, targetKey)?.let { return it }
         }
         null
       }
-      is JsonArray -> v.firstNotNullOfOrNull { findUidInJson(it) }
+      is JsonArray -> v.firstNotNullOfOrNull { findNumericKeyInJson(it, targetKey) }
       else -> null
     }
   }
 
   private fun JsonElement.asString(): String? = when (this) {
-    is JsonPrimitive -> if (isString) content else content
+    is JsonNull -> null
+    is JsonPrimitive -> content
     else -> null
   }
 
@@ -211,13 +232,11 @@ internal object HuyaHerouiAlgo {
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
   private suspend fun fetchText(client: OkHttpClient, url: String, headers: Map<String, String> = emptyMap()): String {
-    return withContext(Dispatchers.IO) {
-      val reqBuilder = Request.Builder().url(url)
-      headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-      client.newCall(reqBuilder.build()).execute().use { resp ->
-        if (!resp.isSuccessful) error("HTTP ${resp.code} for $url")
-        resp.body?.string() ?: ""
-      }
+    val reqBuilder = Request.Builder().url(url)
+    headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+    return client.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
+      if (!resp.isSuccessful) error("HTTP ${resp.code} for $url")
+      withContext(Dispatchers.IO) { resp.body?.string() ?: "" }
     }
   }
 

@@ -1,10 +1,13 @@
 package cattv.platform.douyu
 
+import android.os.SystemClock
 import cattv.net.SharedOkHttp
+import cattv.net.awaitCancellable
 import cattv.repo.DouyuQrCode
 import cattv.repo.DouyuQrPollResult
 import cattv.repo.DouyuQrStatus
 import cattv.util.AppLog
+import cattv.util.suspendRunCatching
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -18,43 +21,104 @@ import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.FormBody
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /**
  * Douyu Passport QR login client mirroring Douyu web passport (`passport.douyu.com`):
  * 1. `POST /scan/generateCode` (`client_id=1`) -> returns QR URL & scan `code`
  * 2. `GET /japi/scan/auth?time=<ms>&code=<code>` -> polls scan/confirm state
- * 3. On `error == 0`, executes the callback `data.url` using an accumulating [CookieJar]
+ * 3. On `error == 0`, executes the callback `data.url` using an isolated per-session [CookieJar]
  *    so all `.douyu.com` auth cookies (`acf_auth`, `acf_uid`, `acf_ltkid`, `dy_did`, etc.)
- *    across redirect hops are captured and persisted.
+ *    across redirect hops are captured and persisted without cross-session races.
  */
 class DouyuAuthApiAndroid(
   private val cookieStore: DouyuCookieStoreAndroid,
   private val onSessionUpdated: () -> Unit = {},
 ) {
   private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-  private val sessionCookies = ConcurrentHashMap<String, Cookie>()
 
-  private val cookieJar = object : CookieJar {
+  private data class CookieKey(
+    val domain: String,
+    val path: String,
+    val name: String,
+  )
+
+  private class SessionCookieJar : CookieJar {
+    private val cookiesByKey = ConcurrentHashMap<CookieKey, Cookie>()
+
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+      val now = System.currentTimeMillis()
       for (c in cookies) {
-        if (c.value.isNotEmpty() && c.value != "deleted") {
-          sessionCookies[c.name] = c
+        val key = CookieKey(c.domain.lowercase(), c.path, c.name)
+        if (c.expiresAt <= now || c.value.isEmpty() || c.value.equals("deleted", ignoreCase = true)) {
+          cookiesByKey.remove(key)
+        } else {
+          cookiesByKey[key] = c
         }
       }
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
-      return sessionCookies.values.filter { it.matches(url) }
+      val now = System.currentTimeMillis()
+      val out = ArrayList<Cookie>()
+      val it = cookiesByKey.entries.iterator()
+      while (it.hasNext()) {
+        val entry = it.next()
+        val c = entry.value
+        if (c.expiresAt <= now) {
+          it.remove()
+        } else if (c.matches(url)) {
+          out.add(c)
+        }
+      }
+      return out
+    }
+
+    fun hasCookieNamed(name: String): Boolean {
+      val now = System.currentTimeMillis()
+      return cookiesByKey.values.any { it.name == name && it.expiresAt > now && it.value.isNotEmpty() }
+    }
+
+    fun snapshotPairs(): Map<String, String> {
+      val now = System.currentTimeMillis()
+      val result = LinkedHashMap<String, String>()
+      // Prefer broader `.douyu.com` / root path cookies when multiple cookies share a name.
+      val sorted = cookiesByKey.values
+        .filter { it.expiresAt > now && it.value.isNotEmpty() && !it.value.equals("deleted", ignoreCase = true) }
+        .sortedWith(compareBy<Cookie>({ it.domain.length }, { it.path.length }))
+      for (c in sorted) {
+        result[c.name] = c.value
+      }
+      return result
     }
   }
 
-  private val authClient by lazy {
-    SharedOkHttp.baseClient.newBuilder()
-      .cookieJar(cookieJar)
+  private data class QrSession(
+    val cookieJar: SessionCookieJar,
+    val createdAtElapsedMs: Long,
+  )
+
+  private val qrSessions = ConcurrentHashMap<String, QrSession>()
+
+  private fun clientForJar(jar: CookieJar): OkHttpClient {
+    return SharedOkHttp.baseClient.newBuilder()
+      .cookieJar(jar)
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
+  }
+
+  private fun trimQrSessions(nowElapsedMs: Long) {
+    val cutoff = nowElapsedMs - SESSION_TTL_MS
+    qrSessions.entries.removeIf { it.value.createdAtElapsedMs < cutoff }
+    if (qrSessions.size <= MAX_QR_SESSIONS) return
+    val toRemove = (qrSessions.size - MAX_QR_SESSIONS).coerceAtLeast(1)
+    qrSessions.entries
+      .sortedBy { it.value.createdAtElapsedMs }
+      .take(toRemove)
+      .forEach { qrSessions.remove(it.key, it.value) }
   }
 
   private fun JsonElement?.stringValueOrNull(): String? {
@@ -63,8 +127,9 @@ class DouyuAuthApiAndroid(
     return p.content
   }
 
-  suspend fun generateQrCode(): DouyuQrCode = withContext(Dispatchers.IO) {
-    sessionCookies.clear()
+  suspend fun generateQrCode(): DouyuQrCode {
+    val jar = SessionCookieJar()
+    val client = clientForJar(jar)
     val form = FormBody.Builder()
       .add("client_id", "1")
       .build()
@@ -76,9 +141,9 @@ class DouyuAuthApiAndroid(
       .header("Origin", "https://passport.douyu.com")
       .build()
 
-    val bodyText = authClient.newCall(req).execute().use { resp ->
+    val bodyText = client.newCall(req).awaitCancellable().use { resp ->
       if (!resp.isSuccessful) error("斗鱼二维码请求失败: HTTP ${resp.code}")
-      resp.body?.string().orEmpty()
+      withContext(Dispatchers.IO) { resp.body?.string().orEmpty() }
     }
     val root = json.parseToJsonElement(bodyText).jsonObject
     val err = root["error"]?.jsonPrimitive?.intOrNull ?: -1
@@ -90,12 +155,25 @@ class DouyuAuthApiAndroid(
     val qrUrl = data["url"].stringValueOrNull()?.trim().orEmpty()
     val code = data["code"].stringValueOrNull()?.trim().orEmpty()
     if (qrUrl.isBlank() || code.isBlank()) error("斗鱼二维码内容缺失")
-    DouyuQrCode(url = qrUrl, code = code)
+
+    val now = SystemClock.elapsedRealtime()
+    qrSessions[code] = QrSession(cookieJar = jar, createdAtElapsedMs = now)
+    trimQrSessions(now)
+    return DouyuQrCode(url = qrUrl, code = code)
   }
 
-  suspend fun pollQrCode(code: String): DouyuQrPollResult = withContext(Dispatchers.IO) {
+  suspend fun pollQrCode(code: String): DouyuQrPollResult {
+    val session = qrSessions[code] ?: QrSession(SessionCookieJar(), SystemClock.elapsedRealtime()).also {
+      qrSessions.putIfAbsent(code, it)
+    }
+    val jar = session.cookieJar
+    val client = clientForJar(jar)
+
     val ts = System.currentTimeMillis()
-    val url = "https://passport.douyu.com/japi/scan/auth?time=$ts&code=$code"
+    val url = "https://passport.douyu.com/japi/scan/auth".toHttpUrl().newBuilder()
+      .addQueryParameter("time", ts.toString())
+      .addQueryParameter("code", code)
+      .build()
     val req = Request.Builder()
       .url(url)
       .get()
@@ -103,19 +181,22 @@ class DouyuAuthApiAndroid(
       .header("Referer", LOGIN_REFERER)
       .build()
 
-    val bodyText = authClient.newCall(req).execute().use { resp ->
-      resp.body?.string().orEmpty()
+    val bodyText = client.newCall(req).awaitCancellable().use { resp ->
+      withContext(Dispatchers.IO) { resp.body?.string().orEmpty() }
     }
     val root = runCatching { json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
-      ?: return@withContext DouyuQrPollResult(status = DouyuQrStatus.Waiting)
+      ?: return DouyuQrPollResult(status = DouyuQrStatus.Waiting)
 
     val err = root["error"]?.jsonPrimitive?.intOrNull ?: -2
     val msg = root["msg"].stringValueOrNull()
 
-    when (err) {
+    return when (err) {
       -2 -> DouyuQrPollResult(status = DouyuQrStatus.Waiting, message = msg)
       1 -> DouyuQrPollResult(status = DouyuQrStatus.Scanned, message = msg)
-      -1 -> DouyuQrPollResult(status = DouyuQrStatus.Expired, message = msg ?: "二维码已过期")
+      -1 -> {
+        qrSessions.remove(code)
+        DouyuQrPollResult(status = DouyuQrStatus.Expired, message = msg ?: "二维码已过期")
+      }
       0 -> {
         val dataObj = root["data"] as? kotlinx.serialization.json.JsonObject
         val callbackUrlRaw = dataObj?.get("url").stringValueOrNull()?.trim().orEmpty()
@@ -131,16 +212,16 @@ class DouyuAuthApiAndroid(
             val sep = if (normalizedCallback.contains("?")) "&" else "?"
             "${normalizedCallback}${sep}callback=appClient_json_callback"
           }
-          runCatching {
+          suspendRunCatching {
             val cbReq = Request.Builder()
               .url(finalCallback)
               .get()
               .header("User-Agent", UA)
               .header("Referer", LOGIN_REFERER)
               .build()
-            authClient.newCall(cbReq).execute().use { resp ->
+            client.newCall(cbReq).awaitCancellable().use { resp ->
               // Drain body so connection returns cleanly to pool and all Set-Cookie headers are processed.
-              resp.body?.string()
+              withContext(Dispatchers.IO) { resp.body?.string() }
             }
           }.onFailure { e ->
             AppLog.w("CatTV-DouyuAuth", "callback exchange error: ${e.message}")
@@ -148,19 +229,20 @@ class DouyuAuthApiAndroid(
         }
 
         // Also touch www.douyu.com once if dy_did was not yet set so we get a real device id bound to the account.
-        if (!sessionCookies.containsKey("dy_did")) {
-          runCatching {
+        if (!jar.hasCookieNamed("dy_did")) {
+          suspendRunCatching {
             val homeReq = Request.Builder()
               .url("https://www.douyu.com/betard/9999")
               .get()
               .header("User-Agent", UA)
               .header("Referer", "https://www.douyu.com/")
               .build()
-            authClient.newCall(homeReq).execute().use { it.body?.close() }
+            client.newCall(homeReq).awaitCancellable().use { it.body?.close() }
           }
         }
 
-        val captured = sessionCookies.mapValues { it.value.value }
+        qrSessions.remove(code)
+        val captured = jar.snapshotPairs()
         AppLog.i("CatTV-DouyuAuth", "QR login confirmed, captured ${captured.size} cookies: keys=${captured.keys}")
         if (captured.isNotEmpty()) {
           cookieStore.mergeFromPairs(captured)
@@ -170,11 +252,16 @@ class DouyuAuthApiAndroid(
           DouyuQrPollResult(status = DouyuQrStatus.Failed, message = "扫码成功但未获取到登录 Cookie，请尝试手动粘贴 Cookie")
         }
       }
-      else -> DouyuQrPollResult(status = DouyuQrStatus.Failed, message = msg ?: "登录失败 (error=$err)")
+      else -> {
+        qrSessions.remove(code)
+        DouyuQrPollResult(status = DouyuQrStatus.Failed, message = msg ?: "登录失败 (error=$err)")
+      }
     }
   }
 
   private companion object {
+    const val MAX_QR_SESSIONS = 8
+    const val SESSION_TTL_MS = 10 * 60_000L
     const val LOGIN_REFERER = "https://passport.douyu.com/member/login"
     const val UA =
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"

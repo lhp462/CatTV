@@ -1,10 +1,6 @@
 package cattv.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -36,7 +32,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -67,6 +62,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -95,13 +91,13 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import cattv.model.Platform
 import cattv.model.Streamer
-import cattv.repo.DanmakuMessage
 import cattv.repo.DouyuPlayInfo
 import cattv.state.AppState
 import cattv.ui.components.CategoryPill
 import cattv.ui.components.NetworkImage
 import cattv.ui.components.tvFocusRing
 import cattv.ui.player.CanvasDanmakuOverlay
+import cattv.ui.player.IndexedDanmakuMessage
 import cattv.ui.player.StreamPlaybackStats
 import cattv.ui.player.StreamPlayer
 import cattv.ui.player.VideoRenderMode
@@ -114,9 +110,11 @@ import cattv.ui.system.PlatformBackHandler
 import cattv.ui.system.rememberPlayerSystemController
 import cattv.util.AhoCorasickMatcher
 import cattv.util.normalizeHttpUrl
+import cattv.util.suspendRunCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -138,6 +136,7 @@ fun PlayerScreen(
   douyuLoggedIn: Boolean = false,
   onOpenBilibiliLogin: () -> Unit = {},
   onOpenDouyuLogin: () -> Unit = {},
+  loginDialogOpen: Boolean = false,
 ) {
   val isTv = LocalIsTv
   val roomSessionKey = streamer?.let { "${it.platform.name}:${it.roomId}" }
@@ -154,6 +153,9 @@ fun PlayerScreen(
   var autoHealAttempt by remember(roomSessionKey) { mutableIntStateOf(0) }
   var autoHealHint by remember(roomSessionKey) { mutableStateOf<String?>(null) }
   var autoHealJob by remember(roomSessionKey) { mutableStateOf<Job?>(null) }
+  var reloadJob by remember(roomSessionKey) { mutableStateOf<Job?>(null) }
+  var reloadGen by remember(roomSessionKey) { mutableIntStateOf(0) }
+  var hardwareHevcFailed by remember(roomSessionKey, appState.videoRenderMode) { mutableStateOf(false) }
   var hevcFallbackActive by remember(roomSessionKey, appState.videoRenderMode) { mutableStateOf(false) }
   var softwareFallbackActive by remember(roomSessionKey, appState.videoRenderMode) { mutableStateOf(false) }
 
@@ -193,6 +195,14 @@ fun PlayerScreen(
   DisposableEffect(Unit) {
     onDispose { appState.playerFullscreen = false }
   }
+  DisposableEffect(roomSessionKey) {
+    onDispose {
+      autoHealJob?.cancel()
+      autoHealJob = null
+      reloadJob?.cancel()
+      reloadJob = null
+    }
+  }
   LaunchedEffect(fullscreen, isTv) {
     appState.playerFullscreen = fullscreen || isTv
   }
@@ -204,8 +214,8 @@ fun PlayerScreen(
     tvBannerOnlyVisible = false
   }
 
-  LaunchedEffect(tvOsdMode, tvOsdInteractionTick) {
-    if (tvOsdMode == TvOsdMode.Hidden) return@LaunchedEffect
+  LaunchedEffect(tvOsdMode, tvOsdInteractionTick, loginDialogOpen) {
+    if (tvOsdMode == TvOsdMode.Hidden || loginDialogOpen) return@LaunchedEffect
     delay(8_000L)
     tvOsdMode = TvOsdMode.Hidden
     tvOsdExpandedSection = TvOsdSection.None
@@ -224,7 +234,7 @@ fun PlayerScreen(
     preferHevcOverride: Boolean = defaultPreferHevc(),
   ): Result<String> {
     return when (target.platform) {
-      Platform.Douyu -> runCatching {
+      Platform.Douyu -> suspendRunCatching {
         appState.repo.resolveDouyuStreamUrl(
           roomId = target.roomId,
           quality = selectedDouyuRate,
@@ -233,7 +243,7 @@ fun PlayerScreen(
           preferHevc = preferHevcOverride,
         )
       }
-      Platform.Huya -> runCatching {
+      Platform.Huya -> suspendRunCatching {
         appState.repo.resolveHuyaStreamUrl(
           roomId = target.roomId,
           quality = selectedHuyaRate,
@@ -242,13 +252,13 @@ fun PlayerScreen(
           preferHevc = preferHevcOverride,
         )
       }
-      Platform.Douyin -> runCatching {
+      Platform.Douyin -> suspendRunCatching {
         appState.repo.resolveDouyinStreamUrl(
           webRid = target.roomId,
           desiredQuality = selectedDouyinQuality,
         )
       }
-      Platform.Bilibili -> runCatching {
+      Platform.Bilibili -> suspendRunCatching {
         appState.repo.resolveBilibiliStreamUrl(
           roomId = target.roomId,
           qn = selectedBilibiliQn,
@@ -294,6 +304,62 @@ fun PlayerScreen(
     }
   }
 
+  val blockKeywordMatcher by remember {
+    derivedStateOf { AhoCorasickMatcher.compile(appState.danmuBlockKeywords) }
+  }
+
+  fun startReloadUrl(
+    forceRefresh: Boolean,
+    resetHevcFallback: Boolean = false,
+    resetRelayRotation: Boolean = false,
+  ) {
+    val s = streamer ?: return
+    autoHealJob?.cancel()
+    autoHealJob = null
+    reloadJob?.cancel()
+    reloadJob = null
+    autoHealAttempt = 0
+    autoHealHint = null
+    if (resetHevcFallback) {
+      hardwareHevcFailed = false
+      hevcFallbackActive = false
+    }
+    if (resetRelayRotation) {
+      relayLineCursor.rotationOffset = 0
+    }
+    reloadGen += 1
+    val myGen = reloadGen
+    loading = true
+    error = null
+    streamerWentOffline = false
+    videoReady = false
+    reloadJob = scope.launch {
+      try {
+        resolveFreshStreamUrl(target = s, forceRefresh = forceRefresh)
+          .onSuccess { freshUrl ->
+            ensureActive()
+            if (myGen != reloadGen) return@launch
+            url = freshUrl
+            reloadNonce += 1
+          }
+          .onFailure { err ->
+            ensureActive()
+            if (myGen != reloadGen) return@launch
+            error = err.message ?: "获取播放地址失败"
+            url = null
+          }
+      } finally {
+        if (myGen == reloadGen) {
+          loading = false
+        }
+      }
+    }
+  }
+
+  fun manualReloadUrl() {
+    startReloadUrl(forceRefresh = true, resetHevcFallback = true, resetRelayRotation = true)
+  }
+
   LaunchedEffect(roomSessionKey) {
     val s = streamer ?: return@LaunchedEffect
     videoAspectRatio = null
@@ -308,61 +374,26 @@ fun PlayerScreen(
       return@LaunchedEffect
     }
 
-    loading = true
-    error = null
     url = null
     playInfo = null
 
     when (s.platform) {
       Platform.Douyu -> {
         launch {
-          runCatching { appState.repo.fetchDouyuPlayInfo(roomId = s.roomId) }
+          suspendRunCatching { appState.repo.fetchDouyuPlayInfo(roomId = s.roomId) }
             .onSuccess { playInfo = it }
         }
       }
       Platform.Huya -> {
         launch {
-          runCatching { appState.repo.fetchHuyaPlayInfo(roomId = s.roomId) }
+          suspendRunCatching { appState.repo.fetchHuyaPlayInfo(roomId = s.roomId) }
             .onSuccess { playInfo = it }
         }
       }
       else -> Unit
     }
 
-    resolveFreshStreamUrl(target = s, forceRefresh = false)
-      .onSuccess {
-        url = it
-        reloadNonce += 1
-      }
-      .onFailure { error = it.message ?: "获取播放地址失败" }
-    loading = false
-  }
-
-  val blockKeywordMatcher by remember {
-    derivedStateOf { AhoCorasickMatcher.compile(appState.danmuBlockKeywords) }
-  }
-
-  fun manualReloadUrl() {
-    val s = streamer ?: return
-    autoHealJob?.cancel()
-    autoHealAttempt = 0
-    autoHealHint = null
-    scope.launch {
-      loading = true
-      error = null
-      streamerWentOffline = false
-      videoReady = false
-      resolveFreshStreamUrl(target = s, forceRefresh = true)
-        .onSuccess {
-          url = it
-          reloadNonce += 1
-        }
-        .onFailure {
-          error = it.message ?: "获取播放地址失败"
-          url = null
-        }
-      loading = false
-    }
+    startReloadUrl(forceRefresh = false)
   }
 
   // Immediately upgrade stream quality when the user completes Douyu or Bilibili QR login from inside the player!
@@ -377,7 +408,7 @@ fun PlayerScreen(
     if (upgradedDouyu || upgradedBili) {
       if (upgradedDouyu) {
         launch {
-          runCatching { appState.repo.fetchDouyuPlayInfo(roomId = s!!.roomId) }
+          suspendRunCatching { appState.repo.fetchDouyuPlayInfo(roomId = s!!.roomId) }
             .onSuccess { playInfo = it }
         }
       }
@@ -396,8 +427,9 @@ fun PlayerScreen(
 
     if (autoHealAttempt >= MAX_AUTO_HEAL_ATTEMPTS) {
       autoHealHint = null
-      scope.launch {
-        val stillLive = runCatching { appState.repo.fetchLiveStatus(s) }.getOrNull()
+      autoHealJob = scope.launch {
+        val stillLive = suspendRunCatching { appState.repo.fetchLiveStatus(s) }.getOrNull()
+        ensureActive()
         if (stillLive == false) {
           streamerWentOffline = true
           error = null
@@ -423,7 +455,8 @@ fun PlayerScreen(
 
       // Check if streamer actually went offline on live_eof or late retry
       if (reason == "live_eof" || attempt >= 3) {
-        val stillLive = runCatching { appState.repo.fetchLiveStatus(s) }.getOrNull()
+        val stillLive = suspendRunCatching { appState.repo.fetchLiveStatus(s) }.getOrNull()
+        ensureActive()
         if (stillLive == false) {
           autoHealHint = null
           streamerWentOffline = true
@@ -443,19 +476,21 @@ fun PlayerScreen(
           val curIdx = cdns.indexOfFirst { it.equals(selectedDouyuCdn, ignoreCase = true) }.coerceAtLeast(0)
           nextDouyuCdn = cdns[(curIdx + 1) % cdns.size]
           selectedDouyuCdn = nextDouyuCdn
+          relayLineCursor.rotationOffset = 0
           switchedCdn = true
         } else if (s.platform == Platform.Huya) {
           val curIdx = cdns.indexOfFirst { it.equals(selectedHuyaCdn, ignoreCase = true) }.coerceAtLeast(0)
           nextHuyaCdn = cdns[(curIdx + 1) % cdns.size]
           selectedHuyaCdn = nextHuyaCdn
+          relayLineCursor.rotationOffset = 0
           switchedCdn = true
         }
       }
 
-      // 1. If HEVC playback hit an error before rendering cleanly, automatically fall back to AVC (H.264) on retry.
+      // 1. Only fall back from HEVC to AVC on actual video decoder freeze (hardware decoder failures also
+      // trigger onHardwareVideoDecoderFailed directly); never disable HEVC on transient attempt-1 network errors.
       val wasPreferringHevc = defaultPreferHevc()
-      val shouldFallbackToAvc = wasPreferringHevc &&
-        (reason == "player_error" || reason == "video_decoder_frozen") && attempt >= 1
+      val shouldFallbackToAvc = wasPreferringHevc && reason == "video_decoder_frozen"
       if (shouldFallbackToAvc) {
         hevcFallbackActive = true
       }
@@ -476,7 +511,7 @@ fun PlayerScreen(
         reason == "resume_from_background" -> "正在同步最新直播画面…"
         reason == "audio_track_error" -> "正在重置音频输出并重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         shouldFallbackToSoftware -> "硬件解码异常，正在自动切换兼容软解 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
-        shouldFallbackToAvc -> "正在自动切换 AVC 兼容流重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
+        shouldFallbackToAvc || hardwareHevcFailed -> "正在自动切换 AVC 兼容流重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         resetCodec -> "正在重置解码器并重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         switchedCdn -> "正在自动切换备用线路 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         else -> "直播流波动，正在自动重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
@@ -494,10 +529,12 @@ fun PlayerScreen(
         huyaCdnOverride = nextHuyaCdn,
         preferHevcOverride = defaultPreferHevc(),
       ).onSuccess { freshUrl ->
+        ensureActive()
         error = null
         url = freshUrl
         reloadNonce += 1
       }.onFailure { err ->
+        ensureActive()
         if (attempt >= MAX_AUTO_HEAL_ATTEMPTS) {
           autoHealHint = null
           error = err.message ?: fallbackErrorMessage ?: "直播重连失败"
@@ -514,6 +551,9 @@ fun PlayerScreen(
     autoHealAttempt = 0
     autoHealHint = null
     error = null
+    if (!hardwareHevcFailed && !softwareFallbackActive && appState.videoRenderMode != VideoRenderMode.SoftwareSafe) {
+      hevcFallbackActive = false
+    }
   }
 
   fun handlePlayerError(errMsg: String) {
@@ -542,8 +582,9 @@ fun PlayerScreen(
     val verticalFullBleed = !isTv && !fullscreen && isVerticalVideo
 
     val collectMobileChatHistory = !isTv && !fullscreen && !verticalFullBleed
+    val collectMobileChatHistoryLatest by rememberUpdatedState(collectMobileChatHistory)
 
-    LaunchedEffect(roomSessionKey, danmakuEnabled, url != null, collectMobileChatHistory) {
+    LaunchedEffect(roomSessionKey, danmakuEnabled, url != null) {
       val s = streamer ?: return@LaunchedEffect
       if (!danmakuEnabled || url == null) {
         danmakuEngine.clear()
@@ -560,7 +601,8 @@ fun PlayerScreen(
       danmakuEngine.collectFrom(
         flow = flow,
         keywordMatcherProvider = { blockKeywordMatcher },
-        collectChatHistory = collectMobileChatHistory,
+        collectChatHistoryProvider = { collectMobileChatHistoryLatest },
+        enableChatHistoryFlusher = !isTv,
       )
     }
 
@@ -637,8 +679,8 @@ fun PlayerScreen(
           for (neighbor in neighbors) {
             if (!neighbor.isLive) continue
             when (neighbor.platform) {
-              Platform.Douyu -> runCatching { appState.repo.fetchDouyuPlayInfo(neighbor.roomId) }
-              Platform.Huya -> runCatching { appState.repo.fetchHuyaPlayInfo(neighbor.roomId) }
+              Platform.Douyu -> suspendRunCatching { appState.repo.fetchDouyuPlayInfo(neighbor.roomId) }
+              Platform.Huya -> suspendRunCatching { appState.repo.fetchHuyaPlayInfo(neighbor.roomId) }
               else -> Unit
             }
           }
@@ -737,6 +779,7 @@ fun PlayerScreen(
                 selected = v == selectedDouyuCdn,
                 onSelect = {
                   selectedDouyuCdn = v
+                  relayLineCursor.rotationOffset = 0
                   manualReloadUrl()
                 },
               )
@@ -751,6 +794,7 @@ fun PlayerScreen(
                 selected = v == selectedHuyaCdn,
                 onSelect = {
                   selectedHuyaCdn = v
+                  relayLineCursor.rotationOffset = 0
                   manualReloadUrl()
                 },
               )
@@ -792,6 +836,7 @@ fun PlayerScreen(
         val cur = streamer
         val curIdx = if (cur == null) 0 else list.indexOfFirst { it.platform == cur.platform && it.roomId == cur.roomId }.coerceAtLeast(0)
         val nextIdx = (curIdx + delta + list.size) % list.size
+        tvOsdExpandedSection = TvOsdSection.None
         appState.switchChannelInPlayer(list[nextIdx])
         return true
       }
@@ -929,6 +974,10 @@ fun PlayerScreen(
               },
               onPlaybackStatsChanged = { playbackStats = it },
               onSharpenAutoDisabled = { appState.updateVideoSharpenMode(VideoSharpenMode.Off) },
+              onHardwareVideoDecoderFailed = {
+                hardwareHevcFailed = true
+                hevcFallbackActive = true
+              },
               onStallDetected = { reason -> triggerStreamAutoHeal(reason = reason) },
               onHealthyPlayback = ::onPlaybackHealthy,
               onError = ::handlePlayerError,
@@ -942,7 +991,7 @@ fun PlayerScreen(
             engineState = danmakuEngine,
             showUser = false,
             areaFraction = appState.danmakuAreaFraction,
-            textScale = appState.landscapeDanmakuFontScale * appState.danmakuFontScale,
+            textScale = appState.landscapeDanmakuFontScale,
             opacity = appState.danmakuOpacity,
             modifier = Modifier
               .fillMaxSize()
@@ -1065,6 +1114,7 @@ fun PlayerScreen(
             val prevSoft = appState.videoRenderMode == VideoRenderMode.SoftwareSafe
             val nextSoft = mode == VideoRenderMode.SoftwareSafe
             appState.updateVideoRenderMode(mode)
+            hardwareHevcFailed = false
             hevcFallbackActive = false
             softwareFallbackActive = false
             if (prevSoft != nextSoft) {
@@ -1094,6 +1144,13 @@ fun PlayerScreen(
     }
 
     // ==================== Mobile & Tablet Touch Player Experience ====================
+    val sysCtrl = rememberPlayerSystemController()
+    DisposableEffect(sysCtrl) {
+      onDispose {
+        sysCtrl.resetBrightness()
+      }
+    }
+
     FullscreenEffect(
       enabled = fullscreen,
       lockLandscape = fullscreenEntry == FullscreenEntry.Manual,
@@ -1188,6 +1245,7 @@ fun PlayerScreen(
             selected = selectedCdn,
             onSelect = {
               if (s.platform == Platform.Douyu) selectedDouyuCdn = it else selectedHuyaCdn = it
+              relayLineCursor.rotationOffset = 0
               manualReloadUrl()
             },
           )
@@ -1202,6 +1260,7 @@ fun PlayerScreen(
             val prevSoft = appState.videoRenderMode == VideoRenderMode.SoftwareSafe
             val nextSoft = mode == VideoRenderMode.SoftwareSafe
             appState.updateVideoRenderMode(mode)
+            hardwareHevcFailed = false
             hevcFallbackActive = false
             softwareFallbackActive = false
             if (prevSoft != nextSoft) {
@@ -1365,7 +1424,6 @@ fun PlayerScreen(
           error == null &&
           !streamerWentOffline
 
-        val sysCtrl = rememberPlayerSystemController()
         var mobileHudVisible by remember { mutableStateOf(true) }
         var mobileHudTick by remember { mutableIntStateOf(0) }
         var gestureHudText by remember { mutableStateOf<String?>(null) }
@@ -1463,6 +1521,10 @@ fun PlayerScreen(
                 },
                 onPlaybackStatsChanged = { playbackStats = it },
                 onSharpenAutoDisabled = { appState.updateVideoSharpenMode(VideoSharpenMode.Off) },
+                onHardwareVideoDecoderFailed = {
+                  hardwareHevcFailed = true
+                  hevcFallbackActive = true
+                },
                 onStallDetected = { reason -> triggerStreamAutoHeal(reason = reason) },
                 onHealthyPlayback = ::onPlaybackHealthy,
                 onError = ::handlePlayerError,
@@ -1613,7 +1675,7 @@ fun PlayerScreen(
 
         if (!fullscreen && !verticalFullBleed && canShowDanmaku && isHorizontalVideo) {
           HubDanmakuPanel(
-            messages = danmakuEngine.recentChatMessages,
+            entries = danmakuEngine.recentChatEntries,
             enhancedPortrait = isPortraitLayout,
             textScale = appState.danmakuFontScale,
             modifier = Modifier
@@ -1742,14 +1804,14 @@ private fun CenteredLoadingIndicator(
         color = MaterialTheme.colorScheme.primary,
       )
 
-      val t = rememberInfiniteTransition(label = "loadingDots")
-      val phase = t.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(animation = tween(durationMillis = 900, easing = LinearEasing)),
-        label = "loadingDotsPhase",
-      ).value
-      val dots = when (((phase * 3f).toInt()) % 4) {
+      var dotCount by remember { mutableIntStateOf(0) }
+      LaunchedEffect(Unit) {
+        while (true) {
+          delay(300L)
+          dotCount = (dotCount + 1) % 4
+        }
+      }
+      val dots = when (dotCount) {
         0 -> ""
         1 -> "."
         2 -> ".."
@@ -2023,7 +2085,7 @@ private fun ControlFab(
 
 @Composable
 private fun HubDanmakuPanel(
-  messages: List<DanmakuMessage>,
+  entries: List<IndexedDanmakuMessage>,
   enhancedPortrait: Boolean = false,
   textScale: Float = 1f,
   modifier: Modifier = Modifier,
@@ -2031,9 +2093,10 @@ private fun HubDanmakuPanel(
   val listState = rememberLazyListState()
   val itemSpacing = if (enhancedPortrait) 8.dp else 6.dp
 
-  val display = messages.asReversed()
-  LaunchedEffect(display.size) {
-    if (display.isNotEmpty()) listState.scrollToItem(index = 0)
+  val display = entries.asReversed()
+  val newestId = display.firstOrNull()?.id
+  LaunchedEffect(newestId) {
+    if (newestId != null) listState.scrollToItem(index = 0)
   }
 
   LazyColumn(
@@ -2046,10 +2109,11 @@ private fun HubDanmakuPanel(
     contentPadding = PaddingValues(0.dp),
     verticalArrangement = Arrangement.spacedBy(itemSpacing),
   ) {
-    itemsIndexed(
-      display,
-      key = { index, msg -> "${msg.roomId}:${msg.user}:${msg.content}:$index" },
-    ) { _, msg ->
+    items(
+      items = display,
+      key = { it.id },
+    ) { entry ->
+      val msg = entry.message
       HubDanmakuRow(
         user = msg.user.trim().ifBlank { "匿名" },
         content = msg.content.trim(),

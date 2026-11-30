@@ -2,10 +2,12 @@ package cattv.platform.huya
 
 import android.os.SystemClock
 import cattv.net.CdnHealthTracker
+import cattv.net.redactUrlQuery
 import cattv.repo.DouyuPlayInfo
 import cattv.repo.DouyuPlayVariant
 import cattv.ui.system.DeviceMediaCapabilities
 import cattv.util.AppLog
+import cattv.util.suspendRunCatching
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
@@ -39,6 +41,8 @@ class HuyaStreamUrlResolverAndroid(
 
     private const val HUYA_WEBH5_COOKIE = "huya_ua=webh5&0.1.0&websocket"
     private const val SESSION_CACHE_TTL_MS = 45_000L
+    private const val MAX_STREAM_CACHE_SIZE = 32
+    private val STREAM_JSON_REGEX = Regex("(?s)stream:\\s*(\\{\"data\".*?),\"iWebDefaultBitRate\"")
   }
 
   private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -59,7 +63,23 @@ class HuyaStreamUrlResolverAndroid(
   )
 
   private val streamCache = ConcurrentHashMap<String, ParsedHuyaStream>()
-  private val roomMutexes = ConcurrentHashMap<String, Mutex>()
+  private val roomMutexes = Array(32) { Mutex() }
+
+  private fun mutexForRoom(key: String): Mutex =
+    roomMutexes[(key.hashCode() and 0x7FFFFFFF) % roomMutexes.size]
+
+  private fun trimStreamCache(nowElapsedMs: Long) {
+    if (streamCache.size <= MAX_STREAM_CACHE_SIZE) return
+    val cutoff = nowElapsedMs - SESSION_CACHE_TTL_MS
+    streamCache.entries.removeIf { it.value.createdAtElapsedMs < cutoff }
+    if (streamCache.size <= MAX_STREAM_CACHE_SIZE) return
+    val targetSize = (MAX_STREAM_CACHE_SIZE * 3) / 4
+    val toRemove = (streamCache.size - targetSize).coerceAtLeast(1)
+    streamCache.entries
+      .sortedBy { it.value.createdAtElapsedMs }
+      .take(toRemove)
+      .forEach { streamCache.remove(it.key, it.value) }
+  }
 
   private fun JsonElement?.stringValueOrNull(): String? {
     val p = this as? kotlinx.serialization.json.JsonPrimitive ?: return null
@@ -122,8 +142,7 @@ class HuyaStreamUrlResolverAndroid(
 
   suspend fun isLive(roomId: String): Boolean = withContext(Dispatchers.IO) {
     fun hasCandidates(html: String): Boolean {
-      val re = Regex("(?s)stream:\\s*(\\{\"data\".*?),\"iWebDefaultBitRate\"")
-      val match = re.find(html) ?: return false
+      val match = STREAM_JSON_REGEX.find(html) ?: return false
       val jsonStr = match.groupValues[1] + "}"
       val value = runCatching { json.parseToJsonElement(jsonStr).jsonObject }.getOrNull() ?: return false
       val dataList = value["data"]?.jsonArray ?: return false
@@ -132,18 +151,23 @@ class HuyaStreamUrlResolverAndroid(
       return streamInfoList.isNotEmpty()
     }
 
-    val htmlDesktop = fetchHtml(roomId = roomId, useMobileHeaders = false)
-    if (hasCandidates(htmlDesktop)) return@withContext true
+    val htmlDesktop = suspendRunCatching { fetchHtml(roomId = roomId, useMobileHeaders = false) }.getOrNull()
+    if (htmlDesktop != null && hasCandidates(htmlDesktop)) return@withContext true
     val htmlMobile = fetchHtml(roomId = roomId, useMobileHeaders = true)
     hasCandidates(htmlMobile)
   }
 
-  private fun generateWebAntiCode(streamName: String, antiCode: String, codec: String): String {
+  private fun generateWebAntiCode(streamName: String, antiCode: String, codec: String, cdn: String): String {
     val sanitized = antiCode.replace("&amp;", "&")
     val params = parseQuery(sanitized)
     val fmValue = params["fm"] ?: error("missing fm in anti code")
-    val ctype = params["ctype"] ?: error("missing ctype in anti code")
-    val fs = params["fs"] ?: error("missing fs in anti code")
+    val rawCtype = params["ctype"] ?: error("missing ctype in anti code")
+    val rawFs = params["fs"] ?: error("missing fs in anti code")
+
+    // Apply Tencent CDN (`tx`) ctype & fs remapping BEFORE hashing `wsSecretHash` so wsSecret matches the final URL.
+    val isTx = cdn.equals("tx", ignoreCase = true)
+    val ctype = if (isTx && rawCtype == "tars_mp") "huya_webh5" else rawCtype
+    val fs = if (isTx && rawFs == "bhct") "bgct" else rawFs
 
     val fmDecoded = urlDecodeOnce(fmValue)
     val fmPlain = String(Base64.getDecoder().decode(fmDecoded))
@@ -183,16 +207,8 @@ class HuyaStreamUrlResolverAndroid(
     return parts.joinToString("&") { (k, v) -> "$k=$v" }
   }
 
-  private fun adjustTxStreamUrl(url: String, cdn: String): String {
-    if (!cdn.equals("tx", ignoreCase = true)) return enforceHttp(url)
-    val replacedCtype = url.replace("&ctype=tars_mp", "&ctype=huya_webh5")
-    val replacedFs = replacedCtype.replace("&fs=bhct", "&fs=bgct")
-    return enforceHttp(replacedFs)
-  }
-
   private fun parseStreamFromHtml(html: String): Triple<List<RawCandidate>, List<DouyuPlayVariant>, Boolean> {
-    val re = Regex("(?s)stream:\\s*(\\{\"data\".*?),\"iWebDefaultBitRate\"")
-    val match = re.find(html) ?: return Triple(emptyList(), emptyList(), false)
+    val match = STREAM_JSON_REGEX.find(html) ?: return Triple(emptyList(), emptyList(), false)
     val jsonStr = match.groupValues[1] + "}"
     val value = runCatching { json.parseToJsonElement(jsonStr).jsonObject }.getOrNull()
       ?: return Triple(emptyList(), emptyList(), false)
@@ -247,16 +263,16 @@ class HuyaStreamUrlResolverAndroid(
       streamCache[key]?.takeIf { now - it.createdAtElapsedMs <= SESSION_CACHE_TTL_MS }?.let { return it }
     }
 
-    val mutex = roomMutexes.getOrPut(key) { Mutex() }
+    val mutex = mutexForRoom(key)
     return mutex.withLock {
       val nowLocked = SystemClock.elapsedRealtime()
       if (!forceRefresh) {
         streamCache[key]?.takeIf { nowLocked - it.createdAtElapsedMs <= SESSION_CACHE_TTL_MS }?.let { return@withLock it }
       }
 
-      val htmlDesktop = fetchHtml(roomId = key, useMobileHeaders = false)
-      val desktopParsed = parseStreamFromHtml(htmlDesktop)
-      val (rawCandidates, variants, supportsHevc) = if (desktopParsed.first.isNotEmpty()) {
+      val htmlDesktop = suspendRunCatching { fetchHtml(roomId = key, useMobileHeaders = false) }.getOrNull()
+      val desktopParsed = htmlDesktop?.let { parseStreamFromHtml(it) }
+      val (rawCandidates, variants, supportsHevc) = if (desktopParsed != null && desktopParsed.first.isNotEmpty()) {
         desktopParsed
       } else {
         val htmlMobile = fetchHtml(roomId = key, useMobileHeaders = true)
@@ -264,24 +280,29 @@ class HuyaStreamUrlResolverAndroid(
       }
 
       val sortedCandidates = rawCandidates.sortedBy { c ->
-        baseCdnScore(c.cdn) + CdnHealthTracker.scoreAdjustmentForKey("huya:${c.cdn}")
+        baseCdnScore(c.cdn) + candidateHealthScore(c)
       }
 
+      val createdAt = SystemClock.elapsedRealtime()
       val entry = ParsedHuyaStream(
         candidates = sortedCandidates,
         variants = variants,
         supportsHevc = supportsHevc,
-        createdAtElapsedMs = SystemClock.elapsedRealtime(),
+        createdAtElapsedMs = createdAt,
       )
       if (sortedCandidates.isNotEmpty()) {
-        if (streamCache.size > 32) {
-          val cutoff = entry.createdAtElapsedMs - SESSION_CACHE_TTL_MS
-          streamCache.entries.removeIf { it.value.createdAtElapsedMs < cutoff }
-        }
         streamCache[key] = entry
+        trimStreamCache(createdAt)
       }
       entry
     }
+  }
+
+  private fun candidateHealthScore(c: RawCandidate): Int {
+    // Prefer host-specific health when available, otherwise fall back to CDN-tag health
+    // without summing both (which would double-count penalties recorded for the same host).
+    val hostScore = CdnHealthTracker.scoreAdjustmentForUrl(c.flvUrl)
+    return if (hostScore != 0) hostScore else CdnHealthTracker.scoreAdjustmentForKey("huya:${c.cdn}")
   }
 
   suspend fun fetchPlayInfo(roomId: String): DouyuPlayInfo = withContext(Dispatchers.IO) {
@@ -307,23 +328,20 @@ class HuyaStreamUrlResolverAndroid(
       candidates.firstOrNull { it.cdn.equals(requestedCdn, ignoreCase = true) }
     } else {
       candidates.minByOrNull { c ->
-        baseCdnScore(c.cdn) +
-          CdnHealthTracker.scoreAdjustmentForKey("huya:${c.cdn}") +
-          CdnHealthTracker.scoreAdjustmentForUrl(c.flvUrl)
+        baseCdnScore(c.cdn) + candidateHealthScore(c)
       }
     }) ?: candidates.firstOrNull() ?: error("虎牙未找到可用播放地址")
 
     val useHevc = preferHevc && parsed.supportsHevc && DeviceMediaCapabilities.supportsHardwareHevc
     val codec = if (useHevc) "265" else "264"
-    val antiParams = generateWebAntiCode(selected.streamName, selected.antiCode, codec = codec)
+    val antiParams = generateWebAntiCode(selected.streamName, selected.antiCode, codec = codec, cdn = selected.cdn)
     val base = enforceHttp("${selected.flvUrl.trimEnd('/')}/${selected.streamName}.${selected.suffix}?$antiParams")
 
-    val adjusted = adjustTxStreamUrl(base, selected.cdn)
     val ratio = quality?.trim()?.toIntOrNull()
-    val withRatio = if (ratio != null && ratio > 0) "$adjusted&ratio=$ratio" else adjusted
+    val withRatio = if (ratio != null && ratio > 0) "$base&ratio=$ratio" else base
     val finalUrl = enforceHttp(withRatio)
     CdnHealthTracker.bindUrlToCdnTag(finalUrl, "huya:${selected.cdn}")
-    AppLog.i("CatTV-Huya", "selected stream roomId=$roomId cdn=${selected.cdn} codec=$codec ratio=$ratio url=${finalUrl.take(96)}")
+    AppLog.i("CatTV-Huya", "selected stream roomId=$roomId cdn=${selected.cdn} codec=$codec ratio=$ratio url=${redactUrlQuery(finalUrl)}")
     finalUrl
   }
 }

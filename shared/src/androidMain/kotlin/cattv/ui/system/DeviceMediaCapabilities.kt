@@ -7,6 +7,7 @@ import android.media.MediaCodecList
 import android.os.Build
 import android.view.Display
 import cattv.util.AppLog
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 enum class VideoSocFamily(val label: String) {
@@ -27,6 +28,32 @@ enum class VideoSocFamily(val label: String) {
  * Rockchip/Realtek devices, phones, etc.).
  */
 object DeviceMediaCapabilities {
+  private val warmUpStarted = AtomicBoolean(false)
+
+  /**
+   * Pre-populates [MediaCodecList] and SoC hardware profiles off the Main thread during app startup
+   * so the first player/settings open never blocks on synchronous Binder IPC.
+   */
+  fun warmUpAsync() {
+    if (!warmUpStarted.compareAndSet(false, true)) return
+    Thread(
+      {
+        runCatching {
+          decoderInfos
+          socFamily
+          supportsHardwareHevc
+          supportsHardwareAv1
+          primaryAvcDecoder
+          hasDolbyVisionDecoder
+        }
+      },
+      "cattv-media-caps-warmup",
+    ).apply {
+      isDaemon = true
+      start()
+    }
+  }
+
   private val decoderInfos: List<MediaCodecInfo> by lazy {
     runCatching {
       MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { !it.isEncoder }
@@ -79,8 +106,13 @@ object DeviceMediaCapabilities {
     val names = hardwareVideoDecoderNames.map { it.lowercase() }
     val hw = "${Build.HARDWARE} ${Build.BOARD} ${Build.DEVICE} ${Build.PRODUCT}".lowercase()
     val detected = when {
-      names.any { it.startsWith("omx.ms.") || it.startsWith("c2.mtk.") || it.startsWith("omx.mtk.") } ||
-        Regex("\\bmt(58|96|99|92|86)\\d+").containsMatchIn(hw) -> VideoSocFamily.MstarMtk
+      names.any {
+        it.startsWith("omx.ms.") ||
+          it.startsWith("c2.mtk.") ||
+          it.startsWith("c2.mediatek.") ||
+          it.startsWith("omx.mtk.")
+      } ||
+        Regex("(?:^|[^a-z0-9])mt(58|96|99|92|86)\\d+").containsMatchIn(hw) -> VideoSocFamily.MstarMtk
       names.any { it.startsWith("omx.amlogic.") || it.startsWith("c2.amlogic.") } ||
         "amlogic" in hw || "meson" in hw -> VideoSocFamily.Amlogic
       names.any { it.startsWith("omx.rk.") || it.startsWith("c2.rk.") } ||
@@ -88,7 +120,7 @@ object DeviceMediaCapabilities {
       names.any { it.startsWith("omx.realtek.") || it.startsWith("c2.rtk.") } ||
         "realtek" in hw || "rtd" in hw -> VideoSocFamily.Realtek
       names.any { it.startsWith("omx.allwinner.") || it.startsWith("c2.allwinner.") } ||
-        "sun" in hw && "allwinner" in hw -> VideoSocFamily.Allwinner
+        Regex("(?:^|[^a-z0-9])sun\\d+i").containsMatchIn(hw) || "allwinner" in hw -> VideoSocFamily.Allwinner
       names.any { it.startsWith("omx.hisi.") || it.startsWith("c2.hisi.") } -> VideoSocFamily.HiSilicon
       names.any { it.startsWith("c2.qti.") || it.startsWith("omx.qcom.") } -> VideoSocFamily.Qualcomm
       names.any { it.startsWith("c2.exynos.") || it.startsWith("omx.exynos.") } -> VideoSocFamily.Exynos
@@ -116,11 +148,15 @@ object DeviceMediaCapabilities {
 
   /**
    * Media3 enables async MediaCodec queueing automatically on Android 12+ (API 31+).
-   * On Android 8-11, only force async queueing on SoCs verified to benefit without OMX callback quirks.
+   * On Android 11 (API 30), enable on Amlogic (e.g. S905X4) and Qualcomm;
+   * on Android 8-10 (API 26-29), stay conservative (Qualcomm-only) to avoid legacy Amlogic OMX callback stalls.
    */
   fun shouldForceAsyncCodecQueueing(): Boolean {
-    if (Build.VERSION.SDK_INT >= 31) return false
-    return socFamily == VideoSocFamily.Amlogic || socFamily == VideoSocFamily.Qualcomm
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      return socFamily == VideoSocFamily.Amlogic || socFamily == VideoSocFamily.Qualcomm
+    }
+    return socFamily == VideoSocFamily.Qualcomm
   }
 
   fun isDolbyVisionCodecName(name: String): Boolean {
@@ -132,8 +168,14 @@ object DeviceMediaCapabilities {
     val n = name.lowercase()
     return n.startsWith("omx.google.") ||
       n.startsWith("c2.android.") ||
+      n.startsWith("c2.google.") ||
+      n.startsWith("c2.dav1d.") ||
       n.startsWith("omx.ffmpeg.") ||
+      n.startsWith("omx.ittiam.") ||
+      n.startsWith("omx.pv.") ||
+      n.endsWith(".sw") ||
       n.contains(".sw.") ||
+      n.contains("swvdec") ||
       n.contains("software")
   }
 
@@ -178,8 +220,18 @@ object DeviceMediaCapabilities {
     return runCatching {
       val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
       val display = dm?.getDisplay(Display.DEFAULT_DISPLAY) ?: return@runCatching "标准 SDR 显示"
-      val caps = display.hdrCapabilities ?: return@runCatching "标准 SDR 显示"
-      val types = caps.supportedHdrTypes.toList().mapNotNull { t ->
+      val caps = display.hdrCapabilities
+      val rawTypes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val modeTypes = runCatching { display.mode?.supportedHdrTypes }.getOrNull()
+        if (modeTypes != null && modeTypes.isNotEmpty()) {
+          modeTypes
+        } else {
+          caps?.supportedHdrTypes ?: IntArray(0)
+        }
+      } else {
+        caps?.supportedHdrTypes ?: IntArray(0)
+      }
+      val types = rawTypes.toList().mapNotNull { t ->
         when (t) {
           Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION -> "DoVi"
           Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS -> "HDR10+"
@@ -191,7 +243,7 @@ object DeviceMediaCapabilities {
       if (types.isEmpty()) {
         "标准 SDR 显示"
       } else {
-        val nits = caps.desiredMaxLuminance.takeIf { it > 1f }?.roundToInt()
+        val nits = caps?.desiredMaxLuminance?.takeIf { it > 1f }?.roundToInt()
         val suffix = if (nits != null) " (${nits} nits)" else ""
         types.joinToString(" / ") + suffix
       }
@@ -199,14 +251,28 @@ object DeviceMediaCapabilities {
   }
 
   private fun findPrimaryHardwareDecoder(mimeType: String): String? {
-    // Prefer non-Dolby-Vision hardware decoders verified to handle at least 1080p30.
+    // Prefer non-Dolby-Vision, non-secure, non-alias hardware decoders verified to handle at least 1080p30.
     val candidates = decoderInfos.filter { info ->
       isHardwareCodec(info) &&
+        !info.name.endsWith(".secure", ignoreCase = true) &&
         info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
+        !isSecurePlaybackRequired(info, mimeType) &&
         supportsHdVideo(info, mimeType)
     }
-    return candidates.firstOrNull { !isDolbyVisionCodecName(it.name) }?.name
+    val isNonAlias: (MediaCodecInfo) -> Boolean = { info ->
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) !info.isAlias else true
+    }
+    return candidates.firstOrNull { !isDolbyVisionCodecName(it.name) && isNonAlias(it) }?.name
+      ?: candidates.firstOrNull { !isDolbyVisionCodecName(it.name) }?.name
+      ?: candidates.firstOrNull { isNonAlias(it) }?.name
       ?: candidates.firstOrNull()?.name
+  }
+
+  private fun isSecurePlaybackRequired(info: MediaCodecInfo, mimeType: String): Boolean {
+    val caps = runCatching { info.getCapabilitiesForType(mimeType) }.getOrNull() ?: return false
+    return runCatching {
+      caps.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback)
+    }.getOrDefault(false)
   }
 
   private fun supportsHdVideo(info: MediaCodecInfo, mimeType: String): Boolean {

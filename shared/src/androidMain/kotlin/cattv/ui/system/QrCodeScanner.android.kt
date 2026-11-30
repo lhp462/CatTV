@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
@@ -22,7 +23,7 @@ actual fun rememberQrCodeScanLauncher(
   val context = LocalContext.current
   val onResultUpdated by rememberUpdatedState(onResult)
 
-  var pendingLaunch by remember { mutableStateOf(false) }
+  var pendingLaunch by rememberSaveable { mutableStateOf(false) }
 
   val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
     val text = result.contents?.trim().takeIf { !it.isNullOrBlank() }
@@ -54,7 +55,7 @@ actual fun rememberQrCodeScanLauncher(
     return ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
   }
 
-  return remember(context) {
+  return remember(context, scanLauncher, permissionLauncher) {
     {
       if (canUseCamera()) {
         scanLauncher.launch(newScanOptions())

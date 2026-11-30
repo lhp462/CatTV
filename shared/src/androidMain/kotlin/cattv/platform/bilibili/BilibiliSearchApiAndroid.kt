@@ -3,6 +3,7 @@ package cattv.platform.bilibili
 import cattv.model.Platform
 import cattv.model.Streamer
 import cattv.util.normalizeHttpUrl
+import cattv.util.suspendRunCatching
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
@@ -101,7 +102,7 @@ class BilibiliSearchApiAndroid(
     if (trimmed.isEmpty()) return emptyList()
 
     val initialCookie = cookieStore.getCookie().orEmpty()
-    val cookieHeader = runCatching { ensureBuvid(initialCookie) }.getOrElse { initialCookie }
+    val cookieHeader = suspendRunCatching { ensureBuvid(initialCookie) }.getOrElse { initialCookie }
     if (cookieHeader.isNotBlank()) cookieStore.mergeFromCookieHeader(cookieHeader)
 
     val text = client.get("https://api.bilibili.com/x/web-interface/search/type") {
@@ -142,12 +143,7 @@ class BilibiliSearchApiAndroid(
       val cover = normalizeHttpUrl(normalizeImage(obj["cover"].stringValueOrNull()))
       val avatar = normalizeHttpUrl(normalizeImage(obj["uface"].stringValueOrNull()))
 
-      val watching = obj["online"]?.let { online ->
-        when (online) {
-          is kotlinx.serialization.json.JsonPrimitive -> online.content
-          else -> ""
-        }
-      }.orEmpty()
+      val watching = obj["online"].stringValueOrNull().orEmpty()
 
       val isLive = (obj["live_status"].longValueOrNull() ?: 0L) == 1L
 

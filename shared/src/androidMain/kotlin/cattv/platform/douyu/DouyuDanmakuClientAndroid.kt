@@ -1,12 +1,19 @@
 package cattv.platform.douyu
 
+import android.os.SystemClock
 import cattv.net.SharedOkHttp
 import cattv.repo.DanmakuMessage
+import cattv.util.AppLog
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -65,13 +72,15 @@ class DouyuDanmakuClientAndroid(
     }
 
     val heartbeatPacket = encode("type@=mrkl/")
+    val activeSocketRef = AtomicReference<WebSocket?>(null)
+    val activeHeartbeatRef = AtomicReference<Job?>(null)
 
-    launch {
+    val job = launch(Dispatchers.IO) {
       var backoff = 1000L
       while (isActive) {
         val done = CompletableDeferred<Unit>()
-        var socket: WebSocket? = null
-        var heartbeatJob: kotlinx.coroutines.Job? = null
+        val openedAtMs = AtomicLong(0L)
+        val sessionHealthy = AtomicBoolean(false)
         try {
           val req = Request.Builder()
             .url("wss://danmuproxy.douyu.com:8506/")
@@ -80,19 +89,38 @@ class DouyuDanmakuClientAndroid(
 
           val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-              socket = webSocket
+              if (!isActive || done.isCompleted) {
+                runCatching { webSocket.close(1000, "cancelled") }
+                done.complete(Unit)
+                return
+              }
+              activeSocketRef.set(webSocket)
+              openedAtMs.set(SystemClock.elapsedRealtime())
               webSocket.send(encode("type@=loginreq/roomid@=$roomId/"))
               webSocket.send(encode("type@=joingroup/rid@=$roomId/gid@=-9999/"))
 
-              heartbeatJob = launch {
-                while (isActive) {
-                  delay(45_000)
-                  socket?.send(heartbeatPacket) ?: break
+              if (!done.isCompleted) {
+                val hbJob = this@callbackFlow.launch(Dispatchers.IO) {
+                  while (isActive && !done.isCompleted) {
+                    delay(45_000)
+                    if (done.isCompleted) break
+                    val sent = runCatching { webSocket.send(heartbeatPacket) }.getOrDefault(false)
+                    if (!sent) {
+                      done.complete(Unit)
+                      break
+                    }
+                  }
+                }
+                activeHeartbeatRef.getAndSet(hbJob)?.cancel()
+                if (done.isCompleted) {
+                  activeHeartbeatRef.getAndSet(null)?.cancel()
                 }
               }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+              if (done.isCompleted) return
+              sessionHealthy.set(true)
               if (bytes.size < 18) return
               // Zero-allocation binary prefilter: ~90% of Douyu WS traffic is uenter/dgb/synexp, not chatmsg!
               if (bytes.indexOf(CHATMSG_TOKEN) < 0) return
@@ -100,13 +128,13 @@ class DouyuDanmakuClientAndroid(
               // Douyu frequently bundles multiple length-prefixed STT packets inside a single WS binary frame.
               val raw = bytes.toByteArray()
               var offset = 0
-              while (offset + 12 <= raw.size) {
+              while (offset <= raw.size - 12) {
                 val pktLen = (raw[offset].toInt() and 0xFF) or
                   ((raw[offset + 1].toInt() and 0xFF) shl 8) or
                   ((raw[offset + 2].toInt() and 0xFF) shl 16) or
                   ((raw[offset + 3].toInt() and 0xFF) shl 24)
+                if (pktLen < 9 || pktLen > raw.size - offset - 4) break
                 val frameEnd = offset + 4 + pktLen
-                if (pktLen < 9 || frameEnd > raw.size) break
 
                 val bodyStart = offset + 12
                 val bodyEnd = if (frameEnd > bodyStart && raw[frameEnd - 1].toInt() == 0) frameEnd - 1 else frameEnd
@@ -139,7 +167,8 @@ class DouyuDanmakuClientAndroid(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-              webSocket.close(code, reason)
+              runCatching { webSocket.close(code, reason) }
+              done.complete(Unit)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -147,19 +176,30 @@ class DouyuDanmakuClientAndroid(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+              if (isActive && !done.isCompleted) {
+                AppLog.w("CatTV-Douyu", "douyu danmaku ws failure roomId=$roomId code=${response?.code} err=${t.message}")
+              }
               done.complete(Unit)
             }
           }
 
-          socket = okHttp.newWebSocket(req, listener)
+          val ws = okHttp.newWebSocket(req, listener)
+          activeSocketRef.getAndSet(ws)?.let { runCatching { it.cancel() } }
           done.await()
         } catch (ce: CancellationException) {
           throw ce
-        } catch (_: Throwable) {
-          // ignore
+        } catch (t: Throwable) {
+          AppLog.w("CatTV-Douyu", "douyu danmaku loop error roomId=$roomId", t)
         } finally {
-          heartbeatJob?.cancel()
-          socket?.cancel()
+          done.complete(Unit)
+          activeHeartbeatRef.getAndSet(null)?.cancel()
+          activeSocketRef.getAndSet(null)?.let { runCatching { it.cancel() } }
+        }
+        if (!isActive) break
+        val openedAt = openedAtMs.get()
+        val healthy = sessionHealthy.get() || (openedAt > 0L && SystemClock.elapsedRealtime() - openedAt >= 15_000L)
+        if (healthy) {
+          backoff = 1000L
         }
         delay(backoff)
         backoff = min(backoff * 2, 30_000L)
@@ -167,7 +207,9 @@ class DouyuDanmakuClientAndroid(
     }
 
     awaitClose {
-      // Child coroutines are cancelled automatically when the flow collector is cancelled.
+      activeHeartbeatRef.getAndSet(null)?.cancel()
+      activeSocketRef.getAndSet(null)?.let { runCatching { it.cancel() } }
+      job.cancel()
     }
   }
 }

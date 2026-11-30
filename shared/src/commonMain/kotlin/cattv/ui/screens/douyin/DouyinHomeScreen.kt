@@ -22,7 +22,10 @@ import cattv.state.SubscribedPartition
 import cattv.ui.components.CatalogPillOption
 import cattv.ui.components.LazyGridLoadMoreEffect
 import cattv.ui.components.PlatformCatalogView
+import cattv.util.suspendRunCatching
 import kotlin.random.Random
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private const val PAGE_SIZE = 15
@@ -55,6 +58,9 @@ fun DouyinHomeScreen(
   var refreshing by remember { mutableStateOf(false) }
   var skipInitialFetch by remember { mutableStateOf(initialSnap != null) }
 
+  var loadJob by remember { mutableStateOf<Job?>(null) }
+  var requestGen by remember { mutableIntStateOf(0) }
+
   val gridState = rememberLazyGridState(
     initialFirstVisibleItemIndex = initialSnap?.firstVisibleIndex ?: 0,
     initialFirstVisibleItemScrollOffset = initialSnap?.firstVisibleOffset ?: 0,
@@ -63,6 +69,8 @@ fun DouyinHomeScreen(
 
   DisposableEffect(Unit) {
     onDispose {
+      loadJob?.cancel()
+      loadJob = null
       appState.updateCatalogScrollPosition(
         cacheKey = DOUYIN_CACHE_KEY,
         firstVisibleIndex = gridState.firstVisibleItemIndex,
@@ -71,62 +79,102 @@ fun DouyinHomeScreen(
     }
   }
 
-  suspend fun loadPage(reset: Boolean) {
+  fun triggerLoadPage(
+    reset: Boolean,
+    scrollTopOnComplete: Boolean = false,
+    isRefresh: Boolean = false,
+  ): Job? {
+    val cate1 = selectedCate1
     val cate2 = selectedCate2 ?: run {
-      if (reset) appState.platformSwitchLoading = false
-      return
+      if (reset) {
+        loading = false
+        if (isRefresh) refreshing = false
+        appState.platformSwitchLoading = false
+      }
+      return null
     }
-    if (reset) {
+
+    if (!reset && (loading || loadingMore || !hasMore || loadJob?.isActive == true)) {
+      return null
+    }
+
+    val myGen = if (reset) {
+      loadJob?.cancel()
+      requestGen += 1
       rooms = emptyList()
       hasMore = true
       offset = 0
       msToken = generateMsToken()
+      loading = true
+      loadingMore = false
+      if (isRefresh) refreshing = true
+      requestGen
+    } else {
+      loadingMore = true
+      requestGen
     }
-    if (!hasMore) return
 
-    if (reset) loading = true else loadingMore = true
-    try {
-      val resp: PagedResult<Streamer> = appState.repo.fetchDouyinPartitionLiveList(
-        partition = cate2.partition,
-        partitionType = cate2.partitionType,
-        offset = offset,
-        limit = PAGE_SIZE,
-        msToken = msToken,
-      )
-      val incoming = resp.items
-      val old = rooms
-      val (merged, addedCount) = if (reset) {
-        incoming to incoming.size
-      } else {
-        val existing = old.asSequence().map { it.roomId }.toHashSet()
-        val added = incoming.filter { existing.add(it.roomId) }
-        (old + added) to added.size
+    val fetchOffset = offset
+    val fetchToken = msToken
+    val job = scope.launch {
+      try {
+        val resp: PagedResult<Streamer> = suspendRunCatching {
+          appState.repo.fetchDouyinPartitionLiveList(
+            partition = cate2.partition,
+            partitionType = cate2.partitionType,
+            offset = fetchOffset,
+            limit = PAGE_SIZE,
+            msToken = fetchToken,
+          )
+        }.getOrElse { PagedResult(emptyList(), total = null) }
+
+        ensureActive()
+        if (myGen != requestGen) return@launch
+
+        val incoming = resp.items
+        val old = if (reset) emptyList() else rooms
+        val (merged, addedCount) = if (reset) {
+          val unique = incoming.distinctBy { it.roomId }
+          unique to unique.size
+        } else {
+          val existing = old.asSequence().map { it.roomId }.toHashSet()
+          val added = incoming.filter { existing.add(it.roomId) }
+          (old + added) to added.size
+        }
+        rooms = merged
+        hasMore = incoming.isNotEmpty() && addedCount > 0
+        offset = fetchOffset + incoming.size
+        appState.saveCatalogSnapshot(
+          cacheKey = DOUYIN_CACHE_KEY,
+          snapshot = PlatformCatalogSnapshot(
+            primaryKey = cate1?.name,
+            secondaryKey = "${cate2.partitionType}:${cate2.partition}",
+            rooms = merged,
+            page = 0,
+            offset = offset,
+            hasMore = hasMore,
+            firstVisibleIndex = if (reset) 0 else gridState.firstVisibleItemIndex,
+            firstVisibleOffset = if (reset) 0 else gridState.firstVisibleItemScrollOffset,
+          ),
+        )
+        if (scrollTopOnComplete) {
+          gridState.scrollToItem(0)
+        }
+      } finally {
+        if (myGen == requestGen) {
+          if (reset) loading = false else loadingMore = false
+          if (isRefresh) refreshing = false
+          if (reset) appState.platformSwitchLoading = false
+        }
       }
-      rooms = merged
-      hasMore = incoming.isNotEmpty() && addedCount > 0
-      offset += incoming.size
-      appState.saveCatalogSnapshot(
-        cacheKey = DOUYIN_CACHE_KEY,
-        snapshot = PlatformCatalogSnapshot(
-          primaryKey = selectedCate1?.name,
-          secondaryKey = "${cate2.partitionType}:${cate2.partition}",
-          rooms = merged,
-          page = 0,
-          offset = offset,
-          hasMore = hasMore,
-          firstVisibleIndex = if (reset) 0 else gridState.firstVisibleItemIndex,
-          firstVisibleOffset = if (reset) 0 else gridState.firstVisibleItemScrollOffset,
-        ),
-      )
-    } finally {
-      if (reset) loading = false else loadingMore = false
-      if (reset) appState.platformSwitchLoading = false
     }
+    loadJob = job
+    return job
   }
 
   LaunchedEffect(Unit) {
     if (initialSnap == null) loading = true
-    val data = runCatching { appState.repo.fetchDouyinCategories() }
+    val data = suspendRunCatching { appState.repo.fetchDouyinCategories() }
       .onFailure {
         loading = false
         appState.platformSwitchLoading = false
@@ -183,8 +231,7 @@ fun DouyinHomeScreen(
       appState.platformSwitchLoading = false
       return@LaunchedEffect
     }
-    loadPage(reset = true)
-    gridState.scrollToItem(0)
+    triggerLoadPage(reset = true, scrollTopOnComplete = true)?.join()
   }
 
   LazyGridLoadMoreEffect(
@@ -192,7 +239,7 @@ fun DouyinHomeScreen(
     enabled = !loading && !loadingMore && hasMore,
     itemCount = rooms.size,
   ) {
-    loadPage(reset = false)
+    triggerLoadPage(reset = false)?.join()
   }
 
   val currentPartition: SubscribedPartition? = selectedCate2?.let {
@@ -221,6 +268,8 @@ fun DouyinHomeScreen(
     onSelectPrimary = { key ->
       val c1 = categories.firstOrNull { it.name == key } ?: return@PlatformCatalogView
       if (selectedCate1?.name == c1.name) return@PlatformCatalogView
+      loadJob?.cancel()
+      requestGen += 1
       skipInitialFetch = false
       selectedCate1 = c1
       selectedCate2 = c1.cate2List.firstOrNull()
@@ -230,6 +279,8 @@ fun DouyinHomeScreen(
     onSelectSecondary = { key ->
       val next = selectedCate1?.cate2List?.firstOrNull { "${it.partitionType}:${it.partition}" == key } ?: return@PlatformCatalogView
       if (selectedSecondaryKey == key) return@PlatformCatalogView
+      loadJob?.cancel()
+      requestGen += 1
       skipInitialFetch = false
       selectedCate2 = next
     },
@@ -242,14 +293,7 @@ fun DouyinHomeScreen(
     onRefresh = {
       if (refreshing || loading) return@PlatformCatalogView
       skipInitialFetch = false
-      scope.launch {
-        refreshing = true
-        runCatching {
-          loadPage(reset = true)
-          gridState.scrollToItem(0)
-        }
-        refreshing = false
-      }
+      triggerLoadPage(reset = true, scrollTopOnComplete = true, isRefresh = true)
     },
     gridState = gridState,
     modifier = modifier,

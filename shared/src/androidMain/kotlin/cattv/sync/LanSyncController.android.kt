@@ -4,46 +4,56 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import cattv.util.suspendRunCatching
 import io.ktor.http.HttpStatusCode
-import io.ktor.server.application.call
+import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.ApplicationEngine
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.plugins.origin
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.plugins.origin
 import io.ktor.server.response.respond
-import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
-import io.ktor.serialization.kotlinx.json.json
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.Dispatchers
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 private const val NSD_SERVICE_TYPE = "_cattv-lan-sync._tcp."
+private val NSD_SERVICE_TYPE_NORMALIZED = NSD_SERVICE_TYPE.trim('.')
 
 private fun acquireMulticastLock(appContext: Context, tag: String): WifiManager.MulticastLock? {
   return runCatching {
@@ -65,9 +75,73 @@ private fun formatUrlHost(addr: InetAddress): String? {
   return if (addr is Inet6Address || ':' in raw) "[$raw]" else raw
 }
 
+private fun generateSessionToken(): String {
+  val bytes = ByteArray(3)
+  SecureRandom().nextBytes(bytes)
+  return bytes.joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xFF) }
+}
+
 private val serverJson = Json {
   ignoreUnknownKeys = true
   isLenient = true
+}
+
+/**
+ * Tracks NSD registration lifecycle so that even if [unregister] is called before
+ * [NsdManager.RegistrationListener.onServiceRegistered] completes, the service is unregistered
+ * immediately upon registration callback with zero leaked mDNS advertisements.
+ */
+private class MdnsRegistrationHandle(
+  private val nsdManager: NsdManager,
+  private val onTerminalState: (Boolean) -> Unit,
+) {
+  private val stateLock = Any()
+  private var registered = false
+  private var failed = false
+  private var stopRequested = false
+  private var unregistered = false
+
+  val listener: NsdManager.RegistrationListener = object : NsdManager.RegistrationListener {
+    override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+      synchronized(stateLock) { failed = true }
+      onTerminalState(false)
+    }
+
+    override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+      val shouldUnregisterNow = synchronized(stateLock) {
+        registered = true
+        if (stopRequested && !unregistered) {
+          unregistered = true
+          true
+        } else {
+          false
+        }
+      }
+      onTerminalState(true)
+      if (shouldUnregisterNow) {
+        runCatching { nsdManager.unregisterService(this) }
+      }
+    }
+
+    override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
+
+    override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+  }
+
+  fun unregister() {
+    val shouldUnregisterNow = synchronized(stateLock) {
+      stopRequested = true
+      if (registered && !failed && !unregistered) {
+        unregistered = true
+        true
+      } else {
+        false
+      }
+    }
+    if (shouldUnregisterNow) {
+      runCatching { nsdManager.unregisterService(listener) }
+    }
+  }
 }
 
 private data class RunningServer(
@@ -76,77 +150,155 @@ private data class RunningServer(
   val token: String,
   val port: Int,
   val hosts: List<String>,
-  val nsdManager: NsdManager,
-  val registrationListener: NsdManager.RegistrationListener?,
+  val mdnsHandle: MdnsRegistrationHandle?,
   val multicastLock: WifiManager.MulticastLock?,
+  val idleTimerJob: Job,
 )
 
 private object AndroidLanSyncRuntime {
-  private val lock = Any()
-  private var running: RunningServer? = null
+  private val lifecycleMutex = Mutex()
+  private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  @Volatile private var running: RunningServer? = null
 
-  suspend fun start(context: Context, payload: LanSyncPayload, token: String): LanSyncServerInfo {
-    stop()
+  suspend fun start(context: Context, payload: LanSyncPayload, token: String = ""): LanSyncServerInfo {
+    return withContext(Dispatchers.IO) {
+      lifecycleMutex.withLock {
+        withContext(NonCancellable) {
+          stopLocked()
+        }
 
-    val appContext = context.applicationContext
-    val hosts = buildHosts()
+        val effectiveToken = if (token.isBlank() || token == LAN_SYNC_DEFAULT_TOKEN) {
+          generateSessionToken()
+        } else {
+          token.trim()
+        }
 
-    val desiredPort = LAN_SYNC_FIXED_PORT
-    val (engine, port) = runCatching { startEngine(payload = payload, token = token, port = desiredPort) to desiredPort }
-      .getOrElse {
-        val fallback = pickFreePort()
-        startEngine(payload = payload, token = token, port = fallback) to fallback
-      }
+        val appContext = context.applicationContext
+        val hosts = buildHosts()
+        val lastActivityMs = AtomicLong(SystemClock.elapsedRealtime())
 
-    val multicastLock = acquireMulticastLock(appContext, "CatTV-mDNS-Server")
-    val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
-    val registrationListener = registerMdns(nsdManager = nsdManager, port = port, token = token)
+        var engine: ApplicationEngine? = null
+        var multicastLock: WifiManager.MulticastLock? = null
+        var mdnsHandle: MdnsRegistrationHandle? = null
+        var idleTimerJob: Job? = null
 
-    synchronized(lock) {
-      running = RunningServer(
-        engine = engine,
-        payload = payload,
-        token = token,
-        port = port,
-        hosts = hosts,
-        nsdManager = nsdManager,
-        registrationListener = registrationListener,
-        multicastLock = multicastLock,
-      )
-    }
+        try {
+          val desiredPort = LAN_SYNC_FIXED_PORT
+          val (startedEngine, port) = runCatching {
+            startEngine(payload = payload, token = effectiveToken, port = desiredPort, lastActivityMs = lastActivityMs) to desiredPort
+          }.getOrElse {
+            val fallback = pickFreePort()
+            startEngine(payload = payload, token = effectiveToken, port = fallback, lastActivityMs = lastActivityMs) to fallback
+          }
+          engine = startedEngine
 
-    return LanSyncServerInfo(port = port, hosts = hosts, token = token)
-  }
+          multicastLock = acquireMulticastLock(appContext, "CatTV-mDNS-Server")
+          val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+          if (nsdManager != null) {
+            val (handle, registeredDeferred) = beginRegisterMdns(
+              nsdManager = nsdManager,
+              port = port,
+              token = effectiveToken,
+            )
+            mdnsHandle = handle
+            // Await registration briefly without unregistering on timeout; external cancellation cleans up in catch.
+            withTimeoutOrNull(1_500L) { registeredDeferred.await() }
+          }
 
-  suspend fun stop() {
-    val previous = synchronized(lock) { running.also { running = null } } ?: return
-    runCatching {
-      withContext(Dispatchers.Main) {
-        previous.registrationListener?.let { listener ->
-          runCatching { previous.nsdManager.unregisterService(listener) }
+          val serverHolder = RunningServer(
+            engine = startedEngine,
+            payload = payload,
+            token = effectiveToken,
+            port = port,
+            hosts = hosts,
+            mdnsHandle = mdnsHandle,
+            multicastLock = multicastLock,
+            idleTimerJob = launchIdleWatchdog(lastActivityMs),
+          ).also { idleTimerJob = it.idleTimerJob }
+
+          running = serverHolder
+          LanSyncServerInfo(port = port, hosts = hosts, token = effectiveToken)
+        } catch (t: Throwable) {
+          withContext(NonCancellable) {
+            idleTimerJob?.cancel()
+            cleanupResources(engine, mdnsHandle, multicastLock)
+          }
+          throw t
         }
       }
     }
-    releaseMulticastLock(previous.multicastLock)
-    runCatching { previous.engine.stop(250, 750) }
+  }
+
+  suspend fun stop() {
+    withContext(NonCancellable + Dispatchers.IO) {
+      lifecycleMutex.withLock {
+        stopLocked()
+      }
+    }
   }
 
   fun status(): LanSyncServerInfo? {
-    val r = synchronized(lock) { running } ?: return null
+    val r = running ?: return null
     return LanSyncServerInfo(port = r.port, hosts = r.hosts, token = r.token)
   }
 
+  private fun launchIdleWatchdog(lastActivityMs: AtomicLong): Job {
+    return idleScope.launch {
+      while (isActive) {
+        val elapsed = (SystemClock.elapsedRealtime() - lastActivityMs.get()).coerceAtLeast(0L)
+        val remaining = LAN_SYNC_IDLE_TIMEOUT_MS - elapsed
+        if (remaining <= 0L) {
+          stop()
+          return@launch
+        }
+        delay(remaining.coerceAtMost(30_000L))
+      }
+    }
+  }
+
+  private suspend fun stopLocked() {
+    val previous = running ?: return
+    running = null
+    previous.idleTimerJob.cancel()
+    cleanupResources(previous.engine, previous.mdnsHandle, previous.multicastLock)
+  }
+
+  private suspend fun cleanupResources(
+    engine: ApplicationEngine?,
+    mdnsHandle: MdnsRegistrationHandle?,
+    multicastLock: WifiManager.MulticastLock?,
+  ) {
+    if (mdnsHandle != null) {
+      suspendRunCatching {
+        withContext(Dispatchers.Main) {
+          mdnsHandle.unregister()
+        }
+      }
+    }
+    releaseMulticastLock(multicastLock)
+    if (engine != null) {
+      runCatching { engine.stop(250, 750) }
+    }
+  }
+
   // --- engine wiring ---
-  private fun startEngine(payload: LanSyncPayload, token: String, port: Int): ApplicationEngine {
+  private fun startEngine(
+    payload: LanSyncPayload,
+    token: String,
+    port: Int,
+    lastActivityMs: AtomicLong,
+  ): ApplicationEngine {
     val engine = embeddedServer(CIO, host = "0.0.0.0", port = port) {
       install(ContentNegotiation) { json(serverJson) }
       routing {
         get(LAN_SYNC_HTTP_PATH) {
           if (!checkAuth(call, token)) return@get
+          lastActivityMs.set(SystemClock.elapsedRealtime())
           call.respond(buildManifest(payload))
         }
         get(LAN_SYNC_PAYLOAD_PATH) {
           if (!checkAuth(call, token)) return@get
+          lastActivityMs.set(SystemClock.elapsedRealtime())
           call.respond(payload)
         }
       }
@@ -157,14 +309,22 @@ private object AndroidLanSyncRuntime {
 
   private suspend fun checkAuth(call: ApplicationCall, expectedToken: String): Boolean {
     val provided = call.request.queryParameters["token"].orEmpty()
-    if (provided != expectedToken) {
+    val tokenOk = MessageDigest.isEqual(
+      provided.toByteArray(Charsets.UTF_8),
+      expectedToken.toByteArray(Charsets.UTF_8),
+    )
+    if (!tokenOk) {
       call.respond(HttpStatusCode.Unauthorized, "Unauthorized.")
       return false
     }
 
-    val host = call.request.origin.remoteHost
-    val ip = runCatching { InetAddress.getByName(host) }.getOrNull()
-    if (ip == null || !isPrivateIp(ip)) {
+    val remoteAddr = runCatching { call.request.origin.remoteAddress }.getOrNull().orEmpty()
+    val remoteHost = call.request.origin.remoteHost
+    val isPrivate = isPrivateIpLiteral(remoteAddr) ||
+      isPrivateIpLiteral(remoteHost) ||
+      resolveAndCheckPrivateOffLoop(remoteAddr.ifBlank { remoteHost })
+    if (!isPrivate) {
+      cattv.util.AppLog.w("CatTV-Sync", "rejected non-private LAN sync peer remoteAddress='$remoteAddr' remoteHost='$remoteHost'")
       call.respond(HttpStatusCode.Forbidden, "Forbidden: non-private network.")
       return false
     }
@@ -179,7 +339,9 @@ private object AndroidLanSyncRuntime {
       followFolders = countJsonArray(entries["followFolders"]),
       followListOrder = countJsonArray(entries["followListOrder"]),
       customCategories = countJsonArray(entries["cattv_custom_categories_v1"]),
-      totalBytes = entries.entries.sumOf { (k, v) -> k.length + v.length },
+      totalBytes = entries.entries.sumOf { (k, v) ->
+        k.toByteArray(Charsets.UTF_8).size + v.toByteArray(Charsets.UTF_8).size
+      },
     )
     return LanSyncManifest(
       kind = payload.kind,
@@ -199,13 +361,14 @@ private object AndroidLanSyncRuntime {
   }
 
   private fun pickFreePort(): Int {
-    val socket = java.net.ServerSocket(0)
-    val port = socket.localPort
-    socket.close()
-    return port
+    return java.net.ServerSocket(0).use { it.localPort }
   }
 
-  private fun registerMdns(nsdManager: NsdManager, port: Int, token: String): NsdManager.RegistrationListener? {
+  private fun beginRegisterMdns(
+    nsdManager: NsdManager,
+    port: Int,
+    token: String,
+  ): Pair<MdnsRegistrationHandle, CompletableDeferred<Boolean>> {
     val serviceInfo = NsdServiceInfo().apply {
       serviceName = buildInstanceName(port)
       serviceType = NSD_SERVICE_TYPE
@@ -216,20 +379,18 @@ private object AndroidLanSyncRuntime {
       setAttribute("token", token)
     }
 
-    val listener = object : NsdManager.RegistrationListener {
-      override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
-      override fun onServiceRegistered(serviceInfo: NsdServiceInfo) = Unit
-      override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
-      override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+    val done = CompletableDeferred<Boolean>()
+    val handle = MdnsRegistrationHandle(nsdManager) { ok ->
+      done.complete(ok)
     }
-
-    runCatching {
-      // Must be on main thread.
-      android.os.Handler(android.os.Looper.getMainLooper()).post {
-        runCatching { nsdManager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener) }
+    android.os.Handler(android.os.Looper.getMainLooper()).post {
+      runCatching {
+        nsdManager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, handle.listener)
+      }.onFailure {
+        done.complete(false)
       }
     }
-    return listener
+    return handle to done
   }
 
   private fun buildInstanceName(port: Int): String {
@@ -265,26 +426,157 @@ private object AndroidLanSyncRuntime {
     return out.distinct().sorted()
   }
 
-  private fun isPrivateIp(addr: InetAddress): Boolean {
-    if (addr.isLoopbackAddress) return true
-    if (addr is Inet4Address) {
-      val bytes = addr.address
-      val b0 = bytes[0].toInt() and 0xFF
-      val b1 = bytes[1].toInt() and 0xFF
-      // 10.0.0.0/8
-      if (b0 == 10) return true
-      // 172.16.0.0/12
-      if (b0 == 172 && b1 in 16..31) return true
-      // 192.168.0.0/16
-      if (b0 == 192 && b1 == 168) return true
-      // 169.254.0.0/16
-      if (b0 == 169 && b1 == 254) return true
-      return false
+  private suspend fun resolveAndCheckPrivateOffLoop(rawHost: String): Boolean {
+    val cleaned = sanitizeHostToken(rawHost)
+    if (cleaned.isEmpty() || cleaned == "unknown") return false
+    return withContext(Dispatchers.IO) {
+      val ip = runCatching { InetAddress.getByName(cleaned) }.getOrNull() ?: return@withContext false
+      if (ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isSiteLocalAddress) return@withContext true
+      val hostAddr = ip.hostAddress.orEmpty()
+      isPrivateIpLiteral(hostAddr)
     }
-    // IPv6: allow link-local, site-local, and ULA (fc00::/7).
-    val bytes = addr.address
-    val isUla = bytes.size == 16 && ((bytes[0].toInt() and 0xFE) == 0xFC)
-    return addr.isLinkLocalAddress || addr.isSiteLocalAddress || isUla
+  }
+
+  private fun sanitizeHostToken(rawHost: String): String {
+    var s = rawHost.trim().removePrefix("/")
+    if (s.startsWith("[")) {
+      val close = s.indexOf(']')
+      if (close > 1) s = s.substring(1, close)
+    } else if (s.count { it == ':' } == 1 && '.' in s) {
+      // IPv4 with trailing :port (e.g. 192.168.6.100:54321)
+      s = s.substringBefore(':')
+    }
+    return s.substringBefore('%').lowercase(Locale.ROOT)
+  }
+
+  /**
+   * Pure numeric IP validation (no DNS resolution via `InetAddress.getByName` on Ktor coroutine threads).
+   * Permits IPv4 loopback / RFC1918 / link-local and IPv6 loopback / link-local / site-local / ULA / IPv4-mapped private.
+   */
+  private fun isPrivateIpLiteral(rawHost: String): Boolean {
+    val cleaned = sanitizeHostToken(rawHost)
+    if (cleaned.isEmpty()) return false
+    if (cleaned == "localhost") return true
+
+    if (':' !in cleaned) {
+      val ipv4 = parseIpv4Bytes(cleaned) ?: return false
+      return isPrivateIpv4Bytes(ipv4)
+    }
+
+    val ipv6 = parseIpv6Bytes(cleaned) ?: return false
+    // Loopback ::1
+    var isLoopback = true
+    for (i in 0 until 15) {
+      if (ipv6[i].toInt() != 0) {
+        isLoopback = false
+        break
+      }
+    }
+    if (isLoopback && ipv6[15].toInt() == 1) return true
+
+    // IPv4-mapped ::ffff:a.b.c.d
+    var isV4Mapped = true
+    for (i in 0 until 10) {
+      if (ipv6[i].toInt() != 0) {
+        isV4Mapped = false
+        break
+      }
+    }
+    if (isV4Mapped && (ipv6[10].toInt() and 0xFF) == 0xFF && (ipv6[11].toInt() and 0xFF) == 0xFF) {
+      val mapped = byteArrayOf(ipv6[12], ipv6[13], ipv6[14], ipv6[15])
+      return isPrivateIpv4Bytes(mapped)
+    }
+
+    val b0 = ipv6[0].toInt() and 0xFF
+    val b1 = ipv6[1].toInt() and 0xFF
+    val isLinkLocal = b0 == 0xFE && (b1 and 0xC0) == 0x80 // fe80::/10
+    val isSiteLocal = b0 == 0xFE && (b1 and 0xC0) == 0xC0 // fec0::/10
+    val isUla = (b0 and 0xFE) == 0xFC // fc00::/7
+    return isLinkLocal || isSiteLocal || isUla
+  }
+
+  private fun parseIpv4Bytes(literal: String): ByteArray? {
+    val parts = literal.split('.')
+    if (parts.size != 4) return null
+    val out = ByteArray(4)
+    for (i in 0 until 4) {
+      val p = parts[i]
+      if (p.isEmpty() || p.length > 3 || !p.all { it.isDigit() }) return null
+      val v = p.toIntOrNull() ?: return null
+      if (v !in 0..255) return null
+      out[i] = v.toByte()
+    }
+    return out
+  }
+
+  private fun isPrivateIpv4Bytes(bytes: ByteArray): Boolean {
+    val b0 = bytes[0].toInt() and 0xFF
+    val b1 = bytes[1].toInt() and 0xFF
+    if (b0 == 127) return true // 127.0.0.0/8 loopback
+    if (b0 == 10) return true // 10.0.0.0/8
+    if (b0 == 172 && b1 in 16..31) return true // 172.16.0.0/12
+    if (b0 == 192 && b1 == 168) return true // 192.168.0.0/16
+    if (b0 == 169 && b1 == 254) return true // 169.254.0.0/16 link-local
+    return false
+  }
+
+  private fun parseIpv6Bytes(literal: String): ByteArray? {
+    var working = literal
+    var embeddedV4: ByteArray? = null
+    if ('.' in working) {
+      val lastColon = working.lastIndexOf(':')
+      if (lastColon < 0) return null
+      embeddedV4 = parseIpv4Bytes(working.substring(lastColon + 1)) ?: return null
+      working = working.substring(0, lastColon) + ":0:0"
+    }
+
+    val doubleColonIdx = working.indexOf("::")
+    if (doubleColonIdx != -1 && working.indexOf("::", doubleColonIdx + 2) != -1) return null
+
+    val leftGroups = if (doubleColonIdx == -1) {
+      working.split(':')
+    } else {
+      val leftPart = working.substring(0, doubleColonIdx)
+      if (leftPart.isEmpty()) emptyList() else leftPart.split(':')
+    }
+    val rightGroups = if (doubleColonIdx == -1) {
+      emptyList()
+    } else {
+      val rightPart = working.substring(doubleColonIdx + 2)
+      if (rightPart.isEmpty()) emptyList() else rightPart.split(':')
+    }
+
+    val missing = 8 - (leftGroups.size + rightGroups.size)
+    if (doubleColonIdx == -1 && missing != 0) return null
+    if (doubleColonIdx != -1 && missing < 1) return null
+
+    val groups = IntArray(8)
+    var idx = 0
+    for (g in leftGroups) {
+      val v = parseHexGroup(g) ?: return null
+      groups[idx++] = v
+    }
+    idx += missing
+    for (g in rightGroups) {
+      val v = parseHexGroup(g) ?: return null
+      groups[idx++] = v
+    }
+
+    val out = ByteArray(16)
+    for (i in 0 until 8) {
+      out[i * 2] = ((groups[i] ushr 8) and 0xFF).toByte()
+      out[i * 2 + 1] = (groups[i] and 0xFF).toByte()
+    }
+    if (embeddedV4 != null) {
+      embeddedV4.copyInto(out, destinationOffset = 12)
+    }
+    return out
+  }
+
+  private fun parseHexGroup(group: String): Int? {
+    if (group.isEmpty() || group.length > 4) return null
+    val v = group.toIntOrNull(16) ?: return null
+    return if (v in 0..0xFFFF) v else null
   }
 }
 
@@ -304,7 +596,7 @@ private class AndroidLanSyncController(
   }
 
   override suspend fun startServer(payload: LanSyncPayload): LanSyncServerInfo {
-    return AndroidLanSyncRuntime.start(context = appContext, payload = payload, token = LAN_SYNC_DEFAULT_TOKEN)
+    return AndroidLanSyncRuntime.start(context = appContext, payload = payload)
   }
 
   override suspend fun stopServer() {
@@ -342,24 +634,23 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
     val seenNames = ConcurrentHashMap.newKeySet<String>()
     val resolveMutex = Mutex()
     val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    val discoveryStopped = AtomicBoolean(false)
 
     val discoveryListener = object : NsdManager.DiscoveryListener {
       override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-        runCatching { nsdManager.stopServiceDiscovery(this) }
+        discoveryStopped.set(true)
         scope.cancel()
         if (cont.isActive) cont.resumeWithException(IllegalStateException("mDNS discover failed: $errorCode"))
       }
 
-      override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-        runCatching { nsdManager.stopServiceDiscovery(this) }
-      }
+      override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
 
       override fun onDiscoveryStarted(serviceType: String) = Unit
 
       override fun onDiscoveryStopped(serviceType: String) = Unit
 
       override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-        if (serviceInfo.serviceType != NSD_SERVICE_TYPE) return
+        if (serviceInfo.serviceType?.trim('.') != NSD_SERVICE_TYPE_NORMALIZED) return
         val key = serviceInfo.serviceName ?: return
         if (!seenNames.add(key)) return
         // Android NsdManager.resolveService throws FAILURE_ALREADY_ACTIVE when invoked concurrently
@@ -385,8 +676,15 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
       override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
     }
 
+    fun stopDiscoveryOnce() {
+      if (discoveryStopped.compareAndSet(false, true)) {
+        runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
+      }
+    }
+
     runCatching { nsdManager.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener) }
       .onFailure {
+        discoveryStopped.set(true)
         scope.cancel()
         cont.resumeWithException(it)
         return@suspendCancellableCoroutine
@@ -394,14 +692,14 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
 
     cont.invokeOnCancellation {
       scope.cancel()
-      runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
+      stopDiscoveryOnce()
     }
 
     // Finish after timeout.
     val timeout = timeoutMs.coerceIn(300, 5000)
     scope.launch {
       delay(timeout)
-      runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
+      stopDiscoveryOnce()
       val peers = found.values.toList().sortedBy { it.name }
       if (cont.isActive) cont.resume(peers)
       scope.cancel()

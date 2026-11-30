@@ -73,8 +73,9 @@ internal object DouyinProtoLite {
      * Reads a length-delimited field's bounds without copying, returning packed `(start.toLong() shl 32) or (len.toLong() and 0xFFFFFFFFL)`.
      */
     fun readSliceRange(): Long {
-      val len = readVarint().toInt()
-      if (len < 0 || pos + len > end) error("bad len=$len")
+      val rawLen = readVarint()
+      if (rawLen < 0L || rawLen > (end - pos).toLong()) error("bad len=$rawLen")
+      val len = rawLen.toInt()
       val start = pos
       pos += len
       return (start.toLong() shl 32) or (len.toLong() and 0xFFFFFFFFL)
@@ -92,16 +93,16 @@ internal object DouyinProtoLite {
       when (wire) {
         WIRE_VARINT -> readVarint()
         WIRE_I64 -> {
-          if (pos + 8 > end) error("bad skip i64")
+          if (8 > end - pos) error("bad skip i64")
           pos += 8
         }
         WIRE_LEN -> {
-          val len = readVarint().toInt()
-          if (len < 0 || pos + len > end) error("bad skip len=$len")
-          pos += len
+          val rawLen = readVarint()
+          if (rawLen < 0L || rawLen > (end - pos).toLong()) error("bad skip len=$rawLen")
+          pos += rawLen.toInt()
         }
         WIRE_I32 -> {
-          if (pos + 4 > end) error("bad skip i32")
+          if (4 > end - pos) error("bad skip i32")
           pos += 4
         }
         else -> error("unsupported wire=$wire")

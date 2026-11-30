@@ -22,6 +22,9 @@ import cattv.state.SubscribedPartition
 import cattv.ui.components.CatalogPillOption
 import cattv.ui.components.LazyGridLoadMoreEffect
 import cattv.ui.components.PlatformCatalogView
+import cattv.util.suspendRunCatching
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private const val PAGE_SIZE = 20
@@ -49,6 +52,9 @@ fun BilibiliHomeScreen(
   var refreshing by remember { mutableStateOf(false) }
   var skipInitialFetch by remember { mutableStateOf(initialSnap != null) }
 
+  var loadJob by remember { mutableStateOf<Job?>(null) }
+  var requestGen by remember { mutableIntStateOf(0) }
+
   val gridState = rememberLazyGridState(
     initialFirstVisibleItemIndex = initialSnap?.firstVisibleIndex ?: 0,
     initialFirstVisibleItemScrollOffset = initialSnap?.firstVisibleOffset ?: 0,
@@ -57,6 +63,8 @@ fun BilibiliHomeScreen(
 
   DisposableEffect(Unit) {
     onDispose {
+      loadJob?.cancel()
+      loadJob = null
       appState.updateCatalogScrollPosition(
         cacheKey = BILIBILI_CACHE_KEY,
         firstVisibleIndex = gridState.firstVisibleItemIndex,
@@ -65,58 +73,98 @@ fun BilibiliHomeScreen(
     }
   }
 
-  suspend fun loadPage(reset: Boolean) {
+  fun triggerLoadPage(
+    reset: Boolean,
+    scrollTopOnComplete: Boolean = false,
+    isRefresh: Boolean = false,
+  ): Job? {
+    val cate1 = selectedCate1
     val cate2 = selectedCate2 ?: run {
-      if (reset) appState.platformSwitchLoading = false
-      return
+      if (reset) {
+        loading = false
+        if (isRefresh) refreshing = false
+        appState.platformSwitchLoading = false
+      }
+      return null
     }
-    if (reset) {
+
+    if (!reset && (loading || loadingMore || !hasMore || loadJob?.isActive == true)) {
+      return null
+    }
+
+    val myGen = if (reset) {
+      loadJob?.cancel()
+      requestGen += 1
       rooms = emptyList()
       hasMore = true
       page = 1
+      loading = true
+      loadingMore = false
+      if (isRefresh) refreshing = true
+      requestGen
+    } else {
+      loadingMore = true
+      requestGen
     }
-    if (!hasMore) return
-    if (reset) loading = true else loadingMore = true
-    try {
-      val resp: PagedResult<Streamer> = appState.repo.fetchBilibiliLiveList(
-        parentAreaId = cate2.parentAreaId,
-        areaId = cate2.areaId,
-        page = page,
-        pageSize = PAGE_SIZE,
-      )
-      val incoming = resp.items
-      val old = rooms
-      val (merged, addedCount) = if (reset) {
-        incoming to incoming.size
-      } else {
-        val existing = old.asSequence().map { it.roomId }.toHashSet()
-        val added = incoming.filter { existing.add(it.roomId) }
-        (old + added) to added.size
+
+    val fetchPage = page
+    val job = scope.launch {
+      try {
+        val resp: PagedResult<Streamer> = suspendRunCatching {
+          appState.repo.fetchBilibiliLiveList(
+            parentAreaId = cate2.parentAreaId,
+            areaId = cate2.areaId,
+            page = fetchPage,
+            pageSize = PAGE_SIZE,
+          )
+        }.getOrElse { PagedResult(emptyList(), total = null) }
+
+        ensureActive()
+        if (myGen != requestGen) return@launch
+
+        val incoming = resp.items
+        val old = if (reset) emptyList() else rooms
+        val (merged, addedCount) = if (reset) {
+          val unique = incoming.distinctBy { it.roomId }
+          unique to unique.size
+        } else {
+          val existing = old.asSequence().map { it.roomId }.toHashSet()
+          val added = incoming.filter { existing.add(it.roomId) }
+          (old + added) to added.size
+        }
+        rooms = merged
+        hasMore = incoming.isNotEmpty() && addedCount > 0
+        page = fetchPage + 1
+        appState.saveCatalogSnapshot(
+          cacheKey = BILIBILI_CACHE_KEY,
+          snapshot = PlatformCatalogSnapshot(
+            primaryKey = cate1?.parentAreaId?.toString(),
+            secondaryKey = "${cate2.parentAreaId}:${cate2.areaId}",
+            rooms = merged,
+            page = page,
+            hasMore = hasMore,
+            firstVisibleIndex = if (reset) 0 else gridState.firstVisibleItemIndex,
+            firstVisibleOffset = if (reset) 0 else gridState.firstVisibleItemScrollOffset,
+          ),
+        )
+        if (scrollTopOnComplete) {
+          gridState.scrollToItem(0)
+        }
+      } finally {
+        if (myGen == requestGen) {
+          if (reset) loading = false else loadingMore = false
+          if (isRefresh) refreshing = false
+          if (reset) appState.platformSwitchLoading = false
+        }
       }
-      rooms = merged
-      hasMore = incoming.isNotEmpty() && addedCount > 0
-      page += 1
-      appState.saveCatalogSnapshot(
-        cacheKey = BILIBILI_CACHE_KEY,
-        snapshot = PlatformCatalogSnapshot(
-          primaryKey = selectedCate1?.parentAreaId?.toString(),
-          secondaryKey = "${cate2.parentAreaId}:${cate2.areaId}",
-          rooms = merged,
-          page = page,
-          hasMore = hasMore,
-          firstVisibleIndex = if (reset) 0 else gridState.firstVisibleItemIndex,
-          firstVisibleOffset = if (reset) 0 else gridState.firstVisibleItemScrollOffset,
-        ),
-      )
-    } finally {
-      if (reset) loading = false else loadingMore = false
-      if (reset) appState.platformSwitchLoading = false
     }
+    loadJob = job
+    return job
   }
 
   LaunchedEffect(Unit) {
     if (initialSnap == null) loading = true
-    val data = runCatching { appState.repo.fetchBilibiliCategories() }
+    val data = suspendRunCatching { appState.repo.fetchBilibiliCategories() }
       .onFailure {
         loading = false
         appState.platformSwitchLoading = false
@@ -174,8 +222,7 @@ fun BilibiliHomeScreen(
       appState.platformSwitchLoading = false
       return@LaunchedEffect
     }
-    loadPage(reset = true)
-    gridState.scrollToItem(0)
+    triggerLoadPage(reset = true, scrollTopOnComplete = true)?.join()
   }
 
   LazyGridLoadMoreEffect(
@@ -183,7 +230,7 @@ fun BilibiliHomeScreen(
     enabled = !loading && !loadingMore && hasMore,
     itemCount = rooms.size,
   ) {
-    loadPage(reset = false)
+    triggerLoadPage(reset = false)?.join()
   }
 
   val currentPartition: SubscribedPartition? = selectedCate2?.let {
@@ -213,6 +260,8 @@ fun BilibiliHomeScreen(
       val parentId = key.toIntOrNull() ?: return@PlatformCatalogView
       val c1 = categories.firstOrNull { it.parentAreaId == parentId } ?: return@PlatformCatalogView
       if (selectedCate1?.parentAreaId == c1.parentAreaId) return@PlatformCatalogView
+      loadJob?.cancel()
+      requestGen += 1
       skipInitialFetch = false
       selectedCate1 = c1
       selectedCate2 = c1.cate2List.firstOrNull()
@@ -222,6 +271,8 @@ fun BilibiliHomeScreen(
     onSelectSecondary = { key ->
       val next = selectedCate1?.cate2List?.firstOrNull { "${it.parentAreaId}:${it.areaId}" == key } ?: return@PlatformCatalogView
       if (selectedSecondaryKey == key) return@PlatformCatalogView
+      loadJob?.cancel()
+      requestGen += 1
       skipInitialFetch = false
       selectedCate2 = next
     },
@@ -234,14 +285,7 @@ fun BilibiliHomeScreen(
     onRefresh = {
       if (refreshing || loading) return@PlatformCatalogView
       skipInitialFetch = false
-      scope.launch {
-        refreshing = true
-        runCatching {
-          loadPage(reset = true)
-          gridState.scrollToItem(0)
-        }
-        refreshing = false
-      }
+      triggerLoadPage(reset = true, scrollTopOnComplete = true, isRefresh = true)
     },
     gridState = gridState,
     showAuthAction = true,

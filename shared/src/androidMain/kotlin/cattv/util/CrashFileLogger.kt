@@ -2,28 +2,34 @@ package cattv.util
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
 object CrashFileLogger {
-  @Volatile private var installed = false
-  @Volatile private var handlingCrash = false
+  private val FILE_TS_FORMAT: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.US)
+  private val HEADER_TS_FORMAT: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+
+  private val installed = AtomicBoolean(false)
+  private val handlingCrash = AtomicBoolean(false)
 
   fun install(context: Context) {
-    if (installed) return
-    installed = true
+    if (!installed.compareAndSet(false, true)) return
 
-    val appContext = context.applicationContext
+    val appContext = context.applicationContext ?: context
     val previous = Thread.getDefaultUncaughtExceptionHandler()
     Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-      if (handlingCrash) {
+      if (!handlingCrash.compareAndSet(false, true)) {
         previous?.uncaughtException(thread, throwable) ?: run {
           Process.killProcess(Process.myPid())
           exitProcess(10)
@@ -31,7 +37,6 @@ object CrashFileLogger {
         return@setDefaultUncaughtExceptionHandler
       }
 
-      handlingCrash = true
       runCatching { writeCrashFile(appContext, thread, throwable) }
 
       previous?.uncaughtException(thread, throwable) ?: run {
@@ -43,12 +48,13 @@ object CrashFileLogger {
 
   private fun writeCrashFile(context: Context, thread: Thread, throwable: Throwable) {
     val dir = File(context.filesDir, "cattv-logs").apply { mkdirs() }
-    val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+    val now = LocalDateTime.now()
+    val ts = FILE_TS_FORMAT.format(now)
     val file = File(dir, "crash-$ts-pid${Process.myPid()}.log")
 
     val header = buildString {
       append("time=")
-      append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date()))
+      append(HEADER_TS_FORMAT.format(now))
       append('\n')
       append("pid=")
       append(Process.myPid())
@@ -87,12 +93,8 @@ object CrashFileLogger {
   }
 
   private fun appendTailOfCurrentLog(out: Appendable, maxLines: Int) {
-    val path = AppLog.currentLogFilePath() ?: return
-    val f = File(path)
-    if (!f.isFile) return
-
-    val lines = runCatching { f.readLines() }.getOrNull() ?: return
-    val tail = if (lines.size <= maxLines) lines else lines.takeLast(maxLines)
+    val tail = runCatching { AppLog.snapshotRecentLines(maxLines) }.getOrNull().orEmpty()
+    if (tail.isEmpty()) return
     out.append("\n--- tail of cattv log (last ")
     out.append(tail.size.toString())
     out.append(" lines) ---\n")
@@ -117,14 +119,17 @@ object CrashFileLogger {
     return list.firstOrNull { it.pid == pid }?.processName.orEmpty()
   }
 
-  @Suppress("DEPRECATION")
   private fun appVersionName(context: Context): String {
     val pm = context.packageManager ?: return ""
     val pkg = context.packageName ?: return ""
     return runCatching {
-      val pi = pm.getPackageInfo(pkg, 0)
+      val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+      } else {
+        @Suppress("DEPRECATION")
+        pm.getPackageInfo(pkg, 0)
+      }
       pi.versionName.orEmpty()
     }.getOrDefault("")
   }
 }
-

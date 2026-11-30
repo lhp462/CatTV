@@ -66,6 +66,7 @@ expect fun formatCurrentClockHm(): String
 interface PlayerSystemController {
   fun getBrightness(): Float
   fun setBrightness(fraction: Float)
+  fun resetBrightness() {}
   fun getVolume(): Float
   fun setVolume(fraction: Float)
 }

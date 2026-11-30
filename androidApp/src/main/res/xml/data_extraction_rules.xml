@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+  <cloud-backup>
+    <!-- Allowlist only non-sensitive subscriptions & UI preferences.
+         Auth cookies (cattv_bilibili.xml, cattv_douyu.xml), logs (files/cattv-logs/),
+         and WebView data (app_webview/) are never backed up. -->
+    <include domain="sharedpref" path="cattv_subscriptions.xml" />
+  </cloud-backup>
+  <device-transfer>
+    <include domain="sharedpref" path="cattv_subscriptions.xml" />
+  </device-transfer>
+</data-extraction-rules>

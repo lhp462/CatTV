@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+  <!-- Allowlist only non-sensitive subscriptions & UI preferences.
+       Auth cookies (cattv_bilibili.xml, cattv_douyu.xml), logs (files/cattv-logs/),
+       and WebView data (app_webview/) are excluded by omission. -->
+  <include domain="sharedpref" path="cattv_subscriptions.xml" />
+</full-backup-content>

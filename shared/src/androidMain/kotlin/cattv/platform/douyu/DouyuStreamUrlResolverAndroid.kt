@@ -10,6 +10,7 @@ import cattv.util.AppLog
 import cattv.util.decodeHtmlEntities
 import cattv.util.jsonElementToInt
 import cattv.util.jsonElementToString
+import cattv.util.suspendRunCatching
 import io.ktor.client.HttpClient
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.get
@@ -20,6 +21,7 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
+import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToLong
 import kotlinx.coroutines.Dispatchers
@@ -33,7 +35,7 @@ class DouyuStreamUrlResolverAndroid(
   private val client: HttpClient,
   private val cookieProvider: () -> String? = { null },
   private val didProvider: () -> String? = { null },
-) {
+) : Closeable {
   private val signer = DouyuJsSignerAndroid(appContext)
   private val json = Json {
     ignoreUnknownKeys = true
@@ -47,15 +49,36 @@ class DouyuStreamUrlResolverAndroid(
     val playInfo: InternalPlayInfo,
     val didUsed: String,
     val loggedInAtCreation: Boolean,
+    val useHevcAtCreation: Boolean,
     val signCreatedAtElapsedMs: Long,
     val scriptCreatedAtElapsedMs: Long,
   )
 
   private val sessionCache = ConcurrentHashMap<String, CachedSession>()
-  private val sessionMutexes = ConcurrentHashMap<String, Mutex>()
+  private val sessionMutexes = Array(32) { Mutex() }
+
+  private fun mutexForRoom(key: String): Mutex =
+    sessionMutexes[(key.hashCode() and 0x7FFFFFFF) % sessionMutexes.size]
+
+  private fun trimSessionCache(nowElapsedMs: Long) {
+    if (sessionCache.size <= MAX_SESSION_CACHE_SIZE) return
+    val cutoff = nowElapsedMs - SCRIPT_CACHE_TTL_MS
+    sessionCache.entries.removeIf { it.value.scriptCreatedAtElapsedMs < cutoff }
+    if (sessionCache.size <= MAX_SESSION_CACHE_SIZE) return
+    val targetSize = (MAX_SESSION_CACHE_SIZE * 3) / 4
+    val toRemove = (sessionCache.size - targetSize).coerceAtLeast(1)
+    sessionCache.entries
+      .sortedBy { it.value.scriptCreatedAtElapsedMs }
+      .take(toRemove)
+      .forEach { sessionCache.remove(it.key, it.value) }
+  }
 
   fun clearSessionCache() {
     sessionCache.clear()
+  }
+
+  override fun close() {
+    signer.close()
   }
 
   private fun currentDid(): String {
@@ -86,10 +109,11 @@ class DouyuStreamUrlResolverAndroid(
       sessionCache[key]?.takeIf {
         it.didUsed == did &&
           it.loggedInAtCreation == hasCookie &&
+          it.useHevcAtCreation == useHevc &&
           now - it.signCreatedAtElapsedMs <= SESSION_CACHE_TTL_MS
       }?.let { return it }
     }
-    val mutex = sessionMutexes.getOrPut(key) { Mutex() }
+    val mutex = mutexForRoom(key)
     return mutex.withLock {
       val nowLocked = SystemClock.elapsedRealtime()
       val existing = sessionCache[key]
@@ -98,6 +122,7 @@ class DouyuStreamUrlResolverAndroid(
         existing != null &&
         existing.didUsed == did &&
         existing.loggedInAtCreation == hasCookie &&
+        existing.useHevcAtCreation == useHevc &&
         nowLocked - existing.signCreatedAtElapsedMs <= SESSION_CACHE_TTL_MS
       ) {
         return@withLock existing
@@ -110,9 +135,10 @@ class DouyuStreamUrlResolverAndroid(
         existing != null &&
         existing.didUsed == did &&
         existing.loggedInAtCreation == hasCookie &&
+        existing.useHevcAtCreation == useHevc &&
         nowLocked - existing.scriptCreatedAtElapsedMs <= SCRIPT_CACHE_TTL_MS
       ) {
-        val freshSign = runCatching {
+        val freshSign = suspendRunCatching {
           signWithCachedScript(existing.realRoomId, existing.homeH5EncScript, did)
         }.getOrNull()
         if (!freshSign.isNullOrBlank()) {
@@ -141,14 +167,12 @@ class DouyuStreamUrlResolverAndroid(
         playInfo = playInfo,
         didUsed = did,
         loggedInAtCreation = hasCookie,
+        useHevcAtCreation = useHevc,
         signCreatedAtElapsedMs = createdTs,
         scriptCreatedAtElapsedMs = createdTs,
       )
-      if (sessionCache.size > 32) {
-        val cutoff = createdTs - SCRIPT_CACHE_TTL_MS
-        sessionCache.entries.removeIf { it.value.scriptCreatedAtElapsedMs < cutoff }
-      }
       sessionCache[key] = created
+      trimSessionCache(createdTs)
       created
     }
   }
@@ -176,7 +200,7 @@ class DouyuStreamUrlResolverAndroid(
       ?: 0
     val selectedCdn = selectCdn(cdn, playInfo.cdns)
 
-    runCatching {
+    suspendRunCatching {
       getPlayUrl(
         roomId = session.realRoomId,
         signData = session.signData,
@@ -198,7 +222,7 @@ class DouyuStreamUrlResolverAndroid(
         ?: fresh.playInfo.variants.maxOfOrNull { it.rate }
         ?: 0
       val freshCdn = selectCdn(cdn, fresh.playInfo.cdns)
-      runCatching {
+      suspendRunCatching {
         getPlayUrl(
           roomId = fresh.realRoomId,
           signData = fresh.signData,
@@ -459,6 +483,7 @@ class DouyuStreamUrlResolverAndroid(
   )
 
   private companion object {
+    const val MAX_SESSION_CACHE_SIZE = 32
     const val SESSION_CACHE_TTL_MS = 45_000L
     const val SCRIPT_CACHE_TTL_MS = 10 * 60_000L
     const val DEFAULT_DOUYU_CDN = "ws-h5"

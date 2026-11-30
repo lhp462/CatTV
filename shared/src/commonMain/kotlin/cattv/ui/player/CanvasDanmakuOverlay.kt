@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -51,25 +52,33 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@Immutable
+data class IndexedDanmakuMessage(
+  val id: Long,
+  val message: DanmakuMessage,
+)
+
 @Stable
 class DanmakuEngineState {
   internal val incomingChannel = Channel<DanmakuMessage>(
     capacity = 72,
     onBufferOverflow = BufferOverflow.DROP_OLDEST,
   )
-  val recentChatMessages = mutableStateListOf<DanmakuMessage>()
+  val recentChatEntries = mutableStateListOf<IndexedDanmakuMessage>()
+  private var nextChatId = 1L
 
   fun clear() {
     while (incomingChannel.tryReceive().isSuccess) {
       // drain
     }
-    recentChatMessages.clear()
+    recentChatEntries.clear()
   }
 
   suspend fun collectFrom(
     flow: Flow<DanmakuMessage>,
     keywordMatcherProvider: () -> AhoCorasickMatcher,
-    collectChatHistory: Boolean,
+    collectChatHistoryProvider: () -> Boolean,
+    enableChatHistoryFlusher: Boolean = true,
     maxPerQuarterSecond: Int = 6,
     maxChatHistory: Int = 80,
   ) {
@@ -79,7 +88,7 @@ class DanmakuEngineState {
 
     try {
       coroutineScope {
-        val flusher = if (collectChatHistory) {
+        val flusher = if (enableChatHistoryFlusher) {
           launchChatFlusher(
             pendingBatch = pendingChatBatch,
             lock = batchLock,
@@ -110,7 +119,7 @@ class DanmakuEngineState {
               incomingChannel.trySend(msg)
             }
 
-            if (collectChatHistory) {
+            if (enableChatHistoryFlusher && collectChatHistoryProvider()) {
               synchronized(batchLock) {
                 if (pendingChatBatch.size < 32) {
                   pendingChatBatch.add(msg)
@@ -123,6 +132,7 @@ class DanmakuEngineState {
       }
     } catch (t: Throwable) {
       if (t is CancellationException) throw t
+      println("CatTV-Danmaku: collectFrom failed: ${t::class.simpleName}: ${t.message}")
     }
   }
 
@@ -138,10 +148,12 @@ class DanmakuEngineState {
         else ArrayList(pendingBatch).also { pendingBatch.clear() }
       }
       if (drained.isNotEmpty()) {
-        recentChatMessages.addAll(drained)
-        val overflow = recentChatMessages.size - maxHistory
+        for (i in 0 until drained.size) {
+          recentChatEntries.add(IndexedDanmakuMessage(id = nextChatId++, message = drained[i]))
+        }
+        val overflow = recentChatEntries.size - maxHistory
         if (overflow > 0) {
-          recentChatMessages.removeRange(0, overflow)
+          recentChatEntries.removeRange(0, overflow)
         }
       }
     }
@@ -237,7 +249,8 @@ fun CanvasDanmakuOverlay(
   var frameTick by remember { mutableIntStateOf(0) }
 
   LaunchedEffect(engineState, density) {
-    var pendingFirstMessage: DanmakuMessage? = null
+    var pendingMessage: DanmakuMessage? = null
+    var pendingStaleFrames = 0
     var lastFrameNanos = 0L
 
     fun trySpawnMessage(
@@ -254,7 +267,8 @@ fun CanvasDanmakuOverlay(
       val trackCount = (usableHeightPx / lineStepPx).toInt().coerceIn(1, 22)
       val minGapPx = with(density) { 28f * this.density }
 
-      var chosenTrack = -1
+      // Fast pre-check: avoid measuring text if every track is already blocked at the right edge.
+      var anyRightEdgeFree = false
       for (trackIdx in 0 until trackCount) {
         var rightmostEdge = -Float.MAX_VALUE
         for (k in 0 until flyingItems.size) {
@@ -265,11 +279,11 @@ fun CanvasDanmakuOverlay(
           }
         }
         if (rightmostEdge <= widthF - minGapPx) {
-          chosenTrack = trackIdx
+          anyRightEdgeFree = true
           break
         }
       }
-      if (chosenTrack < 0) return false
+      if (!anyRightEdgeFree) return false
 
       val annotated = buildAnnotatedString {
         if (showUserLatest) {
@@ -295,7 +309,37 @@ fun CanvasDanmakuOverlay(
         overflow = TextOverflow.Clip,
       )
       val textW = measured.size.width.toFloat().coerceAtLeast(1f)
-      val speed = (widthF + textW * 0.85f) / durationLatest
+      val newSpeed = (widthF + textW * 0.85f) / durationLatest
+
+      // Finalize track selection with BOTH spawn-edge clearance and catch-up clearance so faster long
+      // danmaku never overtakes and overlaps a shorter lead danmaku mid-screen.
+      val newReachLeftSec = widthF / newSpeed
+      var chosenTrack = -1
+      for (trackIdx in 0 until trackCount) {
+        var trackFree = true
+        for (k in 0 until flyingItems.size) {
+          val active = flyingItems[k]
+          if (active.track != trackIdx) continue
+          val activeRight = active.x + active.widthPx
+          if (activeRight > widthF - minGapPx) {
+            trackFree = false
+            break
+          }
+          if (activeRight > 0f) {
+            val leadExitSec = activeRight / active.speedPxPerSec
+            if (newReachLeftSec < leadExitSec) {
+              trackFree = false
+              break
+            }
+          }
+        }
+        if (trackFree) {
+          chosenTrack = trackIdx
+          break
+        }
+      }
+      if (chosenTrack < 0) return false
+
       val yPos = (topPaddingPx + chosenTrack * lineStepPx).roundToInt().toFloat()
 
       flyingItems.add(
@@ -303,7 +347,7 @@ fun CanvasDanmakuOverlay(
           x = widthF + 6f,
           y = yPos,
           widthPx = textW,
-          speedPxPerSec = speed,
+          speedPxPerSec = newSpeed,
           track = chosenTrack,
           layout = measured,
         ),
@@ -313,9 +357,10 @@ fun CanvasDanmakuOverlay(
 
     while (isActive) {
       // Zero-CPU idle sleep: when no danmakus are flying, suspend until a message arrives instead of waking Choreographer at 60Hz!
-      if (flyingItems.isEmpty() && pendingFirstMessage == null) {
+      if (flyingItems.isEmpty() && pendingMessage == null) {
         lastFrameNanos = 0L
-        pendingFirstMessage = engineState.incomingChannel.receive()
+        pendingMessage = engineState.incomingChannel.receive()
+        pendingStaleFrames = 0
       }
 
       withFrameNanos { nowNanos ->
@@ -342,18 +387,46 @@ fun CanvasDanmakuOverlay(
         }
 
         var spawnedCount = 0
-        pendingFirstMessage?.let { first ->
-          pendingFirstMessage = null
-          if (flyingItems.size < maxItemsLatest && trySpawnMessage(first, widthF, heightF)) {
-            spawnedCount += 1
+        var attempts = 0
+        val spawnCap = maxSpawnsLatest
+
+        pendingMessage?.let { queued ->
+          if (queued.content.isBlank()) {
+            pendingMessage = null
+            pendingStaleFrames = 0
+          } else if (flyingItems.size < maxItemsLatest) {
+            attempts += 1
+            if (trySpawnMessage(queued, widthF, heightF)) {
+              pendingMessage = null
+              pendingStaleFrames = 0
+              spawnedCount += 1
+            } else {
+              pendingStaleFrames += 1
+              if (pendingStaleFrames >= 90) {
+                pendingMessage = null
+                pendingStaleFrames = 0
+              }
+            }
           }
         }
 
-        val spawnCap = maxSpawnsLatest
-        while (spawnedCount < spawnCap && flyingItems.size < maxItemsLatest) {
+        // Cap total dequeue attempts per frame and hold at most 1 unspawnable message for next frame
+        // instead of draining & discarding the entire channel when tracks are momentarily full.
+        var blankSkips = 0
+        while (pendingMessage == null && spawnedCount < spawnCap && attempts < spawnCap && flyingItems.size < maxItemsLatest) {
           val msg = engineState.incomingChannel.tryReceive().getOrNull() ?: break
+          if (msg.content.isBlank()) {
+            blankSkips += 1
+            if (blankSkips >= 8) break
+            continue
+          }
+          attempts += 1
           if (trySpawnMessage(msg, widthF, heightF)) {
             spawnedCount += 1
+          } else {
+            pendingMessage = msg
+            pendingStaleFrames = 0
+            break
           }
         }
 

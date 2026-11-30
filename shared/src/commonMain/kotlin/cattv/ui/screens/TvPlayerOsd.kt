@@ -88,6 +88,7 @@ import cattv.ui.player.VideoSharpenMode
 import cattv.ui.system.formatCurrentClockHm
 import cattv.util.formatViewerCountWanIfNeeded
 import cattv.util.normalizeHttpUrl
+import cattv.util.suspendRunCatching
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -194,27 +195,30 @@ fun TvPlayerOsd(
     }
   }
 
-  val activeChannelIndex = remember(playlist, streamer?.roomId, streamer?.platform) {
+  val dedupedPlaylist = remember(playlist) {
+    playlist.distinctBy { "${it.platform.name}:${it.roomId}" }
+  }
+  val activeChannelIndex = remember(dedupedPlaylist, streamer?.roomId, streamer?.platform) {
     if (streamer == null) 0
-    else playlist.indexOfFirst { it.platform == streamer.platform && it.roomId == streamer.roomId }.coerceAtLeast(0)
+    else dedupedPlaylist.indexOfFirst { it.platform == streamer.platform && it.roomId == streamer.roomId }.coerceAtLeast(0)
   }
   val channelListState = rememberLazyListState()
 
   // Deterministic frame-synchronized focus routing for Channel Drawer (verifies actual focus landed!).
-  LaunchedEffect(drawerVisible, focusRequestSignal, playlist.size, activeChannelIndex) {
+  LaunchedEffect(drawerVisible, focusRequestSignal, dedupedPlaylist.size, activeChannelIndex) {
     if (!drawerVisible) {
       drawerHasFocus = false
       return@LaunchedEffect
     }
-    if (playlist.isNotEmpty()) {
-      runCatching {
+    if (dedupedPlaylist.isNotEmpty()) {
+      suspendRunCatching {
         channelListState.scrollToItem((activeChannelIndex - 2).coerceAtLeast(0))
       }
     }
     repeat(14) { attempt ->
       withFrameNanos { }
       if (drawerHasFocus) return@LaunchedEffect
-      if (playlist.isNotEmpty()) {
+      if (dedupedPlaylist.isNotEmpty()) {
         runCatching { activeChannelFocusRequester.requestFocus() }
         withFrameNanos { }
         if (drawerHasFocus) return@LaunchedEffect
@@ -237,7 +241,7 @@ fun TvPlayerOsd(
     repeat(12) { attempt ->
       withFrameNanos { }
       if (dockHasFocus || subPanelHasFocus) return@LaunchedEffect
-      val primaryTarget = if (playlist.isNotEmpty()) channelsBtnFocusRequester else reloadFocusRequester
+      val primaryTarget = if (dedupedPlaylist.isNotEmpty()) channelsBtnFocusRequester else reloadFocusRequester
       runCatching { primaryTarget.requestFocus() }
       withFrameNanos { }
       if (dockHasFocus || subPanelHasFocus) return@LaunchedEffect
@@ -249,6 +253,7 @@ fun TvPlayerOsd(
   }
 
   // Restore focus directly to the parent dock button when pressing Back inside an expanded sub-panel.
+  // Always request focus on the parent target even if Compose temporarily moved focus onto another dock button.
   LaunchedEffect(controlsVisible, restoreDockSectionSignal) {
     if (!controlsVisible || restoreDockSectionSignal <= 0 || restoreDockSection == TvOsdSection.None) return@LaunchedEffect
     val target = when (restoreDockSection) {
@@ -261,10 +266,14 @@ fun TvPlayerOsd(
     } ?: return@LaunchedEffect
     repeat(8) { attempt ->
       withFrameNanos { }
-      if (dockHasFocus) return@LaunchedEffect
-      runCatching { target.requestFocus() }
-      withFrameNanos { }
-      if (dockHasFocus) return@LaunchedEffect
+      val requested = runCatching {
+        target.requestFocus()
+        true
+      }.getOrDefault(false)
+      if (requested) {
+        withFrameNanos { }
+        if (dockHasFocus) return@LaunchedEffect
+      }
       delay(if (attempt < 4) 18L else 30L)
     }
   }
@@ -511,7 +520,7 @@ fun TvPlayerOsd(
                 color = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
               ) {
                 Text(
-                  text = "${playlist.size}",
+                  text = "${dedupedPlaylist.size}",
                   style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold),
                   color = MaterialTheme.colorScheme.primary,
                   modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -533,7 +542,7 @@ fun TvPlayerOsd(
               .background(Color.White.copy(alpha = 0.08f)),
           )
 
-          if (playlist.isEmpty()) {
+          if (dedupedPlaylist.isEmpty()) {
             Box(
               modifier = Modifier
                 .weight(1f)
@@ -568,8 +577,8 @@ fun TvPlayerOsd(
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               itemsIndexed(
-                playlist,
-                key = { _, s -> "${s.platform.name}:${s.roomId}" },
+                dedupedPlaylist,
+                key = { idx, s -> "${s.platform.name}:${s.roomId}:$idx" },
               ) { index, candidate ->
                 val isPlaying = streamer != null &&
                   candidate.platform == streamer.platform &&
@@ -884,11 +893,11 @@ fun TvPlayerOsd(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
           ) {
-            if (playlist.isNotEmpty()) {
+            if (dedupedPlaylist.isNotEmpty()) {
               item(key = "dock_channels") {
                 TvDockActionButton(
                   icon = Icons.AutoMirrored.Filled.FormatListBulleted,
-                  label = "选台 (${playlist.size})",
+                  label = "选台 (${dedupedPlaylist.size})",
                   selected = false,
                   onClick = onOpenChannelDrawer,
                   modifier = Modifier.focusRequester(channelsBtnFocusRequester),
@@ -1098,7 +1107,7 @@ private fun TvDockActionButton(
       .onFocusChanged { state ->
         isFocused = state.isFocused
         if (state.isFocused) {
-          scope.launch { runCatching { bringIntoViewRequester.bringIntoView() } }
+          scope.launch { suspendRunCatching { bringIntoViewRequester.bringIntoView() } }
         }
       }
       .clip(shape)
@@ -1179,7 +1188,7 @@ private fun TvChannelDrawerRow(
       .onFocusChanged { state ->
         isFocused = state.isFocused
         if (state.isFocused) {
-          scope.launch { runCatching { bringIntoViewRequester.bringIntoView() } }
+          scope.launch { suspendRunCatching { bringIntoViewRequester.bringIntoView() } }
         }
       }
       .clip(shape)

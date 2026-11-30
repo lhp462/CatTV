@@ -24,14 +24,23 @@ android {
     applicationId = "com.cattv.tv"
     minSdk = 26
     targetSdk = 36
-    versionCode = 6
-    versionName = "1.3.2"
+    versionCode = 7
+    versionName = "1.4.0"
+
+    ndk {
+      abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+    }
   }
 
   buildFeatures { compose = true }
 
   packaging {
-    resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+    resources.excludes += setOf(
+      "/META-INF/{AL2.0,LGPL2.1}",
+      "org/fusesource/jansi/**",
+      "META-INF/native-image/**",
+      "META-INF/proguard/**",
+    )
   }
 
   compileOptions {
@@ -76,11 +85,10 @@ dependencies {
 
   implementation("androidx.activity:activity-compose:1.9.2")
   implementation("androidx.core:core-ktx:1.13.1")
-  implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
-
-  implementation(compose.material3)
-  implementation(compose.ui)
-  implementation(compose.foundation)
   implementation(compose.runtime)
-  implementation(compose.materialIconsExtended)
+
+  debugImplementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+  debugImplementation(compose.material3)
+  debugImplementation(compose.ui)
+  debugImplementation(compose.foundation)
 }

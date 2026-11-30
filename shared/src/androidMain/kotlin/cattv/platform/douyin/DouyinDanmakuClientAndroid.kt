@@ -1,23 +1,32 @@
 package cattv.platform.douyin
 
 import android.content.Context
+import android.os.SystemClock
 import cattv.net.SharedOkHttp
+import cattv.net.awaitCancellable
 import cattv.repo.DanmakuMessage
 import cattv.util.AppLog
 import cattv.util.ReusableZlibInflater
+import cattv.util.suspendRunCatching
+import java.io.Closeable
 import java.net.URLEncoder
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -39,10 +48,15 @@ class DouyinDanmakuClientAndroid(
   private val webApi: DouyinWebApiAndroid,
   private val http: OkHttpClient = defaultHttpClient(),
   private val wsClient: OkHttpClient = defaultWsClient(),
-) {
+) : Closeable {
   data class PrimedContext(
     val roomId: String,
     val msToken: String?,
+  )
+
+  private data class PrimedEntry(
+    val ctx: PrimedContext,
+    val updatedAtElapsedMs: Long,
   )
 
   private data class RoomInit(
@@ -69,7 +83,18 @@ class DouyinDanmakuClientAndroid(
     private const val UPDATE_VERSION_CODE = "1.3.0"
 
     private const val HEARTBEAT_MS: Long = 10_000
+    private const val MAX_PRIMED_ENTRIES = 64
     private val RANDOM = SecureRandom()
+
+    private val USER_UNIQUE_ID_PATTERNS = listOf(
+      Regex("""\\\"user_unique_id\\\":\\\"(\d+)\\\""""),
+      Regex(""""user_unique_id"\s*:\s*"(\d+)""""),
+    )
+
+    private val ROOM_ID_PATTERNS = listOf(
+      Regex("""\\\"roomInfo\\\":\{\\\"room\\\":\{\\\"id_str\\\":\\\"(\d+)\\\""""),
+      Regex(""""id_str"\s*:\s*"(\d+)""""),
+    )
 
     private fun defaultHttpClient(): OkHttpClient =
       SharedOkHttp.baseClient.newBuilder()
@@ -82,14 +107,27 @@ class DouyinDanmakuClientAndroid(
   }
 
   private val webMsdkSigner = DouyinWebMsdkSignatureAndroid(appContext)
-  private val primed = ConcurrentHashMap<String, PrimedContext>()
+  private val primed = ConcurrentHashMap<String, PrimedEntry>()
 
   fun prime(webRid: String, roomId: String, msToken: String?) {
     val rid = webRid.trim()
     val rId = roomId.trim()
     if (rid.isBlank() || rId.isBlank()) return
-    primed[rid] = PrimedContext(roomId = rId, msToken = msToken)
+    val now = SystemClock.elapsedRealtime()
+    primed[rid] = PrimedEntry(PrimedContext(roomId = rId, msToken = msToken), updatedAtElapsedMs = now)
+    if (primed.size > MAX_PRIMED_ENTRIES) {
+      val targetSize = (MAX_PRIMED_ENTRIES * 3) / 4
+      val toRemove = (primed.size - targetSize).coerceAtLeast(1)
+      primed.entries
+        .sortedBy { it.value.updatedAtElapsedMs }
+        .take(toRemove)
+        .forEach { primed.remove(it.key, it.value) }
+    }
     AppLog.i(TAG, "prime douyin danmaku webRid=$rid roomId=$rId msToken=${!msToken.isNullOrBlank()}")
+  }
+
+  override fun close() {
+    webMsdkSigner.close()
   }
 
   fun observe(webRid: String): Flow<DanmakuMessage> = callbackFlow {
@@ -100,17 +138,17 @@ class DouyinDanmakuClientAndroid(
     }
 
     val wsRef = AtomicReference<WebSocket?>(null)
+    val heartbeatJobRef = AtomicReference<Job?>(null)
     val gzipInflater = ReusableZlibInflater(nowrap = true, initialCapacity = 32 * 1024)
-    val pushFrameResult = DouyinProtoLite.PushFrameSliceResult()
 
     val job = launch(Dispatchers.IO) {
       val hb = DouyinProtoLite.encodePushFrame(payloadType = "hb", logId = 0L, payload = ByteArray(0)).toByteString()
       var backoffMs = 1000L
 
       while (isActive) {
-        val primedCtx = primed[rid]
+        val primedCtx = primed[rid]?.ctx
 
-        val init = runCatching { resolveRoomInit(webRid = rid, primedRoomId = primedCtx?.roomId) }
+        val init = suspendRunCatching { resolveRoomInit(webRid = rid, primedRoomId = primedCtx?.roomId) }
           .onFailure { AppLog.e(TAG, "resolve room init failed webRid=$rid", it) }
           .getOrNull()
 
@@ -120,13 +158,16 @@ class DouyinDanmakuClientAndroid(
           continue
         }
 
-        var connectedAny = false
         val bases = WS_BASES.shuffled(RANDOM)
+        var sessionHealthy = false
         for (base in bases) {
           if (!isActive) break
           val done = CompletableDeferred<Unit>()
-          var connected = false
-          val wsUrl = runCatching { buildWsUrl(base = base, init = init) }.getOrNull().orEmpty()
+          val connected = AtomicBoolean(false)
+          val receivedAnyFrame = AtomicBoolean(false)
+          val openedAtMs = AtomicLong(0L)
+
+          val wsUrl = suspendRunCatching { buildWsUrl(base = base, init = init) }.getOrNull().orEmpty()
           if (wsUrl.isBlank()) continue
 
           AppLog.i(TAG, "douyin danmaku connecting webRid=$rid roomId=${init.roomId} uid=${init.userUniqueId.take(24)} base=$base")
@@ -144,53 +185,72 @@ class DouyinDanmakuClientAndroid(
             .build()
 
           val listener = object : WebSocketListener() {
+            // Dedicated per-WebSocket slice result eliminates cross-socket mutation during reconnect overlap.
+            private val pushFrameResult = DouyinProtoLite.PushFrameSliceResult()
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
-              connected = true
+              if (!isActive || done.isCompleted) {
+                runCatching { webSocket.close(1000, "cancelled") }
+                done.complete(Unit)
+                return
+              }
+              connected.set(true)
+              openedAtMs.set(SystemClock.elapsedRealtime())
               wsRef.set(webSocket)
               AppLog.i(TAG, "douyin danmaku ws opened webRid=$rid roomId=${init.roomId} base=$base")
-              this@callbackFlow.launch(Dispatchers.IO) {
+              val hbJob = this@callbackFlow.launch(Dispatchers.IO) {
                 while (isActive && !done.isCompleted) {
-                  webSocket.send(hb)
+                  val sent = runCatching { webSocket.send(hb) }.getOrDefault(false)
+                  if (!sent) {
+                    done.complete(Unit)
+                    break
+                  }
                   delay(HEARTBEAT_MS)
                 }
+              }
+              heartbeatJobRef.getAndSet(hbJob)?.cancel()
+              if (done.isCompleted) {
+                heartbeatJobRef.getAndSet(null)?.cancel()
               }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+              if (done.isCompleted) return
+              receivedAnyFrame.set(true)
               val rawFrame = bytes.toByteArray()
               if (!DouyinProtoLite.decodePushFrameInPlace(rawFrame, pushFrameResult)) return
 
-              val decompressedLen = gzipInflater.inflateGzipSlice(
+              val logId = pushFrameResult.logId
+              gzipInflater.inflateGzip(
                 input = rawFrame,
                 offset = pushFrameResult.payloadOffset,
                 length = pushFrameResult.payloadLength,
-              )
-              if (decompressedLen <= 0) return
-
-              val logId = pushFrameResult.logId
-              val decompressedBuf = gzipInflater.outputBuffer
-              DouyinProtoLite.processDecompressedResponse(
-                data = decompressedBuf,
-                length = decompressedLen,
-                roomId = rid,
-                onAckNeeded = { extOff, extLen ->
-                  val ack = DouyinProtoLite.encodePushFrame(
-                    payloadType = "ack",
-                    logId = logId,
-                    payload = decompressedBuf,
-                    payloadOffset = extOff,
-                    payloadLength = extLen,
-                  )
-                  webSocket.send(ack.toByteString())
-                },
-                onChat = { chatMsg ->
-                  trySend(chatMsg)
-                },
-              )
+              ) { decompressedBuf, decompressedLen ->
+                if (decompressedLen <= 0) return@inflateGzip
+                DouyinProtoLite.processDecompressedResponse(
+                  data = decompressedBuf,
+                  length = decompressedLen,
+                  roomId = rid,
+                  onAckNeeded = { extOff, extLen ->
+                    val ack = DouyinProtoLite.encodePushFrame(
+                      payloadType = "ack",
+                      logId = logId,
+                      payload = decompressedBuf,
+                      payloadOffset = extOff,
+                      payloadLength = extLen,
+                    )
+                    webSocket.send(ack.toByteString())
+                  },
+                  onChat = { chatMsg ->
+                    trySend(chatMsg)
+                  },
+                )
+              }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
               AppLog.w(TAG, "douyin danmaku ws closing code=$code reason=$reason webRid=$rid")
+              runCatching { webSocket.close(code, reason) }
               done.complete(Unit)
             }
 
@@ -200,44 +260,63 @@ class DouyinDanmakuClientAndroid(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-              val respCode = response?.code
-              val server = response?.header("server").orEmpty()
-              val ct = response?.header("content-type").orEmpty()
-              val location = response?.header("location").orEmpty()
-              val peek = runCatching {
-                response?.peekBody(2048)?.string()
-                  ?.replace('\n', ' ')
-                  ?.replace('\r', ' ')
-                  ?.take(260)
-                  .orEmpty()
-              }.getOrDefault("")
-              AppLog.e(
-                TAG,
-                "douyin danmaku ws failure webRid=$rid respCode=$respCode server=$server ct=$ct location=$location peek=$peek",
-                t,
-              )
+              if (isActive && !done.isCompleted) {
+                val respCode = response?.code
+                val server = response?.header("server").orEmpty()
+                val ct = response?.header("content-type").orEmpty()
+                val location = response?.header("location").orEmpty()
+                val peek = runCatching {
+                  response?.peekBody(2048)?.string()
+                    ?.replace('\n', ' ')
+                    ?.replace('\r', ' ')
+                    ?.take(260)
+                    .orEmpty()
+                }.getOrDefault("")
+                AppLog.e(
+                  TAG,
+                  "douyin danmaku ws failure webRid=$rid respCode=$respCode server=$server ct=$ct location=$location peek=$peek",
+                  t,
+                )
+              }
               done.complete(Unit)
             }
           }
 
           val socket = wsClient.newWebSocket(req, listener)
-          wsRef.set(socket)
-          done.await()
-          runCatching { wsRef.getAndSet(null)?.cancel() }
+          wsRef.getAndSet(socket)?.let { runCatching { it.cancel() } }
 
-          if (connected) {
-            connectedAny = true
+          try {
+            done.await()
+          } catch (ce: CancellationException) {
+            throw ce
+          } finally {
+            done.complete(Unit)
+            heartbeatJobRef.getAndSet(null)?.cancel()
+            if (wsRef.compareAndSet(socket, null)) {
+              runCatching { socket.cancel() }
+            }
+          }
+
+          if (connected.get()) {
+            val openedAt = openedAtMs.get()
+            if (receivedAnyFrame.get() || (openedAt > 0L && SystemClock.elapsedRealtime() - openedAt >= 15_000L)) {
+              sessionHealthy = true
+            }
             break
           }
         }
 
         if (!isActive) break
+        if (sessionHealthy) {
+          backoffMs = 1000L
+        }
         delay(backoffMs)
         backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
       }
     }
 
     awaitClose {
+      heartbeatJobRef.getAndSet(null)?.cancel()
       runCatching { wsRef.getAndSet(null)?.cancel() }
       job.cancel()
       gzipInflater.close()
@@ -245,23 +324,19 @@ class DouyinDanmakuClientAndroid(
   }
 
   private suspend fun resolveRoomInit(webRid: String, primedRoomId: String?): RoomInit {
+    val initialCookie = webApi.resolveTtwidCookie()
     val request = Request.Builder()
       .url("$REFERER_BASE/$webRid")
       .header("User-Agent", USER_AGENT)
       .header("Referer", REFERER_BASE)
-      .header("Cookie", DouyinWebApiAndroid.DEFAULT_COOKIE)
+      .header("Cookie", initialCookie)
       .build()
 
-    http.newCall(request).execute().use { resp ->
-      // Align with kotlin-danmaku-android: only take the first Set-Cookie pair.
-      val cookieHeader = resp.headers("Set-Cookie")
-        .firstOrNull()
-        ?.substringBefore(";")
-        ?.trim()
-        .orEmpty()
-        .ifBlank { DouyinWebApiAndroid.DEFAULT_COOKIE }
+    http.newCall(request).awaitCancellable().use { resp ->
+      val setCookies = resp.headers("Set-Cookie")
+      val cookieHeader = DouyinWebApiAndroid.extractTtwidPair(setCookies) ?: initialCookie
 
-      val html = resp.body?.string().orEmpty()
+      val html = withContext(Dispatchers.IO) { resp.body?.string().orEmpty() }
       val rawUserUniqueId = extractUserUniqueId(html)
       val userUniqueId = rawUserUniqueId.ifBlank { randomDigits(12) }
 
@@ -273,14 +348,14 @@ class DouyinDanmakuClientAndroid(
         if (fromHtml.isNotBlank()) {
           fromHtml
         } else {
-          runCatching { webApi.fetchRoomEnter(webRid).roomId?.trim().orEmpty() }.getOrDefault("")
+          suspendRunCatching { webApi.fetchRoomEnter(webRid).roomId?.trim().orEmpty() }.getOrDefault("")
         }
       }
       if (roomId.isBlank()) error("Cannot resolve roomId for webRid=$webRid")
 
       AppLog.i(
         TAG,
-        "resolveRoomInit webRid=$webRid http=${resp.code} setCookie=${resp.headers("Set-Cookie").size} " +
+        "resolveRoomInit webRid=$webRid http=${resp.code} setCookie=${setCookies.size} " +
           "uidFromHtml=${rawUserUniqueId.isNotBlank()} primed=${primedValid.isNotBlank()}",
       )
       return RoomInit(roomId = roomId, userUniqueId = userUniqueId, cookieHeader = cookieHeader)
@@ -323,7 +398,7 @@ class DouyinDanmakuClientAndroid(
           "heartbeatDuration=0",
         ).joinToString("&")
 
-    val sig = runCatching {
+    val sig = suspendRunCatching {
       webMsdkSigner.signature(
         roomId = init.roomId,
         userUniqueId = init.userUniqueId,
@@ -337,31 +412,19 @@ class DouyinDanmakuClientAndroid(
   }
 
   private fun extractUserUniqueId(html: String): String {
-    val patterns = listOf(
-      // Matches kotlin-danmaku-android demo parsing (escaped JSON in HTML).
-      Regex("""\\\"user_unique_id\\\":\\\"(\d+)\\\""""),
-      // Unescaped JSON in HTML.
-      Regex(""""user_unique_id"\s*:\s*"(\d+)""""),
-    )
-    for (re in patterns) {
+    for (re in USER_UNIQUE_ID_PATTERNS) {
       val m = re.find(html) ?: continue
       val id = m.groupValues.getOrNull(1).orEmpty()
-      if (!id.isNullOrBlank()) return id.trim()
+      if (id.isNotBlank()) return id.trim()
     }
     return ""
   }
 
   private fun extractRoomId(html: String): String {
-    val patterns = listOf(
-      // Escaped JSON in HTML.
-      Regex("""\\\"roomInfo\\\":\{\\\"room\\\":\{\\\"id_str\\\":\\\"(\d+)\\\""""),
-      // Unescaped JSON in HTML.
-      Regex(""""id_str"\s*:\s*"(\d+)""""),
-    )
-    for (re in patterns) {
+    for (re in ROOM_ID_PATTERNS) {
       val m = re.find(html) ?: continue
       val id = m.groupValues.getOrNull(1).orEmpty()
-      if (!id.isNullOrBlank()) return id.trim()
+      if (id.isNotBlank()) return id.trim()
     }
     return ""
   }
@@ -373,6 +436,4 @@ class DouyinDanmakuClientAndroid(
   }
 
   private fun encode(s: String): String = URLEncoder.encode(s, "UTF-8")
-
-  // cookie merge removed: follow kotlin-danmaku-android behavior.
 }

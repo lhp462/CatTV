@@ -52,6 +52,7 @@ import cattv.ui.components.ScreenHeader
 import cattv.ui.components.tvFocusRing
 import cattv.ui.system.LocalDeviceProfile
 import cattv.ui.system.rememberQrCodeScanLauncher
+import cattv.util.suspendRunCatching
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -90,15 +91,18 @@ fun SyncScreen(
     importError = null
     importResult = null
     scope.launch {
-      runCatching {
-        val (baseUrl, token) = normalizeImportTarget(target, tokenInput.ifBlank { LAN_SYNC_DEFAULT_TOKEN })
-        val payload = LanSyncClient.fetchPayload(baseUrl, token)
-        val result = applyIncrementalLanSyncImport(appState, payload)
-        "导入成功：新增关注 ${result.addedFollowedStreamers}，新增订阅分区 ${result.addedSubscribedPartitions}，新增屏蔽词 ${result.addedDanmuBlockKeywords}" +
-          (if (result.skippedPartitions > 0) "（${result.skippedPartitions} 个分区未匹配已跳过）" else "")
-      }.onSuccess { importResult = it }
-        .onFailure { importError = it.message ?: it.toString() }
-      importBusy = false
+      try {
+        suspendRunCatching {
+          val (baseUrl, token) = normalizeImportTarget(target, tokenInput.ifBlank { LAN_SYNC_DEFAULT_TOKEN })
+          val payload = LanSyncClient.fetchPayload(baseUrl, token)
+          val result = applyIncrementalLanSyncImport(appState, payload)
+          "导入成功：新增关注 ${result.addedFollowedStreamers}，新增订阅分区 ${result.addedSubscribedPartitions}，新增屏蔽词 ${result.addedDanmuBlockKeywords}" +
+            (if (result.skippedPartitions > 0) "（${result.skippedPartitions} 个分区未匹配已跳过）" else "")
+        }.onSuccess { importResult = it }
+          .onFailure { importError = it.message ?: it.toString() }
+      } finally {
+        importBusy = false
+      }
     }
   }
 
@@ -110,7 +114,7 @@ fun SyncScreen(
   }
 
   LaunchedEffect(Unit) {
-    serverInfo = runCatching { controller.serverStatus() }.getOrNull()
+    serverInfo = suspendRunCatching { controller.serverStatus() }.getOrNull()
   }
 
   // On TV, move focus cleanly to the primary action button when opening SyncScreen (avoiding bottom-left rail -> bottom empty jump).
@@ -233,11 +237,14 @@ fun SyncScreen(
                   exportBusy = true
                   exportError = null
                   scope.launch {
-                    runCatching {
-                      val payload = buildMobileLanSyncPayload(appState)
-                      serverInfo = controller.startServer(payload)
-                    }.onFailure { exportError = it.message ?: it.toString() }
-                    exportBusy = false
+                    try {
+                      suspendRunCatching {
+                        val payload = buildMobileLanSyncPayload(appState)
+                        serverInfo = controller.startServer(payload)
+                      }.onFailure { exportError = it.message ?: it.toString() }
+                    } finally {
+                      exportBusy = false
+                    }
                   }
                 },
                 modifier = Modifier.focusRequester(primaryActionFocusRequester),
@@ -251,10 +258,13 @@ fun SyncScreen(
                   exportBusy = true
                   exportError = null
                   scope.launch {
-                    runCatching { controller.stopServer() }
-                      .onFailure { exportError = it.message ?: it.toString() }
-                    serverInfo = runCatching { controller.serverStatus() }.getOrNull()
-                    exportBusy = false
+                    try {
+                      suspendRunCatching { controller.stopServer() }
+                        .onFailure { exportError = it.message ?: it.toString() }
+                      serverInfo = suspendRunCatching { controller.serverStatus() }.getOrNull()
+                    } finally {
+                      exportBusy = false
+                    }
                   }
                 },
                 modifier = Modifier.focusRequester(primaryActionFocusRequester),
@@ -266,7 +276,7 @@ fun SyncScreen(
               selected = false,
               onClick = {
                 exportError = null
-                scope.launch { serverInfo = runCatching { controller.serverStatus() }.getOrNull() }
+                scope.launch { serverInfo = suspendRunCatching { controller.serverStatus() }.getOrNull() }
               },
             )
           }
@@ -299,9 +309,12 @@ fun SyncScreen(
                 discoverBusy = true
                 discoverError = null
                 scope.launch {
-                  runCatching { peers = controller.discoverPeers() }
-                    .onFailure { discoverError = it.message ?: it.toString() }
-                  discoverBusy = false
+                  try {
+                    suspendRunCatching { peers = controller.discoverPeers() }
+                      .onFailure { discoverError = it.message ?: it.toString() }
+                  } finally {
+                    discoverBusy = false
+                  }
                 }
               },
               modifier = Modifier.focusRequester(primaryActionFocusRequester),

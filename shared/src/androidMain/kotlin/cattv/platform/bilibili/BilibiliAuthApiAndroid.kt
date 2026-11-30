@@ -6,6 +6,7 @@ import cattv.repo.BilibiliQrStatus
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
+import io.ktor.client.request.parameter
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import kotlinx.serialization.json.Json
@@ -41,8 +42,8 @@ class BilibiliAuthApiAndroid(
   }
 
   suspend fun pollQrCode(qrcodeKey: String): BilibiliQrPollResult {
-    val url = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=$qrcodeKey"
-    val resp: HttpResponse = client.get(url) {
+    val resp: HttpResponse = client.get("https://passport.bilibili.com/x/passport-login/web/qrcode/poll") {
+      parameter("qrcode_key", qrcodeKey)
       headers { append("User-Agent", "Mozilla/5.0") }
     }
     val text = resp.bodyAsText()

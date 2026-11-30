@@ -42,6 +42,7 @@ import cattv.repo.DouyuQrCode
 import cattv.repo.DouyuQrStatus
 import cattv.repo.CatTvRepository
 import cattv.ui.system.LocalIsTv
+import cattv.util.suspendRunCatching
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -67,12 +68,12 @@ fun DouyuLoginDialog(
   val cookieInputFocusRequester = remember { FocusRequester() }
   var dialogHasFocus by remember { mutableStateOf(false) }
 
-  LaunchedEffect(reloadTrigger, useCookieInput) {
-    if (useCookieInput) return@LaunchedEffect
+  LaunchedEffect(reloadTrigger, useCookieInput, useWebLogin) {
+    if (useCookieInput || useWebLogin) return@LaunchedEffect
     qrCode = null
     expired = false
     statusText = "正在生成斗鱼登录二维码…"
-    runCatching { repo.generateDouyuQrCode() }
+    suspendRunCatching { repo.generateDouyuQrCode() }
       .onSuccess { code ->
         qrCode = code
         statusText = "请使用手机斗鱼 App 扫码登录"
@@ -83,12 +84,12 @@ fun DouyuLoginDialog(
       }
   }
 
-  LaunchedEffect(qrCode?.code, useCookieInput) {
-    if (useCookieInput) return@LaunchedEffect
+  LaunchedEffect(qrCode?.code, useCookieInput, useWebLogin) {
+    if (useCookieInput || useWebLogin) return@LaunchedEffect
     val code = qrCode?.code ?: return@LaunchedEffect
     while (isActive && !expired) {
       delay(2_000L)
-      val poll = runCatching { repo.pollDouyuQrCode(code) }.getOrNull() ?: continue
+      val poll = suspendRunCatching { repo.pollDouyuQrCode(code) }.getOrNull() ?: continue
       when (poll.status) {
         DouyuQrStatus.Waiting -> {
           statusText = "请使用手机斗鱼 App 扫码登录"
@@ -114,7 +115,8 @@ fun DouyuLoginDialog(
     }
   }
 
-  LaunchedEffect(useCookieInput) {
+  LaunchedEffect(useCookieInput, useWebLogin) {
+    if (useWebLogin) return@LaunchedEffect
     dialogHasFocus = false
     val target = if (useCookieInput) cookieInputFocusRequester else closeFocusRequester
     repeat(12) { attempt ->
@@ -136,7 +138,7 @@ fun DouyuLoginDialog(
     var capturedHeader by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(capturedHeader) {
       val header = capturedHeader ?: return@LaunchedEffect
-      repo.mergeDouyuCookie(header)
+      suspendRunCatching { repo.mergeDouyuCookie(header) }
       onLoginSuccess()
       onDismissRequest()
     }
@@ -208,13 +210,15 @@ fun DouyuLoginDialog(
               label = "保存登录",
               selected = true,
               onClick = {
-                val raw = cookieInput.trim()
+                val raw = cookieInput
+                  .replace(Regex("[\\r\\n\\u0000-\\u001F]"), " ")
+                  .trim()
                 if (!raw.contains("=")) {
                   cookieError = "Cookie 格式无效，请粘贴完整请求头 Cookie"
                   return@CategoryPill
                 }
                 scope.launch {
-                  repo.mergeDouyuCookie(raw)
+                  suspendRunCatching { repo.mergeDouyuCookie(raw) }
                   onLoginSuccess()
                   onDismissRequest()
                 }

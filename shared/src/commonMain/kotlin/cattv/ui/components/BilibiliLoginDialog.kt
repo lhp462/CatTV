@@ -40,6 +40,7 @@ import cattv.repo.BilibiliQrCode
 import cattv.repo.BilibiliQrStatus
 import cattv.repo.CatTvRepository
 import cattv.ui.system.LocalIsTv
+import cattv.util.suspendRunCatching
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
@@ -59,11 +60,12 @@ fun BilibiliLoginDialog(
   val closeFocusRequester = remember { FocusRequester() }
   var dialogHasFocus by remember { mutableStateOf(false) }
 
-  LaunchedEffect(reloadTrigger) {
+  LaunchedEffect(reloadTrigger, useWebLogin) {
+    if (useWebLogin) return@LaunchedEffect
     qrCode = null
     expired = false
     statusText = "正在生成登录二维码…"
-    runCatching { repo.generateBilibiliQrCode() }
+    suspendRunCatching { repo.generateBilibiliQrCode() }
       .onSuccess { code ->
         qrCode = code
         statusText = "请使用手机哔哩哔哩 App 扫码登录"
@@ -74,11 +76,12 @@ fun BilibiliLoginDialog(
       }
   }
 
-  LaunchedEffect(qrCode?.qrcodeKey) {
+  LaunchedEffect(qrCode?.qrcodeKey, useWebLogin) {
+    if (useWebLogin) return@LaunchedEffect
     val key = qrCode?.qrcodeKey ?: return@LaunchedEffect
     while (isActive && !expired) {
       delay(2_000L)
-      val poll = runCatching { repo.pollBilibiliQrCode(key) }.getOrNull() ?: continue
+      val poll = suspendRunCatching { repo.pollBilibiliQrCode(key) }.getOrNull() ?: continue
       when (poll.status) {
         BilibiliQrStatus.Waiting -> {
           statusText = "请使用手机哔哩哔哩 App 扫码登录"
@@ -104,7 +107,8 @@ fun BilibiliLoginDialog(
     }
   }
 
-  LaunchedEffect(Unit) {
+  LaunchedEffect(useWebLogin) {
+    if (useWebLogin) return@LaunchedEffect
     repeat(12) { attempt ->
       withFrameNanos { }
       if (dialogHasFocus) return@LaunchedEffect
@@ -119,7 +123,7 @@ fun BilibiliLoginDialog(
     var capturedHeader by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(capturedHeader) {
       val header = capturedHeader ?: return@LaunchedEffect
-      repo.mergeBilibiliCookie(header)
+      suspendRunCatching { repo.mergeBilibiliCookie(header) }
       onLoginSuccess()
       onDismissRequest()
     }

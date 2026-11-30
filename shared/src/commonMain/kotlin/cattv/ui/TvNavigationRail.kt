@@ -236,7 +236,7 @@ fun TvNavigationRail(
           labelAlpha = labelAlpha,
           itemHeight = itemHeight,
           focusRequester = homeRequester,
-          onClick = { if (!switchingLoading) onHomeClick() },
+          onClick = onHomeClick,
         )
 
         Spacer(modifier = Modifier.height(sectionGap))
@@ -266,7 +266,7 @@ fun TvNavigationRail(
             labelAlpha = labelAlpha,
             itemHeight = itemHeight,
             focusRequester = requester,
-            onClick = { if (!switchingLoading) onPlatformClick(platform) },
+            onClick = { onPlatformClick(platform) },
           )
         }
 
