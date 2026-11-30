@@ -51,6 +51,11 @@ fun App(
             Key.DirectionLeft,
             Key.DirectionRight,
             Key.DirectionCenter,
+            Key.Menu,
+            Key.Info,
+            Key.ChannelUp,
+            Key.ChannelDown,
+            Key.MediaPlayPause,
             -> dpadDetected = true
             else -> Unit
           }
@@ -65,6 +70,7 @@ fun App(
         hasTouchscreen = hwCaps.hasTouchscreen,
         hasCamera = hwCaps.hasCamera,
         isLowSpecDevice = hwCaps.isLowSpecDevice,
+        supportsIdleCardLayerCache = hwCaps.supportsIdleCardLayerCache,
         isLargeLandscape = isLargeLandscape,
         dpadDetected = dpadDetected,
         mode = appState.uiFormFactorMode,

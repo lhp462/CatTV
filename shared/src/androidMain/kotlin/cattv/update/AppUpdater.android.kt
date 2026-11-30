@@ -1,5 +1,6 @@
 package cattv.update
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -271,11 +272,17 @@ private class AndroidAppUpdateController(
       ).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
-      val openedSettings = runCatching {
-        appContext.startActivity(settingsIntent)
-        true
-      }.getOrElse {
-        AppLog.w(TAG, "unknown-sources settings unavailable, trying direct install intent", it)
+      val canOpenSettings = settingsIntent.resolveActivity(appContext.packageManager) != null
+      val openedSettings = if (canOpenSettings) {
+        runCatching {
+          appContext.startActivity(settingsIntent)
+          true
+        }.getOrElse {
+          AppLog.w(TAG, "unknown-sources settings unavailable, trying direct install intent", it)
+          false
+        }
+      } else {
+        AppLog.i(TAG, "unknown-sources settings activity missing on this TV ROM; trying direct install intent")
         false
       }
       if (openedSettings) return InstallLaunchResult.PermissionRequested
@@ -287,12 +294,34 @@ private class AndroidAppUpdateController(
         "${appContext.packageName}.fileprovider",
         file,
       )
-      val installIntent = Intent(Intent.ACTION_VIEW).apply {
+      val clip = ClipData.newRawUri("apk", contentUri)
+      val viewIntent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(contentUri, "application/vnd.android.package-archive")
+        clipData = clip
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
-      appContext.startActivity(installIntent)
-      AppLog.i(TAG, "launched system installer for ${file.name}")
+      val launchedView = if (viewIntent.resolveActivity(appContext.packageManager) != null) {
+        runCatching {
+          appContext.startActivity(viewIntent)
+          true
+        }.getOrDefault(false)
+      } else {
+        false
+      }
+      if (!launchedView) {
+        @Suppress("DEPRECATION")
+        val legacyInstallIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+          data = contentUri
+          clipData = clip
+          putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+          putExtra(Intent.EXTRA_RETURN_RESULT, false)
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        appContext.startActivity(legacyInstallIntent)
+        AppLog.i(TAG, "launched fallback ACTION_INSTALL_PACKAGE for ${file.name}")
+      } else {
+        AppLog.i(TAG, "launched system installer for ${file.name}")
+      }
       InstallLaunchResult.Launched
     }.getOrElse { err ->
       AppLog.e(TAG, "failed to launch installer for $apkPath", err)

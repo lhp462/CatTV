@@ -101,18 +101,6 @@ object DeviceMediaCapabilities {
     detected
   }
 
-  val supportsTunneledPlayback: Boolean by lazy {
-    // MStar/MTK Android 9-11 tunneled paths frequently bypass color correction / cause washed-out or overexposed video.
-    if (hasLegacyMstarOmx && Build.VERSION.SDK_INT <= 30) {
-      AppLog.i("CatTV-Codec", "hardware tunneled playback skipped on legacy OMX.MS Android ${Build.VERSION.SDK_INT}")
-      false
-    } else {
-      hasTunneledVideoDecoder("video/avc").also {
-        AppLog.i("CatTV-Codec", "hardware tunneled playback supported=$it")
-      }
-    }
-  }
-
   /**
    * MStar / MediaTek smart TVs (`OMX.MS.*`, MT5879/MT9653/MT9952, etc.) apply aggressive hardware PQ /
    * dynamic backlight / color-range stretching on direct `SurfaceView` video overlays, causing live streams
@@ -138,6 +126,15 @@ object DeviceMediaCapabilities {
   fun isDolbyVisionCodecName(name: String): Boolean {
     val n = name.lowercase()
     return "dolby_vision" in n || "dolby.vision" in n || ".dvhe." in n || ".dvav." in n || ".dvav1." in n
+  }
+
+  fun isSoftwareCodecName(name: String): Boolean {
+    val n = name.lowercase()
+    return n.startsWith("omx.google.") ||
+      n.startsWith("c2.android.") ||
+      n.startsWith("omx.ffmpeg.") ||
+      n.contains(".sw.") ||
+      n.contains("software")
   }
 
   fun buildMediaSummary(context: Context): DeviceMediaSummary {
@@ -202,37 +199,24 @@ object DeviceMediaCapabilities {
   }
 
   private fun findPrimaryHardwareDecoder(mimeType: String): String? {
-    // Prefer non-Dolby-Vision standard hardware decoders (avoid OMX.MS.AVC.DOLBY_VISION.Decoder for normal AVC/AV1).
+    // Prefer non-Dolby-Vision hardware decoders verified to handle at least 1080p30.
     val candidates = decoderInfos.filter { info ->
       isHardwareCodec(info) &&
-        info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
+        info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
+        supportsHdVideo(info, mimeType)
     }
     return candidates.firstOrNull { !isDolbyVisionCodecName(it.name) }?.name
       ?: candidates.firstOrNull()?.name
   }
 
-  private fun hasTunneledVideoDecoder(mimeType: String): Boolean {
-    return runCatching {
-      decoderInfos.any { info ->
-        isHardwareCodec(info) &&
-          !isDolbyVisionCodecName(info.name) &&
-          info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
-          runCatching {
-            info.getCapabilitiesForType(mimeType)
-              .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_TunneledPlayback)
-          }.getOrDefault(false)
-      }
-    }.getOrDefault(false)
+  private fun supportsHdVideo(info: MediaCodecInfo, mimeType: String): Boolean {
+    if (!mimeType.startsWith("video/", ignoreCase = true)) return true
+    val videoCaps = runCatching { info.getCapabilitiesForType(mimeType)?.videoCapabilities }.getOrNull() ?: return true
+    return runCatching { videoCaps.areSizeAndRateSupported(1920, 1080, 30.0) }.getOrDefault(true)
   }
 
   private fun isHardwareCodec(info: MediaCodecInfo): Boolean {
-    val name = info.name.lowercase()
-    val looksSoftware = name.startsWith("omx.google.") ||
-      name.startsWith("c2.android.") ||
-      name.startsWith("omx.ffmpeg.") ||
-      name.contains(".sw.") ||
-      name.contains("software")
-    if (looksSoftware) return false
+    if (isSoftwareCodecName(info.name)) return false
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       info.isHardwareAccelerated
     } else {

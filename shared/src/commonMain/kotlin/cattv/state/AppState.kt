@@ -59,8 +59,7 @@ class AppState(
   var uiFormFactorMode: UiFormFactorMode by mutableStateOf(UiFormFactorMode.Auto)
   var videoSharpenMode: VideoSharpenMode by mutableStateOf(VideoSharpenMode.Off)
   var videoRenderMode: VideoRenderMode by mutableStateOf(VideoRenderMode.Auto)
-  var preferHevc: Boolean by mutableStateOf(true)
-  var tunneledPlayback: Boolean by mutableStateOf(false)
+  var tvOverscanSafeArea: Boolean by mutableStateOf(false)
   var landscapeDanmakuFontScale: Float by mutableStateOf(1.2f)
   var danmakuFontScale: Float by mutableStateOf(1.0f)
   var danmakuOpacity: Float by mutableStateOf(1.0f)
@@ -99,8 +98,7 @@ class AppState(
     uiFormFactorMode = subscriptionStore.loadUiFormFactorMode()
     videoSharpenMode = subscriptionStore.loadVideoSharpenMode()
     videoRenderMode = subscriptionStore.loadVideoRenderMode()
-    preferHevc = subscriptionStore.loadPreferHevc()
-    tunneledPlayback = subscriptionStore.loadTunneledPlayback()
+    tvOverscanSafeArea = subscriptionStore.loadTvOverscanSafeArea()
     followedStreamers.addAll(subscriptionStore.loadFollowedStreamers())
     pinnedFollowedStreamerKeys.addAll(subscriptionStore.loadPinnedFollowedStreamerKeys())
     subscribedPartitions.addAll(subscriptionStore.loadSubscribedPartitions())
@@ -259,16 +257,10 @@ class AppState(
     subscriptionStore.saveVideoRenderMode(mode)
   }
 
-  fun updatePreferHevc(enabled: Boolean) {
-    if (preferHevc == enabled) return
-    preferHevc = enabled
-    subscriptionStore.savePreferHevc(enabled)
-  }
-
-  fun updateTunneledPlayback(enabled: Boolean) {
-    if (tunneledPlayback == enabled) return
-    tunneledPlayback = enabled
-    subscriptionStore.saveTunneledPlayback(enabled)
+  fun updateTvOverscanSafeArea(enabled: Boolean) {
+    if (tvOverscanSafeArea == enabled) return
+    tvOverscanSafeArea = enabled
+    subscriptionStore.saveTvOverscanSafeArea(enabled)
   }
 
   fun toggleTheme() {

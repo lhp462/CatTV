@@ -256,7 +256,13 @@ private fun TvRootLayout(
     )
   }
 
-  Box(modifier = Modifier.fillMaxSize()) {
+  val overscanModifier = if (appState.tvOverscanSafeArea) {
+    Modifier.padding(horizontal = 24.dp, vertical = 16.dp)
+  } else {
+    Modifier
+  }
+
+  Box(modifier = Modifier.fillMaxSize().then(overscanModifier)) {
     // Content is always laid out after the collapsed rail width, so expanding the rail is a pure overlay (no relayout).
     Box(
       modifier = Modifier
@@ -319,7 +325,6 @@ private fun TvRootLayout(
       onSearchClick = appState::openSearch,
       onSyncClick = appState::openSync,
       onSettingsClick = appState::openSettings,
-      onThemeToggle = appState::toggleDayNight,
       hasUpdate = updateSession.hasAvailableUpdate,
       modifier = Modifier.align(Alignment.CenterStart),
     )

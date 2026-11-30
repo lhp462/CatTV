@@ -32,6 +32,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
@@ -92,12 +93,16 @@ private tailrec fun Context.findHostActivity(): Activity? = when (this) {
 }
 
 /**
- * Prevents vendor Dolby Vision decoders (e.g. `OMX.MS.AVC.DOLBY_VISION.Decoder`, `OMX.MS.AV1.DOLBY_VISION.Decoder`,
- * `OMX.MS.DOLBY_VISION.*` on TCL/FFALCON/Hisense/Sony MTK TVs) from being chosen for regular SDR AVC/HEVC/AV1
- * live streams, which otherwise forces Dolby Vision 500-nit tone curves and blows out highlights.
+ * Cross-device MediaCodec selector:
+ * - Normal mode: deprioritizes vendor Dolby Vision decoders (e.g. `OMX.MS.AVC.DOLBY_VISION.Decoder`,
+ *   `OMX.MS.AV1.DOLBY_VISION.Decoder` on TCL/FFALCON/Hisense/Sony MTK TVs) for regular SDR live streams.
+ * - Software-safe mode (`preferSoftwareVideo = true`): prioritizes system software video decoders
+ *   (`c2.android.*` / `OMX.google.*`) to rescue boxes whose vendor OMX decoders produce green/black screens.
  */
 @OptIn(UnstableApi::class)
-private object CatTvMediaCodecSelector : MediaCodecSelector {
+private class CatTvMediaCodecSelector(
+  private val preferSoftwareVideo: Boolean,
+) : MediaCodecSelector {
   override fun getDecoderInfos(
     mimeType: String,
     requiresSecureDecoder: Boolean,
@@ -108,7 +113,20 @@ private object CatTvMediaCodecSelector : MediaCodecSelector {
       requiresSecureDecoder,
       requiresTunnelingDecoder,
     )
-    if (raw.size <= 1 || mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)) {
+    if (raw.size <= 1) return raw
+
+    if (preferSoftwareVideo && mimeType.startsWith("video/", ignoreCase = true)) {
+      val (sw, hw) = raw.partition { DeviceMediaCapabilities.isSoftwareCodecName(it.name) || it.softwareOnly }
+      if (sw.isNotEmpty()) {
+        return ArrayList<MediaCodecInfo>(raw.size).apply {
+          addAll(sw)
+          addAll(hw)
+        }
+      }
+      return raw
+    }
+
+    if (mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)) {
       return raw
     }
     val (nonDovi, dovi) = raw.partition { !DeviceMediaCapabilities.isDolbyVisionCodecName(it.name) }
@@ -458,7 +476,7 @@ actual fun StreamPlayer(
   scaleMode: VideoScaleMode,
   sharpenMode: VideoSharpenMode,
   renderMode: VideoRenderMode,
-  tunneledPlayback: Boolean,
+  forceSoftwareDecode: Boolean,
   reloadNonce: Int,
   codecResetGeneration: Int,
   proactiveRenewIntervalMs: Long,
@@ -476,7 +494,7 @@ actual fun StreamPlayer(
   val isLowSpec = remember(context) { isLowSpecAndroidDevice(context) }
   var measuredAspect by remember { mutableFloatStateOf(16f / 9f) }
   var casFallbackDisabled by remember { mutableStateOf(false) }
-  var tunnelFallbackDisabled by remember { mutableStateOf(false) }
+  var internalSoftwareFallback by remember(url, renderMode) { mutableStateOf(false) }
 
   // Reset GPU fallback flag if user explicitly turns enhancement Off and back On later.
   LaunchedEffect(sharpenMode) {
@@ -484,25 +502,18 @@ actual fun StreamPlayer(
       casFallbackDisabled = false
     }
   }
-  LaunchedEffect(tunneledPlayback) {
-    if (!tunneledPlayback) {
-      tunnelFallbackDisabled = false
-    }
-  }
 
-  val effectiveSharpenMode = if (casFallbackDisabled) VideoSharpenMode.Off else sharpenMode
+  val softwareDecodeActive = renderMode == VideoRenderMode.SoftwareSafe ||
+    forceSoftwareDecode ||
+    internalSoftwareFallback
+  val effectiveSharpenMode = if (casFallbackDisabled || softwareDecodeActive) VideoSharpenMode.Off else sharpenMode
   val sharpenPipelineActive = effectiveSharpenMode != VideoSharpenMode.Off
-  val colorSafeRenderActive = when (renderMode) {
-    VideoRenderMode.ColorSafe -> true
-    VideoRenderMode.SurfaceDirect -> false
-    VideoRenderMode.Auto -> DeviceMediaCapabilities.shouldUseColorSafeByDefault(isLowSpec)
+  val colorSafeRenderActive = when {
+    softwareDecodeActive -> true
+    renderMode == VideoRenderMode.ColorSafe -> true
+    renderMode == VideoRenderMode.SurfaceDirect -> false
+    else -> DeviceMediaCapabilities.shouldUseColorSafeByDefault(isLowSpec)
   }
-  // Hardware Tunneled Playback (FLAG_HW_AV_SYNC) requires SurfaceView and bypasses GL VideoEffects.
-  val tunneledPipelineActive = tunneledPlayback &&
-    !sharpenPipelineActive &&
-    !colorSafeRenderActive &&
-    !tunnelFallbackDisabled &&
-    DeviceMediaCapabilities.supportsTunneledPlayback
 
   // Keep Window in standard SDR/default color mode so HDR-capable TVs never get stuck in boosted wide-gamut/HDR UI state.
   DisposableEffect(context, colorSafeRenderActive) {
@@ -533,7 +544,7 @@ actual fun StreamPlayer(
   val currentUrl by rememberUpdatedState(url)
   val liveModeLatest by rememberUpdatedState(liveMode)
   val sharpenActiveLatest by rememberUpdatedState(sharpenPipelineActive)
-  val tunneledActiveLatest by rememberUpdatedState(tunneledPipelineActive)
+  val softwareDecodeLatest by rememberUpdatedState(softwareDecodeActive)
   val refreshUrlLatest by rememberUpdatedState(refreshStreamUrl)
   val onBufferingUpdated by rememberUpdatedState(onBufferingChanged)
   val onAspectUpdated by rememberUpdatedState(onVideoAspectRatioChanged)
@@ -550,9 +561,9 @@ actual fun StreamPlayer(
     }
   }
 
-  // Only recreate ExoPlayer when codecResetGeneration changes, OR when switching between SurfaceDirect / ColorSafe / GPU enhance / hardware tunnel.
+  // Only recreate ExoPlayer when codecResetGeneration changes, OR when switching between SurfaceDirect / ColorSafe / SoftwareSafe / GPU enhance.
   // Toggling between `去色带` <-> `标准锐化` <-> `FSR超分` updates shader uniforms on the very next frame with zero reconnect!
-  val player = remember(context, codecResetGeneration, sharpenPipelineActive, tunneledPipelineActive, colorSafeRenderActive) {
+  val player = remember(context, codecResetGeneration, sharpenPipelineActive, colorSafeRenderActive, softwareDecodeActive) {
     val targetBufferBytes = if (isLowSpec) 12 * 1024 * 1024 else 28 * 1024 * 1024
     val maxBufferMs = if (isLowSpec) 12_000 else 16_000
 
@@ -574,25 +585,26 @@ actual fun StreamPlayer(
       colorSafeActive = colorSafeRenderActive,
     )
       .setEnableDecoderFallback(true)
-      .setMediaCodecSelector(CatTvMediaCodecSelector)
+      .setMediaCodecSelector(CatTvMediaCodecSelector(preferSoftwareVideo = softwareDecodeActive))
       .apply {
-        if (DeviceMediaCapabilities.shouldForceAsyncCodecQueueing()) {
+        if (!softwareDecodeActive && DeviceMediaCapabilities.shouldForceAsyncCodecQueueing()) {
           forceEnableMediaCodecAsynchronousQueueing()
         }
       }
 
-    val trackSelector = DefaultTrackSelector(context).apply {
-      if (tunneledPipelineActive) {
-        parameters = buildUponParameters()
-          .setTunnelingEnabled(true)
-          .build()
-      }
-    }
+    val trackSelector = DefaultTrackSelector(context)
+    val audioAttributes = AudioAttributes.Builder()
+      .setUsage(C.USAGE_MEDIA)
+      .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+      .build()
 
     ExoPlayer.Builder(context)
       .setRenderersFactory(renderersFactory)
       .setTrackSelector(trackSelector)
       .setLoadControl(loadControl)
+      .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+      .setHandleAudioBecomingNoisy(true)
+      .setWakeMode(C.WAKE_MODE_NETWORK)
       .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
       .build()
       .apply {
@@ -604,8 +616,8 @@ actual fun StreamPlayer(
             AppLog.w("CatTV-Player", "failed to enable GPU enhance, falling back to zero-copy 60fps: ${err.message}")
             casFallbackDisabled = true
           }
-        } else if (tunneledPipelineActive) {
-          AppLog.i("CatTV-Player", "enabled hardware tunneled playback (FLAG_HW_AV_SYNC)")
+        } else if (softwareDecodeActive) {
+          AppLog.i("CatTV-Player", "software video decoder compatibility mode active")
         }
         playWhenReady = true
       }
@@ -616,8 +628,8 @@ actual fun StreamPlayer(
     byteCounter.reset()
     statsHolder.containerDeclaredFps = 0
     statsHolder.stats = StreamPlaybackStats(
-      tunneled = tunneledPipelineActive,
       colorSafeActive = colorSafeRenderActive,
+      softwareDecodeActive = softwareDecodeActive,
     )
     onStatsUpdated(statsHolder.stats)
 
@@ -651,8 +663,8 @@ actual fun StreamPlayer(
             // 4.8s live target offset gives 20-25Mbps 60fps HLS streams (e.g. Douyin esports) a full 1.5-segment cushion
             // so playback stays locked at steady 1.00x without dipping below 1s before the next 3s segment arrives.
             .setTargetOffsetMs(if (liveMode) 4_800 else 0)
-            .setMinPlaybackSpeed(if (liveMode && !tunneledPipelineActive) 0.97f else 1.0f)
-            .setMaxPlaybackSpeed(if (liveMode && !tunneledPipelineActive) 1.04f else 1.0f)
+            .setMinPlaybackSpeed(if (liveMode) 0.97f else 1.0f)
+            .setMaxPlaybackSpeed(if (liveMode) 1.04f else 1.0f)
             .build(),
         )
         .build()
@@ -684,9 +696,9 @@ actual fun StreamPlayer(
   // (HLS streams already use ExoPlayer's LiveConfiguration DefaultLivePlaybackSpeedControl; avoiding double control prevents oscillation!)
   // Keeps speed strictly 1.00x during healthy 1.8s-4.5s buffer (locking 1:1 60fps cadence),
   // gently slows to 0.97x when buffer < 1.2s to prevent rebuffer stalls, and speeds to 1.04x when buffer > 4.8s to eliminate latency drift.
-  LaunchedEffect(player, url, liveMode, tunneledPipelineActive, reloadNonce) {
+  LaunchedEffect(player, url, liveMode, reloadNonce) {
     val isHls = isHlsManifestUrl(url)
-    if (!liveMode || tunneledPipelineActive || isHls) {
+    if (!liveMode || isHls) {
       runCatching {
         if (player.playbackParameters.speed != 1.0f) {
           player.playbackParameters = PlaybackParameters(1.0f)
@@ -848,7 +860,7 @@ actual fun StreamPlayer(
             val droppedDelta = if (lastDroppedFrames >= 0 && droppedFrames >= 0) (droppedFrames - lastDroppedFrames).coerceAtLeast(0) else 0
             AppLog.i(
               "CatTV-Player",
-              "telemetry ${nextStats.width}x${nextStats.height} fps=${nextStats.fps} kbps=${nextStats.bitrateKbps} codec=${nextStats.codec} renderedTotal=$renderedFrames(+${renderedDelta}) droppedTotal=$droppedFrames(+${droppedDelta}) bufMs=${player.totalBufferedDuration} sharpen=$effectiveSharpenMode tunneled=$tunneledActiveLatest",
+              "telemetry ${nextStats.width}x${nextStats.height} fps=${nextStats.fps} kbps=${nextStats.bitrateKbps} codec=${nextStats.codec} renderedTotal=$renderedFrames(+${renderedDelta}) droppedTotal=$droppedFrames(+${droppedDelta}) bufMs=${player.totalBufferedDuration} sharpen=$effectiveSharpenMode swDecode=$softwareDecodeLatest",
             )
           }
           lastDroppedFrames = droppedFrames
@@ -926,14 +938,23 @@ actual fun StreamPlayer(
           return
         }
 
-        // 2. If Hardware Tunneled Playback triggers a decoder/audio-sync error on a stream, auto-disable tunneling cleanly.
-        val isNetworkError = error.errorCode in 2000..2999
-        if (tunneledActiveLatest && !isNetworkError) {
-          AppLog.w("CatTV-Player", "disabling hardware tunneled playback after ${error.errorCodeName}; falling back to standard zero-copy")
-          tunnelFallbackDisabled = true
+        // 2. If hardware MediaCodec fails on an incompatible TV/box decoder (4xxx), automatically fall back to system software video decoding.
+        val isDecoderError = error.errorCode in 4000..4999
+        if (isDecoderError && !softwareDecodeLatest) {
+          AppLog.w("CatTV-Player", "hardware decoder error (${error.errorCodeName}); falling back to software video decoder")
+          internalSoftwareFallback = true
           return
         }
 
+        // 3. Recover cleanly from HDMI ARC/eARC AudioTrack initialization/write failures (5xxx).
+        val isAudioTrackError = error.errorCode in 5000..5999
+        if (isAudioTrackError && liveModeLatest) {
+          AppLog.w("CatTV-Player", "audio track error (${error.errorCodeName}); requesting clean codec/audio reset")
+          onStallUpdated("audio_track_error")
+          return
+        }
+
+        val isNetworkError = error.errorCode in 2000..2999
         if (isNetworkError) {
           CdnHealthTracker.recordFailure(activeUrl, isStallTimeout = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT)
         }
@@ -973,8 +994,8 @@ actual fun StreamPlayer(
             height = vFormat.height.coerceAtLeast(0),
             fps = if (fpsInt > 0) fpsInt else statsHolder.stats.fps,
             codec = formatCodecShortName(vFormat.sampleMimeType, vFormat.codecs),
-            tunneled = tunneledActiveLatest,
             colorSafeActive = colorSafeRenderActive,
+            softwareDecodeActive = softwareDecodeLatest,
           )
           statsHolder.stats = updated
           onStatsUpdated(updated)
@@ -1004,7 +1025,7 @@ actual fun StreamPlayer(
         onBufferingUpdated(false)
         AppLog.i(
           "CatTV-Player",
-          "rendered first frame url=$currentUrl sharpen=$effectiveSharpenMode tunneled=$tunneledActiveLatest render=${if (colorSafeRenderActive) "TextureView(ColorSafe)" else "SurfaceView(Direct)"}",
+          "rendered first frame url=$currentUrl sharpen=$effectiveSharpenMode swDecode=$softwareDecodeLatest render=${if (colorSafeRenderActive) "TextureView(ColorSafe)" else "SurfaceView(Direct)"}",
         )
       }
     }

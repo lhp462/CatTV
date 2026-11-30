@@ -18,6 +18,7 @@ data class DeviceProfile(
   val hasTouchscreen: Boolean = true,
   val hasCamera: Boolean = true,
   val isLowSpecDevice: Boolean = false,
+  val supportsIdleCardLayerCache: Boolean = true,
   val isLargeLandscape: Boolean = false,
   val dpadDetected: Boolean = false,
   val mode: UiFormFactorMode = UiFormFactorMode.Auto,
@@ -44,6 +45,7 @@ data class HardwareDeviceCapabilities(
   val hasTouchscreen: Boolean,
   val hasCamera: Boolean,
   val isLowSpecDevice: Boolean = false,
+  val supportsIdleCardLayerCache: Boolean = true,
 )
 
 @Immutable

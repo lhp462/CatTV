@@ -51,7 +51,6 @@ import cattv.ui.components.QrCodeImage
 import cattv.ui.components.ScreenHeader
 import cattv.ui.components.tvFocusRing
 import cattv.ui.system.LocalDeviceProfile
-import cattv.ui.system.UiFormFactorMode
 import cattv.ui.system.rememberQrCodeScanLauncher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -122,12 +121,6 @@ fun SyncScreen(
     runCatching { primaryActionFocusRequester.requestFocus() }
   }
 
-  val modeLabel = when (appState.uiFormFactorMode) {
-    UiFormFactorMode.Auto -> "界面模式：自动识别 (${if (isTv) "TV大屏" else "触控"})"
-    UiFormFactorMode.Tv -> "界面模式：强制 TV 大屏"
-    UiFormFactorMode.Mobile -> "界面模式：强制手机触控"
-  }
-
   Column(
     modifier = modifier
       .fillMaxSize()
@@ -147,26 +140,18 @@ fun SyncScreen(
     }
     Row(
       modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        CategoryPill(
-          label = "从其他设备导入",
-          selected = tabIndex == 1,
-          onClick = { tabIndex = 1 },
-        )
-        CategoryPill(
-          label = "导出共享本机数据",
-          selected = tabIndex == 0,
-          onClick = { tabIndex = 0 },
-        )
-      }
-
       CategoryPill(
-        label = modeLabel,
-        selected = false,
-        onClick = { appState.cycleUiFormFactorMode() },
+        label = "从其他设备导入",
+        selected = tabIndex == 1,
+        onClick = { tabIndex = 1 },
+      )
+      CategoryPill(
+        label = "导出共享本机数据",
+        selected = tabIndex == 0,
+        onClick = { tabIndex = 0 },
       )
     }
 

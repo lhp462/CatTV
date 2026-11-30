@@ -3,6 +3,7 @@ package cattv.sync
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
@@ -21,6 +22,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import io.ktor.serialization.kotlinx.json.json
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.Collections
@@ -32,13 +34,36 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 private const val NSD_SERVICE_TYPE = "_cattv-lan-sync._tcp."
+
+private fun acquireMulticastLock(appContext: Context, tag: String): WifiManager.MulticastLock? {
+  return runCatching {
+    val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return@runCatching null
+    wm.createMulticastLock(tag).apply {
+      setReferenceCounted(false)
+      acquire()
+    }
+  }.getOrNull()
+}
+
+private fun releaseMulticastLock(lock: WifiManager.MulticastLock?) {
+  if (lock == null) return
+  runCatching { if (lock.isHeld) lock.release() }
+}
+
+private fun formatUrlHost(addr: InetAddress): String? {
+  val raw = addr.hostAddress?.substringBefore('%')?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+  return if (addr is Inet6Address || ':' in raw) "[$raw]" else raw
+}
 
 private val serverJson = Json {
   ignoreUnknownKeys = true
@@ -53,6 +78,7 @@ private data class RunningServer(
   val hosts: List<String>,
   val nsdManager: NsdManager,
   val registrationListener: NsdManager.RegistrationListener?,
+  val multicastLock: WifiManager.MulticastLock?,
 )
 
 private object AndroidLanSyncRuntime {
@@ -72,6 +98,7 @@ private object AndroidLanSyncRuntime {
         startEngine(payload = payload, token = token, port = fallback) to fallback
       }
 
+    val multicastLock = acquireMulticastLock(appContext, "CatTV-mDNS-Server")
     val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
     val registrationListener = registerMdns(nsdManager = nsdManager, port = port, token = token)
 
@@ -84,6 +111,7 @@ private object AndroidLanSyncRuntime {
         hosts = hosts,
         nsdManager = nsdManager,
         registrationListener = registrationListener,
+        multicastLock = multicastLock,
       )
     }
 
@@ -99,6 +127,7 @@ private object AndroidLanSyncRuntime {
         }
       }
     }
+    releaseMulticastLock(previous.multicastLock)
     runCatching { previous.engine.stop(250, 750) }
   }
 
@@ -219,6 +248,13 @@ private object AndroidLanSyncRuntime {
 
     val ifaces = runCatching { Collections.list(NetworkInterface.getNetworkInterfaces()) }.getOrElse { emptyList() }
     for (iface in ifaces) {
+      val name = iface.name?.lowercase(Locale.ROOT).orEmpty()
+      val active = runCatching { iface.isUp && !iface.isLoopback && !iface.isVirtual }.getOrDefault(false)
+      if (!active) continue
+      // Skip VPN, cellular, and dummy interfaces so QR codes advertise the real LAN IP.
+      if (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("rmnet") || name.startsWith("dummy")) {
+        continue
+      }
       val addrs = runCatching { Collections.list(iface.inetAddresses) }.getOrElse { emptyList() }
       for (addr in addrs) {
         if (addr is Inet4Address && !addr.isLoopbackAddress) {
@@ -245,8 +281,10 @@ private object AndroidLanSyncRuntime {
       if (b0 == 169 && b1 == 254) return true
       return false
     }
-    // IPv6: allow unique-local and link-local.
-    return addr.isLinkLocalAddress || addr.isSiteLocalAddress
+    // IPv6: allow link-local, site-local, and ULA (fc00::/7).
+    val bytes = addr.address
+    val isUla = bytes.size == 16 && ((bytes[0].toInt() and 0xFE) == 0xFC)
+    return addr.isLinkLocalAddress || addr.isSiteLocalAddress || isUla
   }
 }
 
@@ -256,7 +294,12 @@ private class AndroidLanSyncController(
   override suspend fun discoverPeers(timeoutMs: Long): List<LanSyncDiscoveredPeer> {
     return withContext(Dispatchers.Main) {
       val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
-      discoverPeersInternal(nsdManager = nsdManager, timeoutMs = timeoutMs)
+      val multicastLock = acquireMulticastLock(appContext, "CatTV-mDNS-Discover")
+      try {
+        discoverPeersInternal(nsdManager = nsdManager, timeoutMs = timeoutMs)
+      } finally {
+        releaseMulticastLock(multicastLock)
+      }
     }
   }
 
@@ -271,30 +314,39 @@ private class AndroidLanSyncController(
   override suspend fun serverStatus(): LanSyncServerInfo? = AndroidLanSyncRuntime.status()
 }
 
+private suspend fun resolveNsdServiceOnce(
+  nsdManager: NsdManager,
+  serviceInfo: NsdServiceInfo,
+): NsdServiceInfo? {
+  return withTimeoutOrNull(1_500L) {
+    suspendCancellableCoroutine { cont ->
+      val listener = object : NsdManager.ResolveListener {
+        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+          if (cont.isActive) cont.resume(null)
+        }
+
+        override fun onServiceResolved(info: NsdServiceInfo) {
+          if (cont.isActive) cont.resume(info)
+        }
+      }
+      @Suppress("DEPRECATION")
+      runCatching { nsdManager.resolveService(serviceInfo, listener) }
+        .onFailure { if (cont.isActive) cont.resume(null) }
+    }
+  }
+}
+
 private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Long): List<LanSyncDiscoveredPeer> {
   return suspendCancellableCoroutine { cont ->
     val found = ConcurrentHashMap<String, LanSyncDiscoveredPeer>()
+    val seenNames = ConcurrentHashMap.newKeySet<String>()
+    val resolveMutex = Mutex()
     val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
-
-    val resolveListener = object : NsdManager.ResolveListener {
-      override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
-
-      override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-        val host = serviceInfo.host?.hostAddress ?: return
-        val port = serviceInfo.port
-        val name = serviceInfo.serviceName ?: host
-        val kind = serviceInfo.attributes["kind"]?.toString(Charsets.UTF_8)
-        val path = serviceInfo.attributes["path"]?.toString(Charsets.UTF_8)
-        if (kind != LAN_SYNC_KIND || path != LAN_SYNC_HTTP_PATH) return
-        val token = serviceInfo.attributes["token"]?.toString(Charsets.UTF_8)
-        val baseUrl = "http://$host:$port"
-        found[name] = LanSyncDiscoveredPeer(name = name, host = host, port = port, token = token, baseUrl = baseUrl)
-      }
-    }
 
     val discoveryListener = object : NsdManager.DiscoveryListener {
       override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
         runCatching { nsdManager.stopServiceDiscovery(this) }
+        scope.cancel()
         if (cont.isActive) cont.resumeWithException(IllegalStateException("mDNS discover failed: $errorCode"))
       }
 
@@ -308,7 +360,26 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
 
       override fun onServiceFound(serviceInfo: NsdServiceInfo) {
         if (serviceInfo.serviceType != NSD_SERVICE_TYPE) return
-        runCatching { nsdManager.resolveService(serviceInfo, resolveListener) }
+        val key = serviceInfo.serviceName ?: return
+        if (!seenNames.add(key)) return
+        // Android NsdManager.resolveService throws FAILURE_ALREADY_ACTIVE when invoked concurrently
+        // or with a shared listener; serialize resolutions and create a fresh listener per peer.
+        scope.launch {
+          val resolved = resolveMutex.withLock {
+            resolveNsdServiceOnce(nsdManager, serviceInfo)
+          } ?: return@launch
+          val addr = resolved.host ?: return@launch
+          val rawHost = addr.hostAddress?.substringBefore('%') ?: return@launch
+          val urlHost = formatUrlHost(addr) ?: return@launch
+          val port = resolved.port
+          val name = resolved.serviceName ?: rawHost
+          val kind = resolved.attributes["kind"]?.toString(Charsets.UTF_8)
+          val path = resolved.attributes["path"]?.toString(Charsets.UTF_8)
+          if (kind != LAN_SYNC_KIND || path != LAN_SYNC_HTTP_PATH) return@launch
+          val token = resolved.attributes["token"]?.toString(Charsets.UTF_8)
+          val baseUrl = "http://$urlHost:$port"
+          found[name] = LanSyncDiscoveredPeer(name = name, host = rawHost, port = port, token = token, baseUrl = baseUrl)
+        }
       }
 
       override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
@@ -316,6 +387,7 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
 
     runCatching { nsdManager.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener) }
       .onFailure {
+        scope.cancel()
         cont.resumeWithException(it)
         return@suspendCancellableCoroutine
       }
@@ -332,6 +404,7 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
       runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
       val peers = found.values.toList().sortedBy { it.name }
       if (cont.isActive) cont.resume(peers)
+      scope.cancel()
     }
   }
 }

@@ -56,11 +56,8 @@ interface SubscriptionStore {
   fun loadVideoRenderMode(): VideoRenderMode = VideoRenderMode.Auto
   fun saveVideoRenderMode(value: VideoRenderMode) {}
 
-  fun loadPreferHevc(): Boolean = true
-  fun savePreferHevc(value: Boolean) {}
-
-  fun loadTunneledPlayback(): Boolean = false
-  fun saveTunneledPlayback(value: Boolean) {}
+  fun loadTvOverscanSafeArea(): Boolean = false
+  fun saveTvOverscanSafeArea(value: Boolean) {}
 }
 
 object InMemorySubscriptionStore : SubscriptionStore {
@@ -78,8 +75,7 @@ object InMemorySubscriptionStore : SubscriptionStore {
   private var searchHistory: List<String> = emptyList()
   private var videoSharpenMode: VideoSharpenMode = VideoSharpenMode.Off
   private var videoRenderMode: VideoRenderMode = VideoRenderMode.Auto
-  private var preferHevc: Boolean = true
-  private var tunneledPlayback: Boolean = false
+  private var tvOverscanSafeArea: Boolean = false
 
   override fun loadThemeMode(): ThemeMode = themeMode
 
@@ -165,15 +161,9 @@ object InMemorySubscriptionStore : SubscriptionStore {
     videoRenderMode = value
   }
 
-  override fun loadPreferHevc(): Boolean = preferHevc
+  override fun loadTvOverscanSafeArea(): Boolean = tvOverscanSafeArea
 
-  override fun savePreferHevc(value: Boolean) {
-    preferHevc = value
-  }
-
-  override fun loadTunneledPlayback(): Boolean = tunneledPlayback
-
-  override fun saveTunneledPlayback(value: Boolean) {
-    tunneledPlayback = value
+  override fun saveTvOverscanSafeArea(value: Boolean) {
+    tvOverscanSafeArea = value
   }
 }

@@ -8,6 +8,7 @@ import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.AudioManager
+import android.os.Build
 import android.provider.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -110,6 +111,8 @@ actual fun rememberHardwareDeviceCapabilities(): HardwareDeviceCapabilities {
       hasTouchscreen = hasTouch,
       hasCamera = hasCamera,
       isLowSpecDevice = isLowSpec,
+      // Android 8.0-8.1 (API 26-27) GPU drivers frequently misbehave when combining Offscreen layer caching with card artwork.
+      supportsIdleCardLayerCache = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P,
     )
   }
 }

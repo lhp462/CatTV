@@ -151,10 +151,7 @@ fun TvPlayerOsd(
   onSelectSharpenMode: (VideoSharpenMode) -> Unit,
   renderMode: VideoRenderMode = VideoRenderMode.Auto,
   onSelectRenderMode: (VideoRenderMode) -> Unit = {},
-  preferHevc: Boolean,
-  onTogglePreferHevc: () -> Unit,
-  tunneledPlayback: Boolean = false,
-  onToggleTunneledPlayback: () -> Unit = {},
+  overscanSafeArea: Boolean = false,
   restoreDockSection: TvOsdSection = TvOsdSection.None,
   restoreDockSectionSignal: Int = 0,
   qualityLimitHint: String? = null,
@@ -301,7 +298,11 @@ fun TvPlayerOsd(
     requester?.let { runCatching { it.requestFocus() } }
   }
 
-  Box(modifier = modifier.fillMaxSize()) {
+  Box(
+    modifier = modifier
+      .fillMaxSize()
+      .then(if (overscanSafeArea) Modifier.padding(horizontal = 24.dp, vertical = 16.dp) else Modifier),
+  ) {
     // ==================== 1. Sleek Top Info Banner ====================
     AnimatedVisibility(
       visible = topBannerVisible,
@@ -421,20 +422,19 @@ fun TvPlayerOsd(
                 textColor = Color(0xFF5EEAD4),
               )
             }
-            if (playbackStats.colorSafeActive) {
+            if (playbackStats.softwareDecodeActive) {
+              TvTelemetryChip(
+                text = "兼容软解",
+                containerColor = Color(0xCC2A1E0A),
+                borderColor = Color(0xFFF59E0B).copy(alpha = 0.55f),
+                textColor = Color(0xFFFDE68A),
+              )
+            } else if (playbackStats.colorSafeActive) {
               TvTelemetryChip(
                 text = "色彩防过曝",
                 containerColor = Color(0xCC1E2914),
                 borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.50f),
                 textColor = MaterialTheme.colorScheme.primary,
-              )
-            }
-            if (playbackStats.tunneled) {
-              TvTelemetryChip(
-                text = "硬件隧道",
-                containerColor = Color(0xCC10253F),
-                borderColor = Color(0xFF38BDF8).copy(alpha = 0.55f),
-                textColor = Color(0xFF7DD3FC),
               )
             }
             if (playbackStats.summaryLabel.isNotBlank()) {
@@ -707,97 +707,71 @@ fun TvPlayerOsd(
                   Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                   ) {
                     Text(
                       "画质增强",
                       style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                       color = Color.White.copy(alpha = 0.78f),
-                      modifier = Modifier.width(86.dp),
+                      modifier = Modifier.width(74.dp),
                     )
-                    modes.forEachIndexed { idx, mode ->
-                      CategoryPill(
-                        label = mode.label,
-                        selected = mode == sharpenMode,
-                        onClick = { onSelectSharpenMode(mode) },
-                        modifier = if (idx == targetIdx) Modifier.focusRequester(selectedSubOptionFocusRequester) else Modifier,
-                      )
+                    LazyRow(
+                      horizontalArrangement = Arrangement.spacedBy(10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      modifier = Modifier.weight(1f),
+                    ) {
+                      itemsIndexed(modes, key = { _, m -> "sharpen_${m.name}" }) { idx, mode ->
+                        CategoryPill(
+                          label = mode.label,
+                          selected = mode == sharpenMode,
+                          onClick = { onSelectSharpenMode(mode) },
+                          modifier = if (idx == targetIdx) Modifier.focusRequester(selectedSubOptionFocusRequester) else Modifier,
+                        )
+                      }
+                      item(key = "sharpen_hint") {
+                        Text(
+                          text = if (sharpenMode == VideoSharpenMode.Off) "原画 60fps 优先" else "GPU 单Pass 增强",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = Color.White.copy(alpha = 0.50f),
+                        )
+                      }
                     }
-                    Text(
-                      text = if (sharpenMode == VideoSharpenMode.Off) "零拷贝 60fps 优先" else "单Pass 60fps 保障",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = Color.White.copy(alpha = 0.50f),
-                    )
                   }
                   Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                   ) {
                     Text(
-                      "高清编码",
+                      "播放兼容",
                       style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                       color = Color.White.copy(alpha = 0.78f),
-                      modifier = Modifier.width(86.dp),
+                      modifier = Modifier.width(74.dp),
                     )
-                    CategoryPill(
-                      label = "HEVC / AV1 优先",
-                      selected = preferHevc,
-                      onClick = { if (!preferHevc) onTogglePreferHevc() },
-                    )
-                    CategoryPill(
-                      label = "AVC (H.264) 兼容",
-                      selected = !preferHevc,
-                      onClick = { if (preferHevc) onTogglePreferHevc() },
-                    )
-                  }
-                  Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                  ) {
-                    Text(
-                      "色彩渲染",
-                      style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                      color = Color.White.copy(alpha = 0.78f),
-                      modifier = Modifier.width(86.dp),
-                    )
-                    VideoRenderMode.entries.forEach { mode ->
-                      CategoryPill(
-                        label = mode.label,
-                        selected = renderMode == mode,
-                        onClick = { onSelectRenderMode(mode) },
-                      )
+                    val activeRenderHint = when {
+                      playbackStats.softwareDecodeActive -> "当前: 兼容软解"
+                      playbackStats.colorSafeActive -> "当前: GPU sRGB"
+                      else -> "当前: 硬解直出"
                     }
-                    Text(
-                      text = if (playbackStats.colorSafeActive) "当前: GPU sRGB 防过曝" else "当前: SurfaceView 直出",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = Color.White.copy(alpha = 0.50f),
-                    )
-                  }
-                  Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                  ) {
-                    Text(
-                      "播放管线",
-                      style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                      color = Color.White.copy(alpha = 0.78f),
-                      modifier = Modifier.width(86.dp),
-                    )
-                    CategoryPill(
-                      label = "标准零拷贝 (推荐)",
-                      selected = !tunneledPlayback,
-                      onClick = { if (tunneledPlayback) onToggleTunneledPlayback() },
-                    )
-                    CategoryPill(
-                      label = "硬件隧道 (低抖动)",
-                      selected = tunneledPlayback,
-                      onClick = { if (!tunneledPlayback) onToggleTunneledPlayback() },
-                    )
-                    if (tunneledPlayback && (sharpenMode != VideoSharpenMode.Off || playbackStats.colorSafeActive)) {
-                      Text(
-                        text = if (playbackStats.colorSafeActive) "色彩防过曝模式下自动停用硬件隧道" else "开启画质增强时自动回退标准模式",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFFFDE68A).copy(alpha = 0.85f),
-                      )
+                    LazyRow(
+                      horizontalArrangement = Arrangement.spacedBy(10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      modifier = Modifier.weight(1f),
+                    ) {
+                      itemsIndexed(VideoRenderMode.entries, key = { _, m -> "render_${m.name}" }) { _, mode ->
+                        CategoryPill(
+                          label = mode.label,
+                          selected = renderMode == mode,
+                          onClick = { onSelectRenderMode(mode) },
+                        )
+                      }
+                      item(key = "render_hint") {
+                        Text(
+                          text = activeRenderHint,
+                          style = MaterialTheme.typography.labelSmall,
+                          color = Color.White.copy(alpha = 0.50f),
+                        )
+                      }
                     }
                   }
                 }
@@ -957,8 +931,8 @@ fun TvPlayerOsd(
             item(key = "dock_enhance") {
               TvDockActionButton(
                 icon = Icons.Default.AutoAwesome,
-                label = if (sharpenMode == VideoSharpenMode.Off) "画质·原画" else "增强·${sharpenMode.label}",
-                selected = expandedSection == TvOsdSection.Enhance || sharpenMode != VideoSharpenMode.Off || tunneledPlayback,
+                label = if (sharpenMode == VideoSharpenMode.Off) "画面·兼容" else "增强·${sharpenMode.label}",
+                selected = expandedSection == TvOsdSection.Enhance || sharpenMode != VideoSharpenMode.Off || renderMode != VideoRenderMode.Auto,
                 onClick = {
                   onExpandedSectionChange(
                     if (expandedSection == TvOsdSection.Enhance) TvOsdSection.None else TvOsdSection.Enhance,

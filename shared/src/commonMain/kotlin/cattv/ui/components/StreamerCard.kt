@@ -92,7 +92,12 @@ internal fun Modifier.tvMenuKeySupport(
     }
     .onPreviewKeyEvent { event ->
       when (event.key) {
-        Key.Menu -> {
+        Key.Menu,
+        Key.Info,
+        Key.Guide,
+        Key.Settings,
+        Key.Bookmark,
+        -> {
           if (event.type == KeyEventType.KeyDown) {
             holdJob?.cancel()
             holdJob = null

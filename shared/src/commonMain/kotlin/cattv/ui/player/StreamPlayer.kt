@@ -25,9 +25,10 @@ enum class VideoRenderMode(
   val label: String,
   val shortDesc: String,
 ) {
-  Auto("智能适配", "自动匹配芯片：MStar/MTK 电视防过曝，盒端硬件直出"),
+  Auto("智能适配", "自动匹配芯片：MStar/MTK 电视防过曝，盒端硬件直出，故障自动回退软解"),
   ColorSafe("色彩防过曝", "GPU 标准 sRGB 合成，解决 TCL/雷鸟/海信/小米等过曝发白"),
-  SurfaceDirect("硬件直出", "SurfaceView 零拷贝直通，低端盒子 60fps 最省资源"),
+  SurfaceDirect("硬件直出", "SurfaceView 零拷贝直通，低配盒子 60fps 最省资源"),
+  SoftwareSafe("兼容软解", "系统软解 + H.264 兼容流，解决绿屏、花屏或硬解黑屏"),
 }
 
 @Immutable
@@ -37,8 +38,8 @@ data class StreamPlaybackStats(
   val fps: Int = 0,
   val codec: String = "",
   val bitrateKbps: Int = 0,
-  val tunneled: Boolean = false,
   val colorSafeActive: Boolean = false,
+  val softwareDecodeActive: Boolean = false,
 ) {
   val bitrateLabel: String
     get() = when {
@@ -56,6 +57,7 @@ data class StreamPlaybackStats(
       if (fps >= 20) add("${fps}fps")
       if (bitrateLabel.isNotBlank()) add(bitrateLabel)
       if (codec.isNotBlank()) add(codec)
+      if (softwareDecodeActive) add("软解")
     }.joinToString(" · ")
 }
 
@@ -67,7 +69,7 @@ expect fun StreamPlayer(
   scaleMode: VideoScaleMode = VideoScaleMode.Fit,
   sharpenMode: VideoSharpenMode = VideoSharpenMode.Off,
   renderMode: VideoRenderMode = VideoRenderMode.Auto,
-  tunneledPlayback: Boolean = false,
+  forceSoftwareDecode: Boolean = false,
   reloadNonce: Int = 0,
   codecResetGeneration: Int = 0,
   proactiveRenewIntervalMs: Long = 0L,

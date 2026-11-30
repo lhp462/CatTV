@@ -149,15 +149,9 @@ class SubscriptionStoreAndroid(
     prefs.edit().putString("video_render_mode", value.name).apply()
   }
 
-  override fun loadPreferHevc(): Boolean = prefs.getBoolean("prefer_hevc", true)
+  override fun loadTvOverscanSafeArea(): Boolean = prefs.getBoolean("tv_overscan_safe_area", false)
 
-  override fun savePreferHevc(value: Boolean) {
-    prefs.edit().putBoolean("prefer_hevc", value).apply()
-  }
-
-  override fun loadTunneledPlayback(): Boolean = prefs.getBoolean("tunneled_playback", false)
-
-  override fun saveTunneledPlayback(value: Boolean) {
-    prefs.edit().putBoolean("tunneled_playback", value).apply()
+  override fun saveTvOverscanSafeArea(value: Boolean) {
+    prefs.edit().putBoolean("tv_overscan_safe_area", value).apply()
   }
 }

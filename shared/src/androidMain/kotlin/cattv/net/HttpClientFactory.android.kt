@@ -12,12 +12,33 @@ import io.ktor.client.plugins.logging.Logging
 import io.ktor.http.HttpHeaders
 import io.ktor.http.headers
 import io.ktor.serialization.kotlinx.json.json
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.OkHttpClient
+
+/**
+ * Prefers IPv4 (`A`) records ahead of IPv6 (`AAAA`) while retaining IPv6 as fallback.
+ * Eliminates 5-10s connection stalls on Chinese dual-stack home routers with broken/throttled IPv6
+ * routes (the classic SmartTube TV network compatibility fix) without breaking IPv6-only networks.
+ */
+private object PreferIpv4Dns : Dns {
+  override fun lookup(hostname: String): List<InetAddress> {
+    val all = Dns.SYSTEM.lookup(hostname)
+    if (all.size <= 1) return all
+    val (ipv4, ipv6) = all.partition { it is Inet4Address }
+    if (ipv4.isEmpty() || ipv6.isEmpty()) return all
+    return ArrayList<InetAddress>(all.size).apply {
+      addAll(ipv4)
+      addAll(ipv6)
+    }
+  }
+}
 
 /**
  * Process-wide shared OkHttp connection pool & thread dispatcher.
@@ -31,6 +52,7 @@ internal object SharedOkHttp {
       maxRequestsPerHost = 12
     }
     OkHttpClient.Builder()
+      .dns(PreferIpv4Dns)
       .dispatcher(dispatcher)
       .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
       .retryOnConnectionFailure(true)

@@ -25,7 +25,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
@@ -50,7 +49,6 @@ import cattv.theme.catTv
 import cattv.ui.components.CategoryPill
 import cattv.ui.components.ScreenHeader
 import cattv.ui.player.VideoRenderMode
-import cattv.ui.player.VideoSharpenMode
 import cattv.ui.system.LocalIsTv
 import cattv.ui.system.UiFormFactorMode
 import cattv.ui.system.rememberDeviceMediaSummary
@@ -111,11 +109,11 @@ fun SettingsScreen(
     )
 
     SettingsSectionCard(
-      title = "外观与界面",
-      icon = Icons.Default.Palette,
+      title = "显示与播放",
+      icon = Icons.Default.Tune,
     ) {
       SettingOptionRow(
-        title = "主题模式",
+        title = "主题外观",
         subtitle = "默认深色更适合客厅大屏观看",
       ) {
         FlowRow(
@@ -141,39 +139,8 @@ fun SettingsScreen(
       }
 
       SettingOptionRow(
-        title = "界面布局",
-        subtitle = "自动根据设备形态切换 TV 大屏或触控界面",
-      ) {
-        FlowRow(
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          CategoryPill(
-            label = "自动识别",
-            selected = appState.uiFormFactorMode == UiFormFactorMode.Auto,
-            onClick = { appState.updateUiFormFactorMode(UiFormFactorMode.Auto) },
-          )
-          CategoryPill(
-            label = "强制 TV 大屏",
-            selected = appState.uiFormFactorMode == UiFormFactorMode.Tv,
-            onClick = { appState.updateUiFormFactorMode(UiFormFactorMode.Tv) },
-          )
-          CategoryPill(
-            label = "强制手机触控",
-            selected = appState.uiFormFactorMode == UiFormFactorMode.Mobile,
-            onClick = { appState.updateUiFormFactorMode(UiFormFactorMode.Mobile) },
-          )
-        }
-      }
-    }
-
-    SettingsSectionCard(
-      title = "播放偏好",
-      icon = Icons.Default.Tune,
-    ) {
-      SettingOptionRow(
-        title = "色彩与渲染模式",
-        subtitle = "${appState.videoRenderMode.shortDesc}（当前设备：${mediaSummary.autoRenderStrategyLabel}）",
+        title = "播放兼容",
+        subtitle = "${appState.videoRenderMode.shortDesc}（本机默认：${mediaSummary.autoRenderStrategyLabel}）",
       ) {
         FlowRow(
           horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -189,62 +156,51 @@ fun SettingsScreen(
         }
       }
 
-      SettingOptionRow(
-        title = "编码优先",
-        subtitle = "设备支持硬解时优先拉取 HEVC，同码率画质更高",
-      ) {
-        FlowRow(
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
+      if (isTv) {
+        SettingOptionRow(
+          title = "屏幕防裁切",
+          subtitle = "部分老电视边缘会被裁切，开启后四周留出安全边距",
         ) {
-          CategoryPill(
-            label = "优先 HEVC",
-            selected = appState.preferHevc,
-            onClick = { appState.updatePreferHevc(true) },
-          )
-          CategoryPill(
-            label = "兼容 H.264",
-            selected = !appState.preferHevc,
-            onClick = { appState.updatePreferHevc(false) },
-          )
-        }
-      }
-
-      SettingOptionRow(
-        title = "画质增强",
-        subtitle = "默认关闭以保障高帧率；开启会增加 GPU 负担",
-      ) {
-        FlowRow(
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          VideoSharpenMode.entries.forEach { mode ->
+          FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
             CategoryPill(
-              label = mode.label,
-              selected = appState.videoSharpenMode == mode,
-              onClick = { appState.updateVideoSharpenMode(mode) },
+              label = "关闭",
+              selected = !appState.tvOverscanSafeArea,
+              onClick = { appState.updateTvOverscanSafeArea(false) },
+            )
+            CategoryPill(
+              label = "开启安全边距",
+              selected = appState.tvOverscanSafeArea,
+              onClick = { appState.updateTvOverscanSafeArea(true) },
             )
           }
         }
       }
 
       SettingOptionRow(
-        title = "硬件隧道播放（实验性）",
-        subtitle = "部分电视盒子支持更低抖动输出；如遇黑屏请关闭",
+        title = "界面形态",
+        subtitle = "默认自动识别 TV 大屏或触控界面",
       ) {
         FlowRow(
           horizontalArrangement = Arrangement.spacedBy(10.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           CategoryPill(
-            label = "关闭",
-            selected = !appState.tunneledPlayback,
-            onClick = { appState.updateTunneledPlayback(false) },
+            label = "自动识别",
+            selected = appState.uiFormFactorMode == UiFormFactorMode.Auto,
+            onClick = { appState.updateUiFormFactorMode(UiFormFactorMode.Auto) },
           )
           CategoryPill(
-            label = "开启",
-            selected = appState.tunneledPlayback,
-            onClick = { appState.updateTunneledPlayback(true) },
+            label = "TV 大屏",
+            selected = appState.uiFormFactorMode == UiFormFactorMode.Tv,
+            onClick = { appState.updateUiFormFactorMode(UiFormFactorMode.Tv) },
+          )
+          CategoryPill(
+            label = "手机触控",
+            selected = appState.uiFormFactorMode == UiFormFactorMode.Mobile,
+            onClick = { appState.updateUiFormFactorMode(UiFormFactorMode.Mobile) },
           )
         }
       }

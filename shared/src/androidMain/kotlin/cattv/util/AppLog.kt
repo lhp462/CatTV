@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.Build
 import android.util.Log
 import coil.Coil
 import coil.ImageLoader
@@ -79,7 +80,8 @@ object AppLog {
               return ImageLoader.Builder(appCtx)
                 .okHttpClient(SharedOkHttp.imageClient)
                 .allowRgb565(true)
-                .allowHardware(true)
+                // Android 8-9 (API 26-28) GPU drivers can black-screen or crash when mixing HARDWARE bitmaps with offscreen layers.
+                .allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
                 .crossfade(!isTv)
                 .memoryCache {
                   MemoryCache.Builder(appCtx)

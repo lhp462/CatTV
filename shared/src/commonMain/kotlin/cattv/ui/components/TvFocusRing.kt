@@ -122,7 +122,7 @@ fun Modifier.tvFocusRing(
       val s = scaleState.value
       scaleX = s
       scaleY = s
-      if (cacheWhenIdle) {
+      if (cacheWhenIdle && profile.supportsIdleCardLayerCache) {
         // Idle (unfocused, settled) cards are rasterized once into a retained GPU layer, so every later frame
         // (focus moves elsewhere, grid scroll) composites a single textured quad instead of re-issuing ~15 draw ops.
         // While focused/animating we draw directly for pixel-crisp text at the lifted scale.

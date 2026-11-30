@@ -154,7 +154,8 @@ fun PlayerScreen(
   var autoHealAttempt by remember(roomSessionKey) { mutableIntStateOf(0) }
   var autoHealHint by remember(roomSessionKey) { mutableStateOf<String?>(null) }
   var autoHealJob by remember(roomSessionKey) { mutableStateOf<Job?>(null) }
-  var hevcFallbackActive by remember(roomSessionKey, appState.preferHevc) { mutableStateOf(false) }
+  var hevcFallbackActive by remember(roomSessionKey, appState.videoRenderMode) { mutableStateOf(false) }
+  var softwareFallbackActive by remember(roomSessionKey, appState.videoRenderMode) { mutableStateOf(false) }
 
   var selectedDouyuRate by remember(roomSessionKey) { mutableStateOf<String?>(null) }
   var selectedDouyuCdn by remember(roomSessionKey) { mutableStateOf<String?>(null) }
@@ -212,12 +213,15 @@ fun PlayerScreen(
     runCatching { videoFocusRequester.requestFocus() }
   }
 
+  fun defaultPreferHevc(): Boolean =
+    appState.videoRenderMode != VideoRenderMode.SoftwareSafe && !hevcFallbackActive && !softwareFallbackActive
+
   suspend fun resolveFreshStreamUrl(
     target: Streamer,
     forceRefresh: Boolean,
     douyuCdnOverride: String? = selectedDouyuCdn,
     huyaCdnOverride: String? = selectedHuyaCdn,
-    preferHevcOverride: Boolean = appState.preferHevc && !hevcFallbackActive,
+    preferHevcOverride: Boolean = defaultPreferHevc(),
   ): Result<String> {
     return when (target.platform) {
       Platform.Douyu -> runCatching {
@@ -448,19 +452,32 @@ fun PlayerScreen(
         }
       }
 
-      // If HEVC playback hit an error before rendering cleanly, automatically fall back to AVC (H.264) on retry!
-      val shouldFallbackToAvc = appState.preferHevc && !hevcFallbackActive &&
+      // 1. If HEVC playback hit an error before rendering cleanly, automatically fall back to AVC (H.264) on retry.
+      val wasPreferringHevc = defaultPreferHevc()
+      val shouldFallbackToAvc = wasPreferringHevc &&
         (reason == "player_error" || reason == "video_decoder_frozen") && attempt >= 1
       if (shouldFallbackToAvc) {
         hevcFallbackActive = true
       }
 
-      // Hard-reset MediaCodec instance if hardware video decoder froze or on attempt 3
-      val resetCodec = reason == "video_decoder_frozen" || attempt == 3
+      // 2. If the vendor hardware video decoder remains frozen after AVC fallback (e.g. broken Rockchip/Allwinner/MTK OMX),
+      // automatically downgrade this playback session to system software video decoding.
+      val shouldFallbackToSoftware = !softwareFallbackActive &&
+        appState.videoRenderMode != VideoRenderMode.SoftwareSafe &&
+        reason == "video_decoder_frozen" && attempt >= 2
+      if (shouldFallbackToSoftware) {
+        softwareFallbackActive = true
+        hevcFallbackActive = true
+      }
+
+      // Hard-reset MediaCodec/AudioTrack instance if hardware decoder froze, HDMI ARC audio failed, or on attempt 3.
+      val resetCodec = reason == "video_decoder_frozen" || reason == "audio_track_error" || shouldFallbackToSoftware || attempt == 3
       autoHealHint = when {
         reason == "resume_from_background" -> "正在同步最新直播画面…"
+        reason == "audio_track_error" -> "正在重置音频输出并重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
+        shouldFallbackToSoftware -> "硬件解码异常，正在自动切换兼容软解 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         shouldFallbackToAvc -> "正在自动切换 AVC 兼容流重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
-        resetCodec -> "正在重置硬件解码器并重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
+        resetCodec -> "正在重置解码器并重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         switchedCdn -> "正在自动切换备用线路 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         else -> "直播流波动，正在自动重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
       }
@@ -475,7 +492,7 @@ fun PlayerScreen(
         forceRefresh = true,
         douyuCdnOverride = nextDouyuCdn,
         huyaCdnOverride = nextHuyaCdn,
-        preferHevcOverride = appState.preferHevc && !hevcFallbackActive,
+        preferHevcOverride = defaultPreferHevc(),
       ).onSuccess { freshUrl ->
         error = null
         url = freshUrl
@@ -792,18 +809,40 @@ fun PlayerScreen(
             when (event.key) {
               Key.ChannelUp, Key.PageUp -> if (stepTvChannel(-1)) return@onPreviewKeyEvent true
               Key.ChannelDown, Key.PageDown -> if (stepTvChannel(+1)) return@onPreviewKeyEvent true
+              Key.Escape -> {
+                when {
+                  tvOsdMode == TvOsdMode.ControlsDock && tvOsdExpandedSection != TvOsdSection.None -> {
+                    tvOsdRestoreSection = tvOsdExpandedSection
+                    tvOsdExpandedSection = TvOsdSection.None
+                    tvOsdRestoreSignal += 1
+                    tvOsdInteractionTick += 1
+                  }
+                  tvOsdMode != TvOsdMode.Hidden -> closeTvOsd()
+                  else -> {
+                    appState.playerFullscreen = false
+                    appState.back()
+                  }
+                }
+                return@onPreviewKeyEvent true
+              }
               else -> Unit
             }
+
+            val isMenuOrInfoKey = event.key == Key.Menu ||
+              event.key == Key.Info ||
+              event.key == Key.Guide ||
+              event.key == Key.Settings ||
+              event.key == Key.Bookmark
 
             when (tvOsdMode) {
               TvOsdMode.ChannelDrawer -> {
                 tvOsdInteractionTick += 1
-                when (event.key) {
-                  Key.DirectionRight, Key.Menu -> {
+                when {
+                  event.key == Key.DirectionRight || isMenuOrInfoKey -> {
                     openTvControlsDock()
                     return@onPreviewKeyEvent true
                   }
-                  Key.DirectionLeft -> {
+                  event.key == Key.DirectionLeft -> {
                     closeTvOsd()
                     return@onPreviewKeyEvent true
                   }
@@ -812,7 +851,7 @@ fun PlayerScreen(
               }
               TvOsdMode.ControlsDock -> {
                 tvOsdInteractionTick += 1
-                if (event.key == Key.Menu) {
+                if (isMenuOrInfoKey) {
                   closeTvOsd()
                   return@onPreviewKeyEvent true
                 }
@@ -824,18 +863,22 @@ fun PlayerScreen(
             // When error/offline card is visible, let D-pad navigate its retry buttons directly
             if (error != null || streamerWentOffline) return@onPreviewKeyEvent false
 
-            when (event.key) {
-              Key.DirectionDown -> {
+            when {
+              event.key == Key.DirectionDown -> {
                 openTvChannelDrawer()
                 true
               }
-              Key.DirectionCenter,
-              Key.Enter,
-              Key.NumPadEnter,
-              Key.DirectionUp,
-              Key.DirectionLeft,
-              Key.DirectionRight,
-              Key.Menu,
+              isMenuOrInfoKey ||
+                event.key == Key.DirectionCenter ||
+                event.key == Key.Enter ||
+                event.key == Key.NumPadEnter ||
+                event.key == Key.DirectionUp ||
+                event.key == Key.DirectionLeft ||
+                event.key == Key.DirectionRight ||
+                event.key == Key.MediaPlayPause ||
+                event.key == Key.MediaPlay ||
+                event.key == Key.MediaPause ||
+                event.key == Key.Spacebar
               -> {
                 openTvControlsDock()
                 true
@@ -871,7 +914,7 @@ fun PlayerScreen(
               scaleMode = videoScaleMode,
               sharpenMode = appState.videoSharpenMode,
               renderMode = appState.videoRenderMode,
-              tunneledPlayback = appState.tunneledPlayback,
+              forceSoftwareDecode = softwareFallbackActive,
               reloadNonce = reloadNonce,
               codecResetGeneration = codecResetGeneration,
               proactiveRenewIntervalMs = proactiveRenewIntervalMs,
@@ -1018,15 +1061,17 @@ fun PlayerScreen(
           sharpenMode = appState.videoSharpenMode,
           onSelectSharpenMode = { appState.updateVideoSharpenMode(it) },
           renderMode = appState.videoRenderMode,
-          onSelectRenderMode = { appState.updateVideoRenderMode(it) },
-          preferHevc = appState.preferHevc,
-          onTogglePreferHevc = {
-            appState.updatePreferHevc(!appState.preferHevc)
+          onSelectRenderMode = { mode ->
+            val prevSoft = appState.videoRenderMode == VideoRenderMode.SoftwareSafe
+            val nextSoft = mode == VideoRenderMode.SoftwareSafe
+            appState.updateVideoRenderMode(mode)
             hevcFallbackActive = false
-            manualReloadUrl()
+            softwareFallbackActive = false
+            if (prevSoft != nextSoft) {
+              manualReloadUrl()
+            }
           },
-          tunneledPlayback = appState.tunneledPlayback,
-          onToggleTunneledPlayback = { appState.updateTunneledPlayback(!appState.tunneledPlayback) },
+          overscanSafeArea = appState.tvOverscanSafeArea,
           restoreDockSection = tvOsdRestoreSection,
           restoreDockSectionSignal = tvOsdRestoreSignal,
           qualityLimitHint = qualityLimitHint,
@@ -1148,13 +1193,20 @@ fun PlayerScreen(
           )
         }
 
-        Text("色彩与渲染（过曝/发白时切色彩防过曝）", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+        Text("播放兼容（过曝切色彩防过曝，绿屏/黑屏切兼容软解）", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
         RowWrap(
           items = VideoRenderMode.entries.map { it.label to it.name },
           selected = appState.videoRenderMode.name,
           onSelect = { name ->
             val mode = VideoRenderMode.entries.firstOrNull { it.name == name } ?: VideoRenderMode.Auto
+            val prevSoft = appState.videoRenderMode == VideoRenderMode.SoftwareSafe
+            val nextSoft = mode == VideoRenderMode.SoftwareSafe
             appState.updateVideoRenderMode(mode)
+            hevcFallbackActive = false
+            softwareFallbackActive = false
+            if (prevSoft != nextSoft) {
+              manualReloadUrl()
+            }
           },
         )
 
@@ -1165,29 +1217,6 @@ fun PlayerScreen(
           onSelect = { name ->
             val mode = VideoSharpenMode.entries.firstOrNull { it.name == name } ?: VideoSharpenMode.Off
             appState.updateVideoSharpenMode(mode)
-          },
-        )
-
-        Text("高清编码偏好", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-        RowWrap(
-          items = listOf("HEVC / AV1 优先" to "hevc", "AVC (H.264) 兼容" to "avc"),
-          selected = if (appState.preferHevc) "hevc" else "avc",
-          onSelect = { choice ->
-            val wantHevc = choice == "hevc"
-            if (appState.preferHevc != wantHevc) {
-              appState.updatePreferHevc(wantHevc)
-              hevcFallbackActive = false
-              manualReloadUrl()
-            }
-          },
-        )
-
-        Text("硬件隧道播放 (低抖动)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-        RowWrap(
-          items = listOf("标准零拷贝" to "off", "硬件隧道" to "on"),
-          selected = if (appState.tunneledPlayback) "on" else "off",
-          onSelect = { choice ->
-            appState.updateTunneledPlayback(choice == "on")
           },
         )
 
@@ -1419,7 +1448,7 @@ fun PlayerScreen(
                 scaleMode = if (verticalFullBleed) VideoScaleMode.CropZoom else videoScaleMode,
                 sharpenMode = appState.videoSharpenMode,
                 renderMode = appState.videoRenderMode,
-                tunneledPlayback = appState.tunneledPlayback,
+                forceSoftwareDecode = softwareFallbackActive,
                 reloadNonce = reloadNonce,
                 codecResetGeneration = codecResetGeneration,
                 proactiveRenewIntervalMs = proactiveRenewIntervalMs,
