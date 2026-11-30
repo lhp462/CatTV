@@ -436,10 +436,16 @@ private fun buildStreamHeaders(url: String): Map<String, String> = buildMap {
   val u = url.lowercase()
   when {
     "huya" in u -> put("Referer", "https://www.huya.com/")
-    "bilibili" in u || "bilivideo" in u -> put("Referer", "https://live.bilibili.com/")
-    "douyin" in u || "amemv" in u || "bytefcdn" in u -> put("Referer", "https://live.douyin.com/")
-    "douyu" in u -> put("Referer", "https://www.douyu.com/")
+    "bilibili" in u || "bilivideo" in u || "hdslb" in u -> put("Referer", "https://live.bilibili.com/")
+    "douyin" in u || "amemv" in u || "bytefcdn" in u || "ttlivecdn" in u || "ecombdimg" in u || "bytedance" in u || "byteimg" in u || "snssdk" in u ->
+      put("Referer", "https://live.douyin.com/")
+    "douyu" in u || "douyucdn" in u -> put("Referer", "https://www.douyu.com/")
   }
+}
+
+private fun isDouyinStreamUrl(url: String): Boolean {
+  val u = url.lowercase()
+  return "douyin" in u || "amemv" in u || "bytefcdn" in u || "ttlivecdn" in u || "ecombdimg" in u || "bytedance" in u || "byteimg" in u
 }
 
 private fun isHlsManifestUrl(url: String): Boolean {
@@ -656,13 +662,19 @@ actual fun StreamPlayer(
         .setTransferListener(byteCounter)
         .setDefaultRequestProperties(headers)
 
+      // Douyin HLS uses ~3s segments (12-18s live window), where a 4.8s offset buffers 20Mbps 60fps streams smoothly.
+      // Bilibili fMP4 HLS uses ~1s segments with a tight ~3-4s sliding window; forcing 4.8s triggers ERROR_CODE_BEHIND_LIVE_WINDOW,
+      // so let Media3 auto-size target offset (C.TIME_UNSET) from the playlist's real live edge!
+      val liveTargetOffsetMs = when {
+        !liveMode -> 0L
+        isDouyinStreamUrl(url) -> 4_800L
+        else -> C.TIME_UNSET
+      }
       val mediaItem = MediaItem.Builder()
         .setUri(Uri.parse(url))
         .setLiveConfiguration(
           MediaItem.LiveConfiguration.Builder()
-            // 4.8s live target offset gives 20-25Mbps 60fps HLS streams (e.g. Douyin esports) a full 1.5-segment cushion
-            // so playback stays locked at steady 1.00x without dipping below 1s before the next 3s segment arrives.
-            .setTargetOffsetMs(if (liveMode) 4_800 else 0)
+            .setTargetOffsetMs(liveTargetOffsetMs)
             .setMinPlaybackSpeed(if (liveMode) 0.97f else 1.0f)
             .setMaxPlaybackSpeed(if (liveMode) 1.04f else 1.0f)
             .build(),

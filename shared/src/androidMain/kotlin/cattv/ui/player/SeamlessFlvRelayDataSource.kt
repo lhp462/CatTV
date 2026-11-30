@@ -1456,6 +1456,13 @@ internal class SeamlessFlvRelayDataSource(
           return true
         }
         if (!initializedTimelineBase) {
+          // Do not lock the stream timeline epoch from a synthetic 0ms pre-video audio frame
+          // when the video sequence header hasn't arrived yet (avoids A/V epoch jump if video GOP starts >0ms).
+          if (meta.rawDtsMs == 0L && !emittedVideoSeqHeader) {
+            writeFlvTagTimestampMs(buf, 0L)
+            setCurrentOutputSlice(buf, 0, meta.totalWireBytes)
+            return true
+          }
           tsOffsetMs = -meta.rawDtsMs
           initializedTimelineBase = true
         }

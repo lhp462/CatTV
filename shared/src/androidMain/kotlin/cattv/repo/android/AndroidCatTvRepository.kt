@@ -778,15 +778,22 @@ class AndroidCatTvRepository(
 
       // 1. Prefer true `live_core_sdk_data.pull_data.stream_data` (contains real `origin` 1080p60/2K high-bitrate stream!).
       // Prefer HLS first (native Media3 H.265/H.264 support), then FLV (supported via HevcFlvExtractor).
-      for (tierKey in sdkPriorityOrder) {
-        val v = room.sdkStreamVariants[tierKey] ?: continue
-        val chosen = v.hlsUrl ?: v.flvUrl ?: v.backupHlsUrl ?: v.backupFlvUrl
-        if (!chosen.isNullOrBlank()) {
-          AppLog.i(
-            "CatTV-Douyin",
-            "selected sdk stream_data webRid=$webRid tier=$tierKey codec=${v.vCodec} bitrate=${v.bitrateBps} res=${v.resolution} url=${chosen.take(88)}",
-          )
-          return@runCatching chosen
+      // On legacy devices without hardware HEVC, prefer H.264 variants first to keep 60fps smooth.
+      val hwHevc = cattv.ui.system.DeviceMediaCapabilities.supportsHardwareHevc
+      val sdkPasses = if (hwHevc) listOf(false) else listOf(true, false)
+      for (skipHevc in sdkPasses) {
+        for (tierKey in sdkPriorityOrder) {
+          val v = room.sdkStreamVariants[tierKey] ?: continue
+          val isHevcVariant = v.vCodec?.lowercase()?.let { "265" in it || "hevc" in it || "hvc" in it } == true
+          if (skipHevc && isHevcVariant) continue
+          val chosen = v.hlsUrl ?: v.flvUrl ?: v.backupHlsUrl ?: v.backupFlvUrl
+          if (!chosen.isNullOrBlank()) {
+            AppLog.i(
+              "CatTV-Douyin",
+              "selected sdk stream_data webRid=$webRid tier=$tierKey codec=${v.vCodec} bitrate=${v.bitrateBps} res=${v.resolution} url=${chosen.take(88)}",
+            )
+            return@runCatching chosen
+          }
         }
       }
 

@@ -58,62 +58,82 @@ internal object HuyaHerouiAlgo {
     return HuyaWsInfo(wsUrl = WS_URL, registerPayload = reg, ayyuid = ayyuid)
   }
 
-  fun decodeChat(data: ByteArray): HuyaChatDecoded? {
-    return try {
-      val ios = Tars.Input(data, 0, data.size)
-      val top = ios.readInt32(0, required = false, defaultValue = -1)
-      if (top != 7) return null
-
-      val b1Range = ios.readSimpleBytesSliceRange(1)
-      if (b1Range < 0L) return null
-      val b1Start = (b1Range ushr 32).toInt()
-      val b1Len = b1Range.toInt()
-      if (b1Len <= 0) return null
-
-      val inner = Tars.Input(data, b1Start, b1Start + b1Len)
-      val nested = inner.readInt32(1, required = false, defaultValue = -1)
-      if (nested != 1400) return null
-
-      val b2Range = inner.readSimpleBytesSliceRange(2)
-      if (b2Range < 0L) return null
-      val b2Start = (b2Range ushr 32).toInt()
-      val b2Len = b2Range.toInt()
-      if (b2Len <= 0) return null
-
-      // Single-pass zero-copy traversal of tag 0 (sender struct) followed by tag 3 (content string)
-      val payloadInput = Tars.Input(data, b2Start, b2Start + b2Len)
-      val user = payloadInput.readStruct(0, required = false) { sr ->
-        val nameRange = sr.readStringSliceRange(2)
-        if (nameRange > 0L) {
-          decodeBestEffortSlice(data, (nameRange ushr 32).toInt(), nameRange.toInt())
-        } else {
-          ""
-        }
-      }.orEmpty()
-
-      val textRange = payloadInput.readStringSliceRange(3)
-      val text = if (textRange > 0L) {
-        decodeBestEffortSlice(data, (textRange ushr 32).toInt(), textRange.toInt())
+  private fun decodeMessageNotice(data: ByteArray, start: Int, len: Int): HuyaChatDecoded? {
+    if (len <= 0 || start < 0 || start + len > data.size) return null
+    val payloadInput = Tars.Input(data, start, start + len)
+    val user = payloadInput.readStruct(0, required = false) { sr ->
+      val nameRange = sr.readStringSliceRange(2)
+      if (nameRange > 0L) {
+        decodeBestEffortSlice(data, (nameRange ushr 32).toInt(), nameRange.toInt())
       } else {
         ""
       }
+    }.orEmpty()
 
-      if (text.isBlank()) return null
-      val nick = user.ifBlank { "匿名" }
-      HuyaChatDecoded(user = nick, content = text)
+    val textRange = payloadInput.readStringSliceRange(3)
+    val text = if (textRange > 0L) {
+      decodeBestEffortSlice(data, (textRange ushr 32).toInt(), textRange.toInt())
+    } else {
+      ""
+    }
+
+    if (text.isBlank()) return null
+    val nick = user.ifBlank { "匿名" }
+    return HuyaChatDecoded(user = nick, content = text)
+  }
+
+  /**
+   * Decodes both legacy single push (`top == 7`, `EWSCmdS2C_MsgPushReq`) and modern batch push
+   * (`top == 22`, `EWSCmdS2C_MsgPushReq_V2` with `tag 1 = List<WSMsgItem>`).
+   */
+  fun decodeChats(data: ByteArray): List<HuyaChatDecoded> {
+    return try {
+      val ios = Tars.Input(data, 0, data.size)
+      val top = ios.readInt32(0, required = false, defaultValue = -1)
+      if (top != 7 && top != 22) return emptyList()
+
+      val b1Range = ios.readSimpleBytesSliceRange(1)
+      if (b1Range < 0L) return emptyList()
+      val b1Start = (b1Range ushr 32).toInt()
+      val b1Len = b1Range.toInt()
+      if (b1Len <= 0) return emptyList()
+
+      val inner = Tars.Input(data, b1Start, b1Start + b1Len)
+      if (top == 7) {
+        val nested = inner.readInt64(1, required = false, defaultValue = -1L)
+        if (nested != 1400L) return emptyList()
+        val b2Range = inner.readSimpleBytesSliceRange(2)
+        if (b2Range < 0L) return emptyList()
+        val decoded = decodeMessageNotice(data, (b2Range ushr 32).toInt(), b2Range.toInt())
+        if (decoded != null) listOf(decoded) else emptyList()
+      } else {
+        // top == 22: WSPushMessage_V2 { 0: sGroupId (string), 1: vMsgItem (list<WSMsgItem>) }
+        val out = ArrayList<HuyaChatDecoded>()
+        inner.readStructList(1) { item ->
+          val uri = item.readInt64(0, defaultValue = -1L)
+          if (uri == 1400L) {
+            val msgRange = item.readSimpleBytesSliceRange(1)
+            if (msgRange > 0L) {
+              decodeMessageNotice(data, (msgRange ushr 32).toInt(), msgRange.toInt())?.let(out::add)
+            }
+          }
+        }
+        out
+      }
     } catch (_: Throwable) {
-      null
+      emptyList()
     }
   }
 
   fun peekCmds(data: ByteArray): Pair<Int?, Int?> {
     val ios = Tars.Input(data, 0, data.size)
     val top = ios.readInt32(0, required = false, defaultValue = -1)
+    if (top == 22) return top to 22
     val b1Range = ios.readSimpleBytesSliceRange(1)
     val nested = if (b1Range > 0L) {
       val s = (b1Range ushr 32).toInt()
       val inner = Tars.Input(data, s, s + b1Range.toInt())
-      inner.readInt32(1, required = false, defaultValue = -1)
+      runCatching { inner.readInt64(1, required = false, defaultValue = -1L).toInt() }.getOrNull()
     } else {
       null
     }

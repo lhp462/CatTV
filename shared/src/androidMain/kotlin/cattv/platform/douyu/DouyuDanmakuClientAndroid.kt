@@ -1,5 +1,6 @@
 package cattv.platform.douyu
 
+import cattv.net.SharedOkHttp
 import cattv.repo.DanmakuMessage
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -20,7 +21,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 
 class DouyuDanmakuClientAndroid(
-  private val okHttp: OkHttpClient = OkHttpClient(),
+  private val okHttp: OkHttpClient = SharedOkHttp.wsClient,
 ) {
   private companion object {
     val CHATMSG_TOKEN: ByteString = ByteString.of(*"type@=chatmsg/".toByteArray(Charsets.UTF_8))
@@ -81,7 +82,7 @@ class DouyuDanmakuClientAndroid(
             override fun onOpen(webSocket: WebSocket, response: Response) {
               socket = webSocket
               webSocket.send(encode("type@=loginreq/roomid@=$roomId/"))
-              webSocket.send(encode("type@=joingroup/rid@=$roomId/gid@=1/"))
+              webSocket.send(encode("type@=joingroup/rid@=$roomId/gid@=-9999/"))
 
               heartbeatJob = launch {
                 while (isActive) {
@@ -96,28 +97,45 @@ class DouyuDanmakuClientAndroid(
               // Zero-allocation binary prefilter: ~90% of Douyu WS traffic is uenter/dgb/synexp, not chatmsg!
               if (bytes.indexOf(CHATMSG_TOKEN) < 0) return
 
-              val text = runCatching {
-                bytes.substring(12, bytes.size - 1).utf8()
-              }.getOrNull() ?: return
+              // Douyu frequently bundles multiple length-prefixed STT packets inside a single WS binary frame.
+              val raw = bytes.toByteArray()
+              var offset = 0
+              while (offset + 12 <= raw.size) {
+                val pktLen = (raw[offset].toInt() and 0xFF) or
+                  ((raw[offset + 1].toInt() and 0xFF) shl 8) or
+                  ((raw[offset + 2].toInt() and 0xFF) shl 16) or
+                  ((raw[offset + 3].toInt() and 0xFF) shl 24)
+                val frameEnd = offset + 4 + pktLen
+                if (pktLen < 9 || frameEnd > raw.size) break
 
-              if (extractSttField(text, "type") != "chatmsg") return
-              val content = extractSttField(text, "txt").orEmpty()
-              if (content.isBlank()) return
-              val user = extractSttField(text, "nn").orEmpty().ifBlank { "unknown" }
-              val userLevel = extractSttField(text, "level")?.toIntOrNull() ?: 0
-              val fans = extractSttField(text, "bl")?.toIntOrNull() ?: 0
-              val color = extractSttField(text, "col")
+                val bodyStart = offset + 12
+                val bodyEnd = if (frameEnd > bodyStart && raw[frameEnd - 1].toInt() == 0) frameEnd - 1 else frameEnd
+                offset = frameEnd
+                if (bodyEnd <= bodyStart) continue
 
-              trySend(
-                DanmakuMessage(
-                  roomId = roomId,
-                  user = user,
-                  content = content,
-                  userLevel = userLevel,
-                  fansClubLevel = fans,
-                  color = color,
-                ),
-              )
+                val text = runCatching {
+                  String(raw, bodyStart, bodyEnd - bodyStart, Charsets.UTF_8)
+                }.getOrNull() ?: continue
+
+                if (extractSttField(text, "type") != "chatmsg") continue
+                val content = extractSttField(text, "txt").orEmpty()
+                if (content.isBlank()) continue
+                val user = extractSttField(text, "nn").orEmpty().ifBlank { "unknown" }
+                val userLevel = extractSttField(text, "level")?.toIntOrNull() ?: 0
+                val fans = extractSttField(text, "bl")?.toIntOrNull() ?: 0
+                val color = extractSttField(text, "col")
+
+                trySend(
+                  DanmakuMessage(
+                    roomId = roomId,
+                    user = user,
+                    content = content,
+                    userLevel = userLevel,
+                    fansClubLevel = fans,
+                    color = color,
+                  ),
+                )
+              }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

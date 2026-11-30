@@ -12,8 +12,11 @@ internal object Tars {
   private const val TYPE_SHORT = 1
   private const val TYPE_INT = 2
   private const val TYPE_LONG = 3
+  private const val TYPE_FLOAT = 4
+  private const val TYPE_DOUBLE = 5
   private const val TYPE_STRING1 = 6
   private const val TYPE_STRING4 = 7
+  private const val TYPE_MAP = 8
   private const val TYPE_LIST = 9
   private const val TYPE_STRUCT_BEGIN = 10
   private const val TYPE_STRUCT_END = 11
@@ -198,8 +201,8 @@ internal object Tars {
       when (type) {
         TYPE_BYTE -> pos += 1
         TYPE_SHORT -> pos += 2
-        TYPE_INT -> pos += 4
-        TYPE_LONG -> pos += 8
+        TYPE_INT, TYPE_FLOAT -> pos += 4
+        TYPE_LONG, TYPE_DOUBLE -> pos += 8
         TYPE_STRING1 -> {
           val len = readU8()
           pos += len
@@ -207,6 +210,15 @@ internal object Tars {
         TYPE_STRING4 -> {
           val len = readI32Raw()
           pos += len
+        }
+        TYPE_MAP -> {
+          val len = readInt32(0, required = true, defaultValue = 0)
+          for (i in 0 until len) {
+            val kh = readPackedHead()
+            skipField(kh and 0xff)
+            val vh = readPackedHead()
+            skipField(vh and 0xff)
+          }
         }
         TYPE_LIST -> {
           val len = readInt32(0, required = true, defaultValue = 0)
@@ -366,7 +378,35 @@ internal object Tars {
       return res
     }
 
+    fun <T> readStructList(tag: Int, reader: (StructReader) -> T): List<T> {
+      val type = skipToTag(tag)
+      if (type != TYPE_LIST) return emptyList()
+      val len = readInt32(0, required = true, defaultValue = 0)
+      if (len <= 0) return emptyList()
+      val out = ArrayList<T>(len.coerceAtMost(256))
+      for (i in 0 until len) {
+        val elemHead = readPackedHead()
+        val elemType = elemHead and 0xff
+        if (elemType == TYPE_STRUCT_BEGIN) {
+          val sr = StructReader(this)
+          out.add(reader(sr))
+          sr.finish()
+        } else {
+          skipField(elemType)
+        }
+      }
+      return out
+    }
+
     class StructReader(private val input: Input) {
+      fun readInt32(tag: Int, defaultValue: Int = 0): Int =
+        input.readInt32(tag, required = false, defaultValue = defaultValue)
+
+      fun readInt64(tag: Int, defaultValue: Long = 0L): Long =
+        input.readInt64(tag, required = false, defaultValue = defaultValue)
+
+      fun readSimpleBytesSliceRange(tag: Int): Long = input.readSimpleBytesSliceRange(tag)
+
       fun readStringSliceRange(tag: Int): Long = input.readStringSliceRange(tag)
 
       fun readStringBytes(tag: Int, defaultValue: ByteArray): ByteArray =

@@ -193,22 +193,24 @@ class HuyaDanmakuClientAndroid(
                         }
                     }
 
-                    val chat = runCatching { HuyaHerouiAlgo.decodeChat(data) }
+                    val chats = runCatching { HuyaHerouiAlgo.decodeChats(data) }
                       .onFailure {
                         val err = decodeErrCount.incrementAndGet()
                         if (err <= 5 || err % 50L == 0L) {
                           AppLog.w("CatTV-Huya", "huya danmaku decode error roomId=$roomId recv=$recv errCount=$err len=${data.size}", it)
                         }
                       }
-                      .getOrNull()
-                      ?: continue
+                      .getOrDefault(emptyList())
+                    if (chats.isEmpty()) continue
 
-                    decodedCount.incrementAndGet()
-                    val r = trySend(DanmakuMessage(roomId = roomId, user = chat.user, content = chat.content))
-                    if (r.isFailure) {
-                      val dropped = droppedCount.incrementAndGet()
-                      if (dropped <= 5 || dropped % 100L == 0L) {
-                        AppLog.w("CatTV-Huya", "huya danmaku dropped (channel backpressure) roomId=$roomId dropped=$dropped")
+                    for (chat in chats) {
+                      decodedCount.incrementAndGet()
+                      val r = trySend(DanmakuMessage(roomId = roomId, user = chat.user, content = chat.content))
+                      if (r.isFailure) {
+                        val dropped = droppedCount.incrementAndGet()
+                        if (dropped <= 5 || dropped % 100L == 0L) {
+                          AppLog.w("CatTV-Huya", "huya danmaku dropped (channel backpressure) roomId=$roomId dropped=$dropped")
+                        }
                       }
                     }
                   }
