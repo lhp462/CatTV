@@ -396,7 +396,12 @@ internal class SeamlessFlvRelayDataSource(
         return
       }
       val rawFlags = hdr[4].toInt() and 0xFF
-      flvTypeFlags = if ((rawFlags and 0x05) != 0) rawFlags else 0x05
+      // Huya TX/AL/HS CDNs frequently emit video-only FLV header flags (0x01) despite carrying AAC audio tags.
+      // Always advertise audio+video (0x05) so downstream FLV parsers never discard audio tracks.
+      flvTypeFlags = rawFlags or 0x05
+      if (rawFlags != flvTypeFlags) {
+        AppLog.i(TAG, "normalized FLV header flags 0x${rawFlags.toString(16)} -> 0x${flvTypeFlags.toString(16)} url=${url.take(72)}")
+      }
       val dataOffset = readInt32BE(hdr, 5)
       if (dataOffset < 9 || dataOffset > 4096) {
         throw IOException("Invalid FLV header dataOffset=$dataOffset")
@@ -538,9 +543,10 @@ internal class SeamlessFlvRelayDataSource(
           }
         }
         TAG_TYPE_AUDIO -> if (dataSize >= 2) {
-          val soundFormat = (buf[11].toInt() ushr 4) and 0x0F
+          val b0 = buf[11].toInt() and 0xFF
+          val soundFormat = (b0 ushr 4) and 0x0F
           val aacPktType = buf[12].toInt() and 0xFF
-          if (soundFormat == 10 && aacPktType == 0) {
+          if ((soundFormat == 10 && aacPktType == 0) || (soundFormat == 9 && (b0 and 0x0F) == 0)) {
             outMeta.isAudioSeqHeader = true
           }
         }
