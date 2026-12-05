@@ -12,6 +12,7 @@ import io.ktor.client.plugins.logging.Logging
 import io.ktor.http.HttpHeaders
 import io.ktor.http.headers
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.util.appendIfNameAbsent
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -53,6 +54,9 @@ private object PreferIpv4Dns : Dns {
  * instead of spawning 6+ separate OkHttp pools on memory-constrained Android TV boxes.
  */
 internal object SharedOkHttp {
+  private const val DEFAULT_IMAGE_UA =
+    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+
   val baseClient: OkHttpClient by lazy {
     val dispatcher = Dispatcher().apply {
       maxRequests = 48
@@ -61,18 +65,36 @@ internal object SharedOkHttp {
     OkHttpClient.Builder()
       .dns(PreferIpv4Dns)
       .dispatcher(dispatcher)
-      .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
+      .connectionPool(ConnectionPool(28, 2, TimeUnit.MINUTES))
       .retryOnConnectionFailure(true)
+      .followSslRedirects(false)
       .connectTimeout(8, TimeUnit.SECONDS)
       .readTimeout(12, TimeUnit.SECONDS)
       .writeTimeout(10, TimeUnit.SECONDS)
       .build()
   }
 
+  // Isolate Coil thumbnail bursts onto their own bounded Dispatcher so grid scrolling never starves
+  // latency-sensitive HLS/FLV streams, danmaku WebSockets, or stream-resolution API calls.
   val imageClient: OkHttpClient by lazy {
+    val imageDispatcher = Dispatcher().apply {
+      maxRequests = 16
+      maxRequestsPerHost = 6
+    }
     baseClient.newBuilder()
+      .dispatcher(imageDispatcher)
+      .followSslRedirects(true)
       .connectTimeout(7, TimeUnit.SECONDS)
       .readTimeout(10, TimeUnit.SECONDS)
+      .addInterceptor { chain ->
+        val orig = chain.request()
+        val req = if (orig.header("User-Agent") == null) {
+          orig.newBuilder().header("User-Agent", DEFAULT_IMAGE_UA).build()
+        } else {
+          orig
+        }
+        chain.proceed(req)
+      }
       .build()
   }
 
@@ -81,6 +103,8 @@ internal object SharedOkHttp {
       .connectTimeout(10, TimeUnit.SECONDS)
       .readTimeout(0, TimeUnit.MILLISECONDS)
       .writeTimeout(10, TimeUnit.SECONDS)
+      // Omit RFC 6455 pingInterval: all 4 danmaku clients run native app-layer heartbeats + idle
+      // watchdogs, and unsolicited protocol Pings can hard-disconnect Douyu/Bilibili gateways.
       .build()
   }
 
@@ -160,13 +184,15 @@ private val sharedLanSyncHttpClient: HttpClient by lazy {
       connectTimeoutMillis = 8_000
       socketTimeoutMillis = 15_000
     }
-    install(Logging) {
-      logger = object : Logger {
-        override fun log(message: String) {
-          AppLog.d("CatTV-LAN", redactUrlQuery(message))
+    if (AppLog.isDebugBuild()) {
+      install(Logging) {
+        logger = object : Logger {
+          override fun log(message: String) {
+            AppLog.d("CatTV-LAN", redactUrlQuery(message))
+          }
         }
+        level = LogLevel.INFO
       }
-      level = LogLevel.INFO
     }
   }
 }
@@ -183,14 +209,16 @@ actual fun createHttpClient(): HttpClient {
       connectTimeoutMillis = 8_000
       socketTimeoutMillis = 12_000
     }
-    install(Logging) {
-      logger = object : Logger {
-        override fun log(message: String) {
-          AppLog.d("CatTV-HTTP", redactUrlQuery(message))
+    if (AppLog.isDebugBuild()) {
+      install(Logging) {
+        logger = object : Logger {
+          override fun log(message: String) {
+            AppLog.d("CatTV-HTTP", redactUrlQuery(message))
+          }
         }
+        // Avoid dumping full response/request headers on every live list poll, which stalls low-end TV flash storage.
+        level = LogLevel.INFO
       }
-      // Avoid dumping full response/request headers on every live list poll, which stalls low-end TV flash storage.
-      level = LogLevel.INFO
     }
     install(ContentNegotiation) {
       json(
@@ -202,8 +230,9 @@ actual fun createHttpClient(): HttpClient {
     }
     defaultRequest {
       headers {
-        append(HttpHeaders.AcceptLanguage, "zh-CN,zh;q=0.9")
-        append(
+        // Use appendIfNameAbsent so platform-specific User-Agent / Accept-Language overrides never emit duplicate headers.
+        appendIfNameAbsent(HttpHeaders.AcceptLanguage, "zh-CN,zh;q=0.9")
+        appendIfNameAbsent(
           HttpHeaders.UserAgent,
           "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
         )

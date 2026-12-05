@@ -11,7 +11,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 enum class VideoSocFamily(val label: String) {
-  MstarMtk("MediaTek / MStar TV"),
+  MstarMtkTv("MediaTek / MStar TV"),
+  MediaTekMobile("MediaTek 移动平台"),
   Amlogic("Amlogic 晶晨"),
   Rockchip("Rockchip 瑞芯微"),
   Realtek("Realtek 瑞昱"),
@@ -102,25 +103,41 @@ object DeviceMediaCapabilities {
     hardwareVideoDecoderNames.any { it.startsWith("omx.ms.", ignoreCase = true) }
   }
 
+  private val MTK_TV_CHIP_REGEX = Regex("(?:^|[^a-z0-9])mt(58|96|99|92|86)\\d+")
+  private val MTK_MOBILE_CHIP_REGEX = Regex("(?:^|[^a-z0-9])mt(67|68|69)\\d+")
+  private val ROCKCHIP_REGEX = Regex("(?:^|[^a-z0-9])rk3\\d+")
+  private val REALTEK_REGEX = Regex("(?:^|[^a-z0-9])rtd\\d+")
+  private val ALLWINNER_REGEX = Regex("(?:^|[^a-z0-9])sun\\d+i")
+
+  /**
+   * True when the primary hardware video decoder uses Android Codec2 (`c2.*`) rather than legacy OMX (`OMX.*`).
+   */
+  val primaryVideoDecoderUsesCodec2: Boolean by lazy {
+    val primary = primaryHevcDecoder ?: primaryAvcDecoder ?: return@lazy false
+    primary.startsWith("c2.", ignoreCase = true)
+  }
+
   val socFamily: VideoSocFamily by lazy {
     val names = hardwareVideoDecoderNames.map { it.lowercase() }
     val hw = "${Build.HARDWARE} ${Build.BOARD} ${Build.DEVICE} ${Build.PRODUCT}".lowercase()
+    val hasMtkDecoder = names.any {
+      it.startsWith("omx.ms.") ||
+        it.startsWith("c2.mtk.") ||
+        it.startsWith("c2.mediatek.") ||
+        it.startsWith("omx.mtk.")
+    }
     val detected = when {
-      names.any {
-        it.startsWith("omx.ms.") ||
-          it.startsWith("c2.mtk.") ||
-          it.startsWith("c2.mediatek.") ||
-          it.startsWith("omx.mtk.")
-      } ||
-        Regex("(?:^|[^a-z0-9])mt(58|96|99|92|86)\\d+").containsMatchIn(hw) -> VideoSocFamily.MstarMtk
+      hasLegacyMstarOmx || MTK_TV_CHIP_REGEX.containsMatchIn(hw) -> VideoSocFamily.MstarMtkTv
+      MTK_MOBILE_CHIP_REGEX.containsMatchIn(hw) -> VideoSocFamily.MediaTekMobile
+      hasMtkDecoder -> VideoSocFamily.MstarMtkTv
       names.any { it.startsWith("omx.amlogic.") || it.startsWith("c2.amlogic.") } ||
         "amlogic" in hw || "meson" in hw -> VideoSocFamily.Amlogic
       names.any { it.startsWith("omx.rk.") || it.startsWith("c2.rk.") } ||
-        "rk3" in hw || "rockchip" in hw -> VideoSocFamily.Rockchip
+        ROCKCHIP_REGEX.containsMatchIn(hw) || "rockchip" in hw -> VideoSocFamily.Rockchip
       names.any { it.startsWith("omx.realtek.") || it.startsWith("c2.rtk.") } ||
-        "realtek" in hw || "rtd" in hw -> VideoSocFamily.Realtek
+        "realtek" in hw || REALTEK_REGEX.containsMatchIn(hw) -> VideoSocFamily.Realtek
       names.any { it.startsWith("omx.allwinner.") || it.startsWith("c2.allwinner.") } ||
-        Regex("(?:^|[^a-z0-9])sun\\d+i").containsMatchIn(hw) || "allwinner" in hw -> VideoSocFamily.Allwinner
+        ALLWINNER_REGEX.containsMatchIn(hw) || "allwinner" in hw -> VideoSocFamily.Allwinner
       names.any { it.startsWith("omx.hisi.") || it.startsWith("c2.hisi.") } -> VideoSocFamily.HiSilicon
       names.any { it.startsWith("c2.qti.") || it.startsWith("omx.qcom.") } -> VideoSocFamily.Qualcomm
       names.any { it.startsWith("c2.exynos.") || it.startsWith("omx.exynos.") } -> VideoSocFamily.Exynos
@@ -128,35 +145,41 @@ object DeviceMediaCapabilities {
     }
     AppLog.i(
       "CatTV-Codec",
-      "device=${Build.MANUFACTURER}/${Build.MODEL} (${Build.DEVICE}, API ${Build.VERSION.SDK_INT}) soc=$detected legacyMstarOmx=$hasLegacyMstarOmx dovi=$hasDolbyVisionDecoder",
+      "device=${Build.MANUFACTURER}/${Build.MODEL} (${Build.DEVICE}, API ${Build.VERSION.SDK_INT}) soc=$detected legacyMstarOmx=$hasLegacyMstarOmx c2=$primaryVideoDecoderUsesCodec2 dovi=$hasDolbyVisionDecoder",
     )
     detected
   }
 
   /**
-   * MStar / MediaTek smart TVs (`OMX.MS.*`, MT5879/MT9653/MT9952, etc.) apply aggressive hardware PQ /
-   * dynamic backlight / color-range stretching on direct `SurfaceView` video overlays, causing live streams
-   * across all platforms to appear blown out / overexposed. Routing through `TextureView` (still hardware-decoded,
-   * composited into the calibrated GPU sRGB plane) resolves this cleanly while keeping Amlogic/low-spec boxes on
-   * zero-copy `SurfaceView`.
+   * MStar / MediaTek smart TVs apply aggressive hardware PQ / dynamic backlight / color-range stretching on direct
+   * `SurfaceView` video overlays, causing live streams to appear blown out. Routing through `TextureView` (still
+   * hardware-decoded, composited into the calibrated GPU sRGB plane) resolves this cleanly.
+   *
+   * Generalized gating:
+   * - Never forces TV ColorSafe on smartphones/tablets (`isSystemTv == false`), preserving zero-copy `SurfaceView`
+   *   and native OLED HDR on MediaTek Dimensity/Helio phones.
+   * - Always protects legacy `OMX.MS.*` TVs and standard/high-RAM MTK TVs (including 3 GB quad-core MT9653/MT9652).
    */
-  fun shouldUseColorSafeByDefault(isLowSpec: Boolean): Boolean {
+  fun shouldUseColorSafeByDefault(isLowSpec: Boolean, isSystemTv: Boolean = true): Boolean {
     if (hasLegacyMstarOmx) return true
-    if (socFamily == VideoSocFamily.MstarMtk && !isLowSpec) return true
+    if (!isSystemTv) return false
+    if (socFamily == VideoSocFamily.MstarMtkTv && !isLowSpec) return true
     return false
   }
 
   /**
-   * Media3 enables async MediaCodec queueing automatically on Android 12+ (API 31+).
-   * On Android 11 (API 30), enable on Amlogic (e.g. S905X4) and Qualcomm;
-   * on Android 8-10 (API 26-29), stay conservative (Qualcomm-only) to avoid legacy Amlogic OMX callback stalls.
+   * Generalized async MediaCodec queueing policy based on OS & Codec2 capabilities rather than vendor whitelists:
+   * - Android 12+ (API 31+): Media3 already enables async queueing automatically.
+   * - Android 11 (API 30): enable whenever the primary hardware decoder is modern Codec2 (`c2.*`), avoiding legacy
+   *   OMX callback stalls across all SoC vendors.
+   * - Android 8–10 (API 26–29): stay on Media3's conservative default sync queueing.
    */
   fun shouldForceAsyncCodecQueueing(): Boolean {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return false
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      return socFamily == VideoSocFamily.Amlogic || socFamily == VideoSocFamily.Qualcomm
+    if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
+      return primaryVideoDecoderUsesCodec2
     }
-    return socFamily == VideoSocFamily.Qualcomm
+    return false
   }
 
   fun isDolbyVisionCodecName(name: String): Boolean {
@@ -181,6 +204,7 @@ object DeviceMediaCapabilities {
 
   fun buildMediaSummary(context: Context): DeviceMediaSummary {
     val isLowSpec = isLowSpecAndroidDevice(context)
+    val isTv = isSystemAndroidTv(context)
     val model = buildString {
       val m = Build.MODEL.orEmpty().trim()
       val d = Build.DEVICE.orEmpty().trim()
@@ -199,16 +223,22 @@ object DeviceMediaCapabilities {
       if (supportsHardwareAv1) primaryAv1Decoder?.let { add("AV1: $it") }
     }.joinToString(" · ")
 
-    val strategy = if (shouldUseColorSafeByDefault(isLowSpec)) {
+    val strategy = if (shouldUseColorSafeByDefault(isLowSpec = isLowSpec, isSystemTv = isTv)) {
       "智能适配 → 色彩防过曝 (GPU sRGB)"
     } else {
       "智能适配 → 硬件直出 (SurfaceView 零拷贝)"
     }
 
+    val socLabel = if (!isTv && socFamily == VideoSocFamily.MstarMtkTv) {
+      VideoSocFamily.MediaTekMobile.label
+    } else {
+      socFamily.label
+    }
+
     return DeviceMediaSummary(
       deviceModel = model,
       androidVersion = androidVer,
-      socFamilyLabel = socFamily.label,
+      socFamilyLabel = socLabel,
       displayHdrLabel = hdrLabel,
       decodersLabel = decoders,
       autoRenderStrategyLabel = strategy,
@@ -252,12 +282,18 @@ object DeviceMediaCapabilities {
 
   private fun findPrimaryHardwareDecoder(mimeType: String): String? {
     // Prefer non-Dolby-Vision, non-secure, non-alias hardware decoders verified to handle at least 1080p30.
+    // Query CodecCapabilities only once per matching candidate using the exact reported MIME type.
     val candidates = decoderInfos.filter { info ->
-      isHardwareCodec(info) &&
-        !info.name.endsWith(".secure", ignoreCase = true) &&
-        info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
-        !isSecurePlaybackRequired(info, mimeType) &&
-        supportsHdVideo(info, mimeType)
+      if (!isHardwareCodec(info) || info.name.endsWith(".secure", ignoreCase = true)) return@filter false
+      val matchedType = info.supportedTypes.firstOrNull { it.equals(mimeType, ignoreCase = true) } ?: return@filter false
+      val caps = runCatching { info.getCapabilitiesForType(matchedType) }.getOrNull() ?: return@filter true
+      val secureRequired = runCatching {
+        caps.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback)
+      }.getOrDefault(false)
+      if (secureRequired) return@filter false
+      if (!mimeType.startsWith("video/", ignoreCase = true)) return@filter true
+      val videoCaps = caps.videoCapabilities ?: return@filter true
+      runCatching { videoCaps.areSizeAndRateSupported(1920, 1080, 30.0) }.getOrDefault(true)
     }
     val isNonAlias: (MediaCodecInfo) -> Boolean = { info ->
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) !info.isAlias else true
@@ -266,19 +302,6 @@ object DeviceMediaCapabilities {
       ?: candidates.firstOrNull { !isDolbyVisionCodecName(it.name) }?.name
       ?: candidates.firstOrNull { isNonAlias(it) }?.name
       ?: candidates.firstOrNull()?.name
-  }
-
-  private fun isSecurePlaybackRequired(info: MediaCodecInfo, mimeType: String): Boolean {
-    val caps = runCatching { info.getCapabilitiesForType(mimeType) }.getOrNull() ?: return false
-    return runCatching {
-      caps.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback)
-    }.getOrDefault(false)
-  }
-
-  private fun supportsHdVideo(info: MediaCodecInfo, mimeType: String): Boolean {
-    if (!mimeType.startsWith("video/", ignoreCase = true)) return true
-    val videoCaps = runCatching { info.getCapabilitiesForType(mimeType)?.videoCapabilities }.getOrNull() ?: return true
-    return runCatching { videoCaps.areSizeAndRateSupported(1920, 1080, 30.0) }.getOrDefault(true)
   }
 
   private fun isHardwareCodec(info: MediaCodecInfo): Boolean {

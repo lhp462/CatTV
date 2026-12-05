@@ -10,17 +10,20 @@ import cattv.util.AppLog
 import cattv.util.decodeHtmlEntities
 import cattv.util.jsonElementToInt
 import cattv.util.jsonElementToString
+import cattv.util.sanitizeRoomIdSegment
 import cattv.util.suspendRunCatching
 import io.ktor.client.HttpClient
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
+import io.ktor.client.request.parameter
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
+import io.ktor.http.isSuccess
 import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToLong
@@ -75,6 +78,19 @@ class DouyuStreamUrlResolverAndroid(
 
   fun clearSessionCache() {
     sessionCache.clear()
+  }
+
+  fun trimMemory() {
+    signer.trimMemory()
+  }
+
+  fun peekRealRoomId(roomId: String): String? = sessionCache[roomId.trim()]?.realRoomId
+
+  suspend fun resolveRealRoomId(roomId: String): String? = withContext(Dispatchers.IO) {
+    peekRealRoomId(roomId)?.let { return@withContext it }
+    val safeRoomId = sanitizeRoomIdSegment(roomId)
+    if (safeRoomId.isEmpty()) return@withContext null
+    suspendRunCatching { fetchRoomDetail(safeRoomId, currentDid()).first }.getOrNull()
   }
 
   override fun close() {
@@ -144,6 +160,10 @@ class DouyuStreamUrlResolverAndroid(
         if (!freshSign.isNullOrBlank()) {
           val updated = existing.copy(
             signData = freshSign,
+            playInfo = existing.playInfo.copy(
+              initialStreamUrl = null,
+              initialUrlCreatedAtElapsedMs = 0L,
+            ),
             signCreatedAtElapsedMs = SystemClock.elapsedRealtime(),
           )
           sessionCache[key] = updated
@@ -184,74 +204,94 @@ class DouyuStreamUrlResolverAndroid(
     forceRefresh: Boolean = false,
     preferHevc: Boolean = true,
   ): String = withContext(Dispatchers.IO) {
+    val safeRoomId = sanitizeRoomIdSegment(roomId)
+    if (safeRoomId.isEmpty()) error("无效的斗鱼房间号")
     val useHevc = preferHevc && DeviceMediaCapabilities.supportsHardwareHevc
-    val session = getOrCreateSession(
-      roomId = roomId,
-      forceRefresh = forceRefresh,
-      allowFastResign = true,
-      useHevc = useHevc,
-    )
-    val playInfo = session.playInfo
 
-    val selectedRate = resolveRate(quality, playInfo.variants)
-      // Douyu uses rate=0 for "原画" (best). Treat empty quality (auto) as "原画" first.
-      ?: playInfo.variants.firstOrNull { it.rate == 0 }?.rate
-      ?: playInfo.variants.maxOfOrNull { it.rate }
-      ?: 0
-    val selectedCdn = selectCdn(cdn, playInfo.cdns)
+    suspend fun resolveWithCodec(hevc: Boolean, force: Boolean): String {
+      val session = getOrCreateSession(
+        roomId = safeRoomId,
+        forceRefresh = force,
+        allowFastResign = !force,
+        useHevc = hevc,
+      )
+      val playInfo = session.playInfo
+      val selectedRate = resolveRate(quality, playInfo.variants)
+        // Douyu uses rate=0 for "原画" (best). Treat empty quality (auto) as "原画" first.
+        ?: playInfo.variants.firstOrNull { it.rate == 0 }?.rate
+        ?: playInfo.variants.maxOfOrNull { it.rate }
+        ?: 0
+      val selectedCdn = selectCdn(cdn, playInfo.cdns)
 
-    suspendRunCatching {
-      getPlayUrl(
+      // Fast path: reuse the fresh stream URL already returned by step-3 getPlayQualities (saves 1 POST RTT!)
+      // when it matches the selected rate and CDN and is still very fresh (< 20s old).
+      val initialUrl = playInfo.initialStreamUrl
+      val initialCreatedAt = playInfo.initialUrlCreatedAtElapsedMs
+      val initialFresh = initialCreatedAt > 0L &&
+        SystemClock.elapsedRealtime() - initialCreatedAt <= 20_000L
+      if (
+        !force &&
+        initialFresh &&
+        initialUrl != null &&
+        playInfo.initialRate == selectedRate &&
+        playInfo.initialCdn.equals(selectedCdn, ignoreCase = true)
+      ) {
+        val consumed = sessionCache.replace(
+          safeRoomId,
+          session,
+          session.copy(
+            playInfo = playInfo.copy(
+              initialStreamUrl = null,
+              initialUrlCreatedAtElapsedMs = 0L,
+            ),
+          ),
+        )
+        if (consumed) {
+          CdnHealthTracker.bindUrlToCdnTag(initialUrl, "douyu:$selectedCdn")
+          return initialUrl
+        }
+      }
+
+      return getPlayUrl(
         roomId = session.realRoomId,
         signData = session.signData,
         rate = selectedRate,
         cdn = selectedCdn,
         did = session.didUsed,
-        useHevc = useHevc,
+        useHevc = hevc,
       )
+    }
+
+    suspendRunCatching {
+      resolveWithCodec(hevc = useHevc, force = forceRefresh)
     }.getOrElse { firstErr ->
-      // If HEVC request failed on this room/CDN or cached script rotated, perform full refresh (and fall back to AVC if needed).
-      val fresh = getOrCreateSession(
-        roomId = roomId,
-        forceRefresh = true,
-        allowFastResign = false,
-        useHevc = useHevc,
-      )
-      val freshRate = resolveRate(quality, fresh.playInfo.variants)
-        ?: fresh.playInfo.variants.firstOrNull { it.rate == 0 }?.rate
-        ?: fresh.playInfo.variants.maxOfOrNull { it.rate }
-        ?: 0
-      val freshCdn = selectCdn(cdn, fresh.playInfo.cdns)
-      suspendRunCatching {
-        getPlayUrl(
-          roomId = fresh.realRoomId,
-          signData = fresh.signData,
-          rate = freshRate,
-          cdn = freshCdn,
-          did = fresh.didUsed,
-          useHevc = useHevc,
-        )
-      }.getOrElse {
-        if (useHevc) {
-          AppLog.w("CatTV-Douyu", "hevc=1 failed for roomId=$roomId (${firstErr.message}), falling back to hevc=0")
-          getPlayUrl(
-            roomId = fresh.realRoomId,
-            signData = fresh.signData,
-            rate = freshRate,
-            cdn = freshCdn,
-            did = fresh.didUsed,
-            useHevc = false,
-          )
-        } else {
-          throw it
+      // If cached session/script failed, try one full refresh; if HEVC still fails (either during
+      // getPlayQualities or getPlayUrl), cleanly fall back to H.264 (hevc=0).
+      if (useHevc) {
+        suspendRunCatching {
+          if (!forceRefresh) resolveWithCodec(hevc = true, force = true) else throw firstErr
+        }.getOrElse {
+          AppLog.w("CatTV-Douyu", "hevc=1 failed for roomId=$safeRoomId (${firstErr.message}), falling back to hevc=0")
+          resolveWithCodec(hevc = false, force = true)
         }
+      } else if (!forceRefresh) {
+        resolveWithCodec(hevc = false, force = true)
+      } else {
+        throw firstErr
       }
     }
   }
 
   suspend fun fetchPlayInfo(roomId: String): DouyuPlayInfo = withContext(Dispatchers.IO) {
+    val safeRoomId = sanitizeRoomIdSegment(roomId)
+    if (safeRoomId.isEmpty()) error("无效的斗鱼房间号")
     val useHevc = DeviceMediaCapabilities.supportsHardwareHevc
-    val session = getOrCreateSession(roomId, useHevc = useHevc)
+    val session = suspendRunCatching {
+      getOrCreateSession(safeRoomId, useHevc = useHevc)
+    }.getOrElse {
+      if (useHevc) getOrCreateSession(safeRoomId, forceRefresh = true, allowFastResign = false, useHevc = false)
+      else throw it
+    }
     val playInfo = session.playInfo
     DouyuPlayInfo(
       cdns = playInfo.cdns,
@@ -260,19 +300,24 @@ class DouyuStreamUrlResolverAndroid(
   }
 
   suspend fun isLive(roomId: String): Boolean = withContext(Dispatchers.IO) {
-    fetchRoomDetail(roomId, currentDid()).second
+    val safeRoomId = sanitizeRoomIdSegment(roomId)
+    if (safeRoomId.isEmpty()) return@withContext false
+    fetchRoomDetail(safeRoomId, currentDid()).second
   }
 
   private suspend fun fetchRoomDetail(roomId: String, did: String): Pair<String, Boolean> {
-    val url = "https://www.douyu.com/betard/$roomId"
-    val httpResp = client.get(url) { douyuHeaders(roomId, did) }
+    val safeRoomId = sanitizeRoomIdSegment(roomId)
+    val url = "https://www.douyu.com/betard/$safeRoomId"
+    val httpResp = client.get(url) { douyuHeaders(safeRoomId, did) }
+    if (!httpResp.status.isSuccess()) error("betard HTTP ${httpResp.status.value}")
     val text = httpResp.bodyAsText().trim()
     val resp = json.decodeFromString(DouyuBetardResponse.serializer(), text)
     val room = resp.room ?: error("Missing room data")
     val realRoomId = jsonElementToString(room.roomId)?.trim().orEmpty()
     if (realRoomId.isEmpty()) error("Invalid room_id")
     val showStatus = jsonElementToInt(room.showStatus) ?: 0
-    return realRoomId to (showStatus == 1)
+    val videoLoop = jsonElementToInt(room.videoLoop) ?: 0
+    return realRoomId to (showStatus == 1 && videoLoop != 1)
   }
 
   private suspend fun signWithCachedScript(roomId: String, script: String, did: String): String {
@@ -286,12 +331,16 @@ class DouyuStreamUrlResolverAndroid(
   }
 
   private suspend fun getHomeH5Enc(roomId: String, did: String): String {
-    val url = "https://www.douyu.com/swf_api/homeH5Enc?rids=$roomId"
-    val httpResp = client.get(url) { douyuHeaders(roomId, did) }
+    val safeRoomId = sanitizeRoomIdSegment(roomId)
+    val httpResp = client.get("https://www.douyu.com/swf_api/homeH5Enc") {
+      parameter("rids", safeRoomId)
+      douyuHeaders(safeRoomId, did)
+    }
+    if (!httpResp.status.isSuccess()) error("homeH5Enc HTTP ${httpResp.status.value}")
     val text = httpResp.bodyAsText().trim()
     val resp = json.decodeFromString(DouyuHomeH5EncResponse.serializer(), text)
     if (resp.error != 0) error("homeH5Enc error: ${resp.error}")
-    val key = "room$roomId"
+    val key = "room$safeRoomId"
     return resp.data?.get(key) ?: error("Missing homeH5Enc data")
   }
 
@@ -318,6 +367,7 @@ class DouyuStreamUrlResolverAndroid(
       douyuHeaders(roomId, did)
       setBody(payload)
     }
+    if (!httpResp.status.isSuccess()) error("getH5Play HTTP ${httpResp.status.value}")
     val text = httpResp.bodyAsText().trim()
     val resp = json.decodeFromString(DouyuH5PlayResponse.serializer(), text)
 
@@ -349,9 +399,19 @@ class DouyuStreamUrlResolverAndroid(
       if (name.isEmpty() || rate == null) return@mapNotNull null
       DouyuRateVariant(name = name, rate = rate, bit = raw.bit)
     }
+    val initialUrl = if (!data.rtmpUrl.isNullOrBlank() && !data.rtmpLive.isNullOrBlank()) {
+      "${data.rtmpUrl}/${decodeHtmlEntities(data.rtmpLive)}"
+    } else {
+      null
+    }
+    val initialUrlCreatedAt = if (initialUrl != null) SystemClock.elapsedRealtime() else 0L
     return InternalPlayInfo(
       variants = variants,
       cdns = if (cdns.isNotEmpty()) cdns else listOf(DEFAULT_DOUYU_CDN),
+      initialStreamUrl = initialUrl,
+      initialCdn = preferredCdn,
+      initialRate = data.rate,
+      initialUrlCreatedAtElapsedMs = initialUrlCreatedAt,
     )
   }
 
@@ -363,14 +423,17 @@ class DouyuStreamUrlResolverAndroid(
     did: String,
     useHevc: Boolean,
   ): String {
+    val safeRoomId = sanitizeRoomIdSegment(roomId)
+    val safeCdn = sanitizeRoomIdSegment(cdn)
     val hevcFlag = if (useHevc) 1 else 0
-    val payload = "$signData&cdn=$cdn&rate=$rate&ver=$DOUYU_WEB_VER&iar=0&ive=0&hevc=$hevcFlag&fa=0"
-    val url = "https://www.douyu.com/lapi/live/getH5Play/$roomId"
+    val payload = "$signData&cdn=$safeCdn&rate=$rate&ver=$DOUYU_WEB_VER&iar=0&ive=0&hevc=$hevcFlag&fa=0"
+    val url = "https://www.douyu.com/lapi/live/getH5Play/$safeRoomId"
     val httpResp = client.post(url) {
       contentType(ContentType.Application.FormUrlEncoded)
-      douyuHeaders(roomId, did)
+      douyuHeaders(safeRoomId, did)
       setBody(payload)
     }
+    if (!httpResp.status.isSuccess()) error("getH5Play HTTP ${httpResp.status.value}")
     val text = httpResp.bodyAsText().trim()
     val resp = json.decodeFromString(DouyuH5PlayResponse.serializer(), text)
 
@@ -379,7 +442,7 @@ class DouyuStreamUrlResolverAndroid(
     val rtmpUrl = data.rtmpUrl ?: error("No rtmp_url field")
     val rtmpLive = data.rtmpLive?.let(::decodeHtmlEntities) ?: error("No rtmp_live field")
     val resolvedUrl = "$rtmpUrl/$rtmpLive"
-    CdnHealthTracker.bindUrlToCdnTag(resolvedUrl, "douyu:$cdn")
+    CdnHealthTracker.bindUrlToCdnTag(resolvedUrl, "douyu:$safeCdn")
     return resolvedUrl
   }
 
@@ -480,6 +543,10 @@ class DouyuStreamUrlResolverAndroid(
   private data class InternalPlayInfo(
     val variants: List<DouyuRateVariant>,
     val cdns: List<String>,
+    val initialStreamUrl: String? = null,
+    val initialCdn: String? = null,
+    val initialRate: Int? = null,
+    val initialUrlCreatedAtElapsedMs: Long = 0L,
   )
 
   private companion object {

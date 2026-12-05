@@ -24,7 +24,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +51,7 @@ fun BilibiliLoginDialog(
 ) {
   val isTv = LocalIsTv
   var useWebLogin by remember { mutableStateOf(false) }
+  var webLoginError by remember { mutableStateOf<String?>(null) }
 
   var qrCode by remember { mutableStateOf<BilibiliQrCode?>(null) }
   var statusText by remember { mutableStateOf("正在生成登录二维码…") }
@@ -79,9 +79,21 @@ fun BilibiliLoginDialog(
   LaunchedEffect(qrCode?.qrcodeKey, useWebLogin) {
     if (useWebLogin) return@LaunchedEffect
     val key = qrCode?.qrcodeKey ?: return@LaunchedEffect
+    var consecutiveErrors = 0
     while (isActive && !expired) {
       delay(2_000L)
-      val poll = suspendRunCatching { repo.pollBilibiliQrCode(key) }.getOrNull() ?: continue
+      val poll = suspendRunCatching { repo.pollBilibiliQrCode(key) }.getOrNull()
+      if (poll == null) {
+        consecutiveErrors += 1
+        if (consecutiveErrors >= 6) {
+          expired = true
+          statusText = "网络请求连续失败，请检查网络后刷新二维码"
+        } else if (consecutiveErrors >= 3) {
+          statusText = "网络连接波动，正在重试查询扫码状态…"
+        }
+        continue
+      }
+      consecutiveErrors = 0
       when (poll.status) {
         BilibiliQrStatus.Waiting -> {
           statusText = "请使用手机哔哩哔哩 App 扫码登录"
@@ -90,6 +102,7 @@ fun BilibiliLoginDialog(
           statusText = "已扫码，请在手机上点击确认登录"
         }
         BilibiliQrStatus.Confirmed -> {
+          webLoginError = null
           statusText = "登录成功！"
           onLoginSuccess()
           onDismissRequest()
@@ -108,24 +121,34 @@ fun BilibiliLoginDialog(
   }
 
   LaunchedEffect(useWebLogin) {
-    if (useWebLogin) return@LaunchedEffect
-    repeat(12) { attempt ->
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      runCatching { closeFocusRequester.requestFocus() }
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      delay(if (attempt < 5) 20L else 35L)
-    }
+    dialogHasFocus = false
   }
+
+  TvDialogFocusEffect(
+    key1 = useWebLogin,
+    enabled = !useWebLogin,
+    primary = closeFocusRequester,
+    hasFocus = { dialogHasFocus },
+  )
 
   if (useWebLogin) {
     var capturedHeader by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(capturedHeader) {
       val header = capturedHeader ?: return@LaunchedEffect
-      suspendRunCatching { repo.mergeBilibiliCookie(header) }
-      onLoginSuccess()
-      onDismissRequest()
+      val saved = suspendRunCatching {
+        repo.mergeBilibiliCookie(header)
+        repo.isBilibiliLoggedIn()
+      }.getOrDefault(false)
+      if (saved) {
+        webLoginError = null
+        onLoginSuccess()
+        onDismissRequest()
+      } else {
+        capturedHeader = null
+        webLoginError = "未能保存完整登录凭据，请重试"
+        dialogHasFocus = false
+        useWebLogin = false
+      }
     }
     BilibiliWebLoginSheet(
       onDismissRequest = onDismissRequest,
@@ -194,6 +217,14 @@ fun BilibiliLoginDialog(
           color = MaterialTheme.colorScheme.primary,
           textAlign = TextAlign.Center,
         )
+        if (webLoginError != null) {
+          Text(
+            text = webLoginError!!,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+            textAlign = TextAlign.Center,
+          )
+        }
 
         Spacer(modifier = Modifier.height(2.dp))
 
@@ -205,21 +236,30 @@ fun BilibiliLoginDialog(
             CategoryPill(
               label = "刷新二维码",
               selected = true,
-              onClick = { reloadTrigger += 1 },
+              onClick = {
+                webLoginError = null
+                reloadTrigger += 1
+              },
             )
           }
           if (!isTv) {
             CategoryPill(
               label = "网页密码登录",
               selected = false,
-              onClick = { useWebLogin = true },
+              onClick = {
+                webLoginError = null
+                dialogHasFocus = false
+                useWebLogin = true
+              },
             )
           }
           CategoryPill(
             label = "关闭",
             selected = false,
             onClick = onDismissRequest,
-            modifier = Modifier.focusRequester(closeFocusRequester),
+            modifier = Modifier
+              .focusRequester(closeFocusRequester)
+              .onFocusChanged { if (it.hasFocus) dialogHasFocus = true },
           )
         }
       }

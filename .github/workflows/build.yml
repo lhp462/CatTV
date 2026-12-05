@@ -80,6 +80,11 @@ jobs:
             echo "keyPassword=$KEY_PASSWORD"
           } > androidApp/keystore.properties
 
+      - name: Run unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :shared:testDebugUnitTest --no-daemon --stacktrace
+
       - name: Build
         run: |
           chmod +x gradlew

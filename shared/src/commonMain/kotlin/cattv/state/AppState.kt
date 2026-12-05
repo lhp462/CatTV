@@ -20,12 +20,16 @@ import cattv.ui.system.UiFormFactorMode
 import cattv.util.suspendRunCatching
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -80,6 +84,7 @@ class AppState(
   var currentStreamer: Streamer? by mutableStateOf(null)
   var playerPlaylist: List<Streamer> by mutableStateOf(emptyList())
   var lastFocusedStreamerKey: String? by mutableStateOf(null)
+  var lastSearchQuery: String by mutableStateOf("")
   private var playerReturnScreen: Screen? by mutableStateOf(null)
   private var searchReturnScreen: Screen? by mutableStateOf(null)
   var playerFullscreen: Boolean by mutableStateOf(false)
@@ -94,10 +99,13 @@ class AppState(
   val searchHistory = mutableStateListOf<String>()
   private val simpleModeByPlatform = mutableStateMapOf<Platform, Boolean>()
   private val catalogSnapshots = HashMap<String, PlatformCatalogSnapshot>()
-  private val scrollPositions = HashMap<String, Pair<Int, Int>>()
+  private val scrollPositions = LinkedHashMap<String, Pair<Int, Int>>()
   private val followRefreshLock = Mutex()
   private var followRefreshInFlight: CompletableDeferred<Unit>? = null
 
+  val liveFollowedCount: Int by derivedStateOf {
+    followedStreamers.count { it.isLive }
+  }
   val followedKeySet: Set<String> by derivedStateOf {
     followedStreamers.asSequence().map { streamerKey(it) }.toHashSet()
   }
@@ -142,31 +150,39 @@ class AppState(
   fun toggleFollow(streamer: Streamer) {
     val key = streamerKey(streamer)
     val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
+    var pinChanged = false
     if (index >= 0) {
       followedStreamers.removeAt(index)
-      if (pinnedFollowedStreamerKeys.remove(key)) {
-        subscriptionStore.savePinnedFollowedStreamerKeys(pinnedFollowedStreamerKeys.toList())
-      }
+      pinChanged = pinnedFollowedStreamerKeys.remove(key)
     } else {
       followedStreamers.add(streamer)
     }
-    subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+    if (pinChanged) {
+      subscriptionStore.saveFollowAndPinState(followedStreamers.toList(), pinnedFollowedStreamerKeys.toList())
+    } else {
+      subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+    }
   }
 
   fun isPinned(streamer: Streamer): Boolean = pinnedKeySet.contains(streamerKey(streamer))
 
   fun togglePinnedFollowedStreamer(streamer: Streamer) {
     val key = streamerKey(streamer)
+    var followChanged = false
     if (!isFollowed(streamer)) {
       followedStreamers.add(streamer)
-      subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+      followChanged = true
     }
     if (pinnedFollowedStreamerKeys.contains(key)) {
       pinnedFollowedStreamerKeys.remove(key)
     } else {
       pinnedFollowedStreamerKeys.add(key)
     }
-    subscriptionStore.savePinnedFollowedStreamerKeys(pinnedFollowedStreamerKeys.toList())
+    if (followChanged) {
+      subscriptionStore.saveFollowAndPinState(followedStreamers.toList(), pinnedFollowedStreamerKeys.toList())
+    } else {
+      subscriptionStore.savePinnedFollowedStreamerKeys(pinnedFollowedStreamerKeys.toList())
+    }
   }
 
   fun setPinnedFollowedStreamers(keys: List<String>) {
@@ -249,6 +265,15 @@ class AppState(
     return snap
   }
 
+  private fun putScrollPositionLru(cacheKey: String, pos: Pair<Int, Int>) {
+    scrollPositions.remove(cacheKey)
+    while (scrollPositions.size >= SCROLL_POSITION_MAX_ENTRIES) {
+      val eldest = scrollPositions.keys.firstOrNull() ?: break
+      scrollPositions.remove(eldest)
+    }
+    scrollPositions[cacheKey] = pos
+  }
+
   fun saveCatalogSnapshot(cacheKey: String, snapshot: PlatformCatalogSnapshot) {
     if (snapshot.rooms.isEmpty()) return
     val iterator = catalogSnapshots.entries.iterator()
@@ -268,20 +293,19 @@ class AppState(
       rooms = cappedRooms,
       firstVisibleIndex = clampedIndex,
     )
-    scrollPositions[cacheKey] = clampedIndex to snapshot.firstVisibleOffset
+    putScrollPositionLru(cacheKey, clampedIndex to snapshot.firstVisibleOffset)
   }
 
   fun getScrollPosition(cacheKey: String): Pair<Int, Int> {
-    return scrollPositions[cacheKey] ?: (0 to 0)
+    val existing = scrollPositions.remove(cacheKey) ?: return 0 to 0
+    scrollPositions[cacheKey] = existing
+    return existing
   }
 
   fun updateCatalogScrollPosition(cacheKey: String, firstVisibleIndex: Int, firstVisibleOffset: Int) {
     val safeIndex = firstVisibleIndex.coerceAtLeast(0)
     val safeOffset = firstVisibleOffset.coerceAtLeast(0)
-    if (!scrollPositions.containsKey(cacheKey) && scrollPositions.size >= SCROLL_POSITION_MAX_ENTRIES) {
-      scrollPositions.keys.firstOrNull()?.let { scrollPositions.remove(it) }
-    }
-    scrollPositions[cacheKey] = safeIndex to safeOffset
+    putScrollPositionLru(cacheKey, safeIndex to safeOffset)
     val existing = catalogSnapshots[cacheKey] ?: return
     catalogSnapshots[cacheKey] = existing.copy(
       firstVisibleIndex = safeIndex,
@@ -360,9 +384,9 @@ class AppState(
   }
 
   /**
-   * Streams followed-streamer updates in-place as each network call completes without ever calling `clear()`,
-   * preserving LazyVerticalGrid scroll offsets and Android TV D-pad focus!
-   * Concurrent callers coalesce onto the single in-flight refresh.
+   * Refreshes followed-streamer cards in batched in-place updates (preserving LazyVerticalGrid scroll
+   * offsets & TV focus while avoiding per-card recomposition storms). Concurrent callers coalesce onto
+   * the single in-flight refresh.
    */
   suspend fun refreshFollowedStreamerCards() {
     val (existing, ours) = followRefreshLock.withLock {
@@ -379,37 +403,76 @@ class AppState(
       existing.await()
       return
     }
+    var anyChanged = false
+    var failure: Throwable? = null
     try {
       val snapshot = followedStreamers.toList()
       if (snapshot.isEmpty()) return
       val gate = Semaphore(permits = 6)
-      var anyChanged = false
+      val updates = Channel<Pair<String, Streamer>>(Channel.UNLIMITED)
+
+      fun applyBatchOnMain(batch: List<Pair<String, Streamer>>) {
+        if (batch.isEmpty()) return
+        for ((key, fresh) in batch) {
+          val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
+          if (index >= 0 && followedStreamers[index] != fresh) {
+            followedStreamers[index] = fresh
+            anyChanged = true
+          }
+        }
+      }
+
       coroutineScope {
-        snapshot.map { s ->
-          async(Dispatchers.Default) {
-            gate.withPermit {
-              val fresh = suspendRunCatching { repo.fetchFollowedStreamerSnapshot(s) }
-                .getOrNull()
-                ?.copy(platform = s.platform, roomId = s.roomId)
-                ?: return@withPermit
-              val key = streamerKey(s)
-              withContext(Dispatchers.Main.immediate) {
-                val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
-                if (index >= 0 && followedStreamers[index] != fresh) {
-                  followedStreamers[index] = fresh
-                  anyChanged = true
-                }
+        val consumer = launch(Dispatchers.Main.immediate) {
+          val pending = ArrayList<Pair<String, Streamer>>(8)
+          for (first in updates) {
+            pending.add(first)
+            // Coalesce closely arriving results into a single UI mutation frame.
+            delay(180L)
+            while (true) {
+              val next = updates.tryReceive().getOrNull() ?: break
+              pending.add(next)
+            }
+            applyBatchOnMain(pending)
+            pending.clear()
+          }
+          if (pending.isNotEmpty()) {
+            applyBatchOnMain(pending)
+            pending.clear()
+          }
+        }
+
+        try {
+          snapshot.map { s ->
+            async(Dispatchers.Default) {
+              gate.withPermit {
+                val fresh = suspendRunCatching { repo.fetchFollowedStreamerSnapshot(s) }
+                  .getOrNull()
+                  ?.copy(platform = s.platform, roomId = s.roomId)
+                  ?: return@withPermit
+                updates.trySend(streamerKey(s) to fresh)
               }
             }
-          }
-        }.awaitAll()
+          }.awaitAll()
+        } finally {
+          updates.close()
+        }
+        consumer.join()
       }
-      if (anyChanged) {
-        subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
-      }
+    } catch (t: Throwable) {
+      failure = t
+      throw t
     } finally {
-      ours!!.complete(Unit)
       withContext(NonCancellable) {
+        if (anyChanged) {
+          subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+        }
+        val err = failure
+        if (err != null && err !is CancellationException) {
+          ours!!.completeExceptionally(err)
+        } else {
+          ours!!.complete(Unit)
+        }
         followRefreshLock.withLock {
           if (followRefreshInFlight === ours) followRefreshInFlight = null
         }
@@ -417,13 +480,19 @@ class AppState(
     }
   }
 
-  fun moveFollowedStreamer(fromIndex: Int, toIndex: Int) {
+  fun moveFollowedStreamer(fromIndex: Int, toIndex: Int, persist: Boolean = true) {
     if (fromIndex == toIndex) return
     if (fromIndex !in 0 until followedStreamers.size) return
     if (toIndex !in 0 until followedStreamers.size) return
 
     val item = followedStreamers.removeAt(fromIndex)
     followedStreamers.add(index = toIndex, element = item)
+    if (persist) {
+      subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
+    }
+  }
+
+  fun persistFollowedStreamers() {
     subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
   }
 

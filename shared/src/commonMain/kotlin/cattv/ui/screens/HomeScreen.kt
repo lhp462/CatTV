@@ -47,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,7 +58,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -88,6 +89,7 @@ import cattv.ui.components.NetworkImage
 import cattv.ui.components.PullToRefreshBox
 import cattv.ui.components.ScreenHeader
 import cattv.ui.components.SectionLabel
+import cattv.ui.components.TvDialogFocusEffect
 import cattv.ui.components.tvFocusRing
 import cattv.ui.components.tvMenuKeySupport
 import cattv.ui.system.LocalIsTv
@@ -163,6 +165,31 @@ fun HomeScreen(
     initialFirstVisibleItemScrollOffset = savedScrollOffset,
   )
   val restoreFocusRequester = remember { FocusRequester() }
+  val firstCardFocusRequester = remember { FocusRequester() }
+  val hasPinnedRow = pinnedStreamers.isNotEmpty() || (!isTv && selectedFilter == FollowFilter.All)
+  val hasLiveHeader = liveGridItems.isNotEmpty() && (offlineGridItems.isNotEmpty() || isTv)
+  val firstVisibleIndex by remember(gridState, isTv) {
+    derivedStateOf { if (isTv) gridState.firstVisibleItemIndex else 0 }
+  }
+  val fallbackCardKey = remember(firstVisibleIndex, pinnedStreamers, liveGridItems, offlineGridItems, hasPinnedRow, hasLiveHeader) {
+    val pinnedEnd = if (hasPinnedRow) 1 else 0
+    val liveHeaderIdx = pinnedEnd
+    val liveStart = pinnedEnd + if (hasLiveHeader) 1 else 0
+    val liveEnd = liveStart + liveGridItems.size
+    val offlineHeaderIdx = liveEnd
+    val offlineStart = liveEnd + if (offlineGridItems.isNotEmpty()) 1 else 0
+    val offlineEnd = offlineStart + offlineGridItems.size
+
+    val streamer = when {
+      firstVisibleIndex < pinnedEnd && pinnedStreamers.isNotEmpty() -> pinnedStreamers.first()
+      liveGridItems.isNotEmpty() && firstVisibleIndex <= liveHeaderIdx -> liveGridItems.first()
+      firstVisibleIndex in liveStart until liveEnd -> liveGridItems[firstVisibleIndex - liveStart]
+      offlineGridItems.isNotEmpty() && firstVisibleIndex <= offlineHeaderIdx -> offlineGridItems.first()
+      firstVisibleIndex in offlineStart until offlineEnd -> offlineGridItems[firstVisibleIndex - offlineStart]
+      else -> offlineGridItems.lastOrNull() ?: liveGridItems.lastOrNull() ?: pinnedStreamers.firstOrNull()
+    }
+    streamer?.let(appState::streamerKey)
+  }
 
   DisposableEffect(Unit) {
     onDispose {
@@ -178,10 +205,18 @@ fun HomeScreen(
   LaunchedEffect(isTv, targetRestoreKey, pinnedStreamers.size, liveGridItems.size, offlineGridItems.size) {
     if (isTv && targetRestoreKey != null) {
       val exists = filteredItems.any { appState.streamerKey(it) == targetRestoreKey }
+      withFrameNanos { }
+      delay(35)
       if (exists) {
-        withFrameNanos { }
-        delay(35)
-        runCatching { restoreFocusRequester.requestFocus() }
+        val focused = runCatching {
+          restoreFocusRequester.requestFocus()
+          true
+        }.getOrDefault(false)
+        if (!focused && fallbackCardKey != null) {
+          runCatching { firstCardFocusRequester.requestFocus() }
+        }
+      } else if (fallbackCardKey != null) {
+        runCatching { firstCardFocusRequester.requestFocus() }
       }
       appState.consumeLastFocusedStreamerKey(targetRestoreKey)
     }
@@ -193,8 +228,8 @@ fun HomeScreen(
 
   fun triggerRefresh() {
     if (refreshing) return
+    refreshing = true
     scope.launch {
-      refreshing = true
       try {
         suspendRunCatching { appState.refreshFollowedStreamerCards() }
       } finally {
@@ -258,6 +293,7 @@ fun HomeScreen(
   fun RenderFollowedCard(streamer: Streamer) {
     val itemKey = appState.streamerKey(streamer)
     val isRestoreTarget = isTv && targetRestoreKey == itemKey
+    val isFallbackFirst = isTv && !isRestoreTarget && itemKey == fallbackCardKey
     val isDragging = canDragReorder && draggingKey == itemKey
     val latestStreamer by rememberUpdatedState(streamer)
 
@@ -277,7 +313,13 @@ fun HomeScreen(
       onToggleFollow = { appState.toggleFollow(streamer) },
       onMenuAction = if (isTv) ({ quickActionTarget = streamer }) else null,
       modifier = Modifier
-        .then(if (isRestoreTarget) Modifier.focusRequester(restoreFocusRequester) else Modifier)
+        .then(
+          when {
+            isRestoreTarget -> Modifier.focusRequester(restoreFocusRequester)
+            isFallbackFirst -> Modifier.focusRequester(firstCardFocusRequester)
+            else -> Modifier
+          },
+        )
         .then(
           if (isDragging) {
             Modifier
@@ -292,18 +334,28 @@ fun HomeScreen(
             Modifier
           } else {
             Modifier.pointerInput(itemKey) {
+              var reorderedDuringDrag = false
               detectDragGesturesAfterLongPress(
                 onDragStart = {
+                  reorderedDuringDrag = false
                   draggingKey = itemKey
                   dragOffset = Offset.Zero
                 },
                 onDragCancel = {
                   draggingKey = null
                   dragOffset = Offset.Zero
+                  if (reorderedDuringDrag) {
+                    reorderedDuringDrag = false
+                    appState.persistFollowedStreamers()
+                  }
                 },
                 onDragEnd = {
                   draggingKey = null
                   dragOffset = Offset.Zero
+                  if (reorderedDuringDrag) {
+                    reorderedDuringDrag = false
+                    appState.persistFollowedStreamers()
+                  }
                 },
                 onDrag = { change, dragAmount ->
                   change.consume()
@@ -342,7 +394,8 @@ fun HomeScreen(
                     x = (draggingInfo.offset.x - targetInfo.offset.x).toFloat(),
                     y = (draggingInfo.offset.y - targetInfo.offset.y).toFloat(),
                   )
-                  appState.moveFollowedStreamer(fromIndex = fromBase, toIndex = toBase)
+                  appState.moveFollowedStreamer(fromIndex = fromBase, toIndex = toBase, persist = false)
+                  reorderedDuringDrag = true
                   dragOffset += diff
                 },
               )
@@ -455,6 +508,7 @@ fun HomeScreen(
               lazyItems(pinnedStreamers, key = { appState.streamerKey(it) }) { streamer ->
                 val pinnedKey = appState.streamerKey(streamer)
                 val isRestorePinned = isTv && targetRestoreKey == pinnedKey
+                val isFallbackPinned = isTv && !isRestorePinned && pinnedKey == fallbackCardKey
                 PinnedAvatarItem(
                   nickname = streamer.name,
                   avatarUrl = streamer.avatarUrl,
@@ -462,7 +516,11 @@ fun HomeScreen(
                   isTv = isTv,
                   onClick = { appState.openPlayer(streamer, playlist = allLiveStreamers) },
                   onMenuAction = if (isTv) ({ quickActionTarget = streamer }) else null,
-                  modifier = if (isRestorePinned) Modifier.focusRequester(restoreFocusRequester) else Modifier,
+                  modifier = when {
+                    isRestorePinned -> Modifier.focusRequester(restoreFocusRequester)
+                    isFallbackPinned -> Modifier.focusRequester(firstCardFocusRequester)
+                    else -> Modifier
+                  },
                 )
               }
               if (!isTv && selectedFilter == FollowFilter.All) {
@@ -609,16 +667,10 @@ private fun StreamerQuickActionDialog(
   val firstFocusRequester = remember { FocusRequester() }
   var dialogHasFocus by remember { mutableStateOf(false) }
 
-  LaunchedEffect(Unit) {
-    repeat(12) { attempt ->
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      runCatching { firstFocusRequester.requestFocus() }
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      delay(if (attempt < 5) 20L else 35L)
-    }
-  }
+  TvDialogFocusEffect(
+    primary = firstFocusRequester,
+    hasFocus = { dialogHasFocus },
+  )
 
   Dialog(onDismissRequest = onDismiss) {
     CatTvDialogCard(
@@ -733,15 +785,13 @@ private fun PinnedAvatarItem(
       Box(
         modifier = Modifier
           .matchParentSize()
-          .clip(CircleShape)
           .border(width = 2.dp, color = if (isLive) accent else MaterialTheme.catTv.hairlineStrong, shape = CircleShape)
-          .padding(2.dp)
+          .padding(3.dp)
           .clip(CircleShape)
-          .border(width = 2.dp, color = bg, shape = CircleShape)
-          .clip(CircleShape),
+          .background(bg),
       ) {
         if (avatar != null) {
-          NetworkImage(url = avatar, contentDescription = nickname, modifier = Modifier.matchParentSize())
+          NetworkImage(url = avatar, contentDescription = null, modifier = Modifier.matchParentSize())
         } else {
           Box(modifier = Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
             Text(text = nickname.take(1), style = MaterialTheme.typography.titleMedium)
@@ -787,17 +837,20 @@ private fun PinnedAddItem(
       modifier = Modifier
         .size(56.dp)
         .clip(CircleShape)
-        .drawBehind {
+        .drawWithCache {
           val strokeWidth = 1.5.dp.toPx()
           val radius = (size.minDimension - strokeWidth) / 2f
-          drawCircle(
-            color = outline,
-            radius = radius,
-            style = Stroke(
-              width = strokeWidth,
-              pathEffect = PathEffect.dashPathEffect(floatArrayOf(10.dp.toPx(), 8.dp.toPx()), 0f),
-            ),
+          val dashStroke = Stroke(
+            width = strokeWidth,
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10.dp.toPx(), 8.dp.toPx()), 0f),
           )
+          onDrawBehind {
+            drawCircle(
+              color = outline,
+              radius = radius,
+              style = dashStroke,
+            )
+          }
         },
       contentAlignment = Alignment.Center,
     ) {
@@ -832,21 +885,17 @@ private fun PinnedStreamerPickerDialog(
     items.firstOrNull()?.let { "${it.platform.name}:${it.roomId}" }
   }
 
-  LaunchedEffect(items.isEmpty()) {
+  val isEmpty = items.isEmpty()
+  LaunchedEffect(isEmpty) {
     dialogHasFocus = false
-    val primaryTarget = if (items.isNotEmpty()) firstItemFocusRequester else confirmFocusRequester
-    repeat(12) { attempt ->
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      runCatching { primaryTarget.requestFocus() }
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      runCatching { confirmFocusRequester.requestFocus() }
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      delay(if (attempt < 5) 20L else 35L)
-    }
   }
+
+  TvDialogFocusEffect(
+    key1 = isEmpty,
+    primary = if (!isEmpty) firstItemFocusRequester else confirmFocusRequester,
+    fallback = confirmFocusRequester,
+    hasFocus = { dialogHasFocus },
+  )
 
   Dialog(onDismissRequest = onDismiss) {
     CatTvDialogCard(
@@ -883,7 +932,15 @@ private fun PinnedStreamerPickerDialog(
               Row(
                 modifier = Modifier
                   .fillMaxWidth()
-                  .then(if (key == firstItemKey) Modifier.focusRequester(firstItemFocusRequester) else Modifier)
+                  .then(
+                    if (key == firstItemKey) {
+                      Modifier
+                        .focusRequester(firstItemFocusRequester)
+                        .onFocusChanged { if (it.hasFocus) dialogHasFocus = true }
+                    } else {
+                      Modifier
+                    },
+                  )
                   .tvFocusRing(RoundedCornerShape(14.dp), focusedScale = 1.02f)
                   .clip(RoundedCornerShape(14.dp))
                   .background(
@@ -949,7 +1006,9 @@ private fun PinnedStreamerPickerDialog(
             label = "保存置顶",
             selected = true,
             onClick = { onConfirm(selected.toList()) },
-            modifier = Modifier.focusRequester(confirmFocusRequester),
+            modifier = Modifier
+              .focusRequester(confirmFocusRequester)
+              .onFocusChanged { if (it.hasFocus) dialogHasFocus = true },
           )
         }
       }

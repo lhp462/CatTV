@@ -25,16 +25,16 @@ fun LazyGridLoadMoreEffect(
     snapshotFlow {
       val count = itemCountState.value
       if (!enabledState.value || count <= 0) {
-        false
+        0
       } else {
         val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
         val canScrollForward = gridState.canScrollForward
         val threshold = (count - bufferState.value).coerceAtLeast(0)
-        (lastVisible >= threshold) || !canScrollForward
+        if ((lastVisible >= threshold) || !canScrollForward) count else 0
       }
     }
       .distinctUntilChanged()
-      .filter { it }
+      .filter { it > 0 }
       .collect {
         if (enabledState.value) onLoadMoreState.value()
       }

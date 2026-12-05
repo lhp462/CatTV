@@ -27,6 +27,8 @@ android {
     versionCode = 7
     versionName = "1.4.0"
 
+    resourceConfigurations += listOf("zh", "zh-rCN")
+
     ndk {
       abiFilters += listOf("arm64-v8a", "armeabi-v7a")
     }

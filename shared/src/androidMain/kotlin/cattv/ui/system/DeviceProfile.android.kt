@@ -18,6 +18,8 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import cattv.net.SharedOkHttp
 import java.time.LocalTime
 import kotlin.math.roundToInt
@@ -31,17 +33,56 @@ private tailrec fun Context.findHostActivity(): Activity? = when (this) {
   else -> null
 }
 
-fun isLowSpecAndroidDevice(context: Context): Boolean {
-  val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-  if (am?.isLowRamDevice == true) return true
-  val memInfo = ActivityManager.MemoryInfo()
-  am?.getMemoryInfo(memInfo)
-  val totalMb = if (memInfo.totalMem > 0L) memInfo.totalMem / (1024L * 1024L) else Long.MAX_VALUE
-  val cores = Runtime.getRuntime().availableProcessors()
-  return totalMb <= 2200L || (cores <= 4 && totalMb <= 2800L)
+enum class DeviceMemoryTier {
+  Low,
+  Standard,
+  High,
+}
+
+@Volatile private var cachedMemoryTier: DeviceMemoryTier? = null
+
+fun deviceMemoryTier(context: Context): DeviceMemoryTier {
+  cachedMemoryTier?.let { return it }
+  val appCtx = context.applicationContext ?: context
+  val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+  val tier = if (am?.isLowRamDevice == true) {
+    DeviceMemoryTier.Low
+  } else {
+    val memInfo = ActivityManager.MemoryInfo()
+    am?.getMemoryInfo(memInfo)
+    val totalMb = if (memInfo.totalMem > 0L) memInfo.totalMem / (1024L * 1024L) else Long.MAX_VALUE
+    when {
+      // 2 GB RAM devices typically report 1500-1950 MB Linux MemTotal after CMA/VPU carveouts;
+      // 3 GB smart TVs (e.g. quad-core MT9653/MT9652) report ~2350-2850 MB and belong to Standard tier.
+      totalMb <= 2_050L -> DeviceMemoryTier.Low
+      totalMb <= 3_600L -> DeviceMemoryTier.Standard
+      else -> DeviceMemoryTier.High
+    }
+  }
+  cachedMemoryTier = tier
+  return tier
+}
+
+fun isLowSpecAndroidDevice(context: Context): Boolean = deviceMemoryTier(context) == DeviceMemoryTier.Low
+
+fun isSystemAndroidTv(context: Context): Boolean {
+  val appCtx = context.applicationContext ?: context
+  val config = appCtx.resources.configuration
+  val pm = appCtx.packageManager
+  val uiModeManager = appCtx.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+  val isTelevisionMode =
+    (config.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION ||
+      uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+  val hasLeanback = pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+  val hasTouch = pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+  val hasDpadNav = config.navigation == Configuration.NAVIGATION_DPAD
+  return isTelevisionMode || hasLeanback || (!hasTouch && hasDpadNav)
 }
 
 fun sharedImageOkHttpClient(): OkHttpClient = SharedOkHttp.imageClient
+
+@Composable
+actual fun currentScreenHeightDp(): Dp = LocalConfiguration.current.screenHeightDp.dp
 
 actual fun formatCurrentClockHm(): String {
   val now = LocalTime.now()
@@ -73,13 +114,24 @@ actual fun rememberPlayerSystemController(): PlayerSystemController {
         val winAttr = activity?.window?.attributes?.screenBrightness
           ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         if (winAttr in 0.0f..1.0f) return winAttr
+        // Android 10+ AOSP standard normalized float brightness (works across Xiaomi/OPPO/vivo/Samsung/Pixel
+        // without vendor-specific integer max-range tables).
+        val floatSys = runCatching {
+          Settings.System.getFloat(context.contentResolver, "screen_brightness_float")
+        }.getOrNull()
+        if (floatSys != null && floatSys.isFinite() && floatSys in 0.0f..1.0f) {
+          return floatSys.coerceIn(0.05f, 1.0f)
+        }
         val sys = runCatching {
           Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
         }.getOrNull() ?: return 0.5f
         val maxVal = when {
           maxSystemBrightness != null && maxSystemBrightness >= sys -> maxSystemBrightness
           sys <= 255 -> 255f
-          else -> return 0.5f
+          sys <= 1023 -> 1023f
+          sys <= 4095 -> 4095f
+          sys <= 16383 -> 16383f
+          else -> 65535f
         }
         return (sys / maxVal).coerceIn(0.05f, 1.0f)
       }
@@ -141,8 +193,6 @@ actual fun rememberHardwareDeviceCapabilities(): HardwareDeviceCapabilities {
       hasTouchscreen = hasTouch,
       hasCamera = hasCamera,
       isLowSpecDevice = isLowSpec,
-      // Android 8.0-8.1 (API 26-27) GPU drivers misbehave with Offscreen card layers, and 1-2 GB TV boxes cannot spare VRAM.
-      supportsIdleCardLayerCache = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !isLowSpec,
     )
   }
 }

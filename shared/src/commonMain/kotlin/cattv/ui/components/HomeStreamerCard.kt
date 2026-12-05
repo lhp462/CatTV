@@ -98,15 +98,14 @@ fun HomeStreamerCard(
         shadowElevation = if (isDark) 0.dp else 2.dp,
         border = BorderStroke(1.dp, border),
       ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
+        Box(modifier = Modifier.matchParentSize()) {
+          Box(modifier = Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
+            Text(text = streamer.name.take(1), style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
+          }
           if (cover != null) {
-            NetworkImage(url = cover, contentDescription = streamer.title, modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+            NetworkImage(url = cover, contentDescription = streamer.title, modifier = Modifier.matchParentSize())
             if (offline) {
               Box(modifier = Modifier.matchParentSize().background(HOME_OFFLINE_OVERLAY))
-            }
-          } else {
-            Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f), contentAlignment = Alignment.Center) {
-              Text(text = streamer.name.take(1), style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
             }
           }
           Box(

@@ -3,12 +3,20 @@
   <!-- HTTP live FLV/HLS CDN streams and LAN sync require cleartext support. -->
   <base-config cleartextTrafficPermitted="true" />
 
-  <!-- Lock GitHub API and APK release download domains strictly to HTTPS. -->
+  <!-- Lock GitHub API, APK release downloads, and platform auth/API hosts strictly to HTTPS. -->
   <domain-config cleartextTrafficPermitted="false">
     <domain includeSubdomains="true">github.com</domain>
     <domain includeSubdomains="true">api.github.com</domain>
     <domain includeSubdomains="true">objects.githubusercontent.com</domain>
     <domain includeSubdomains="true">release-assets.githubusercontent.com</domain>
     <domain includeSubdomains="true">githubusercontent.com</domain>
+    <domain includeSubdomains="false">passport.bilibili.com</domain>
+    <domain includeSubdomains="false">api.bilibili.com</domain>
+    <domain includeSubdomains="false">api.live.bilibili.com</domain>
+    <domain includeSubdomains="false">passport.douyu.com</domain>
+    <domain includeSubdomains="false">www.douyu.com</domain>
+    <domain includeSubdomains="false">m.douyu.com</domain>
+    <domain includeSubdomains="false">live.douyin.com</domain>
+    <domain includeSubdomains="false">mp.huya.com</domain>
   </domain-config>
 </network-security-config>

@@ -20,7 +20,6 @@ kotlin {
       dependencies {
         implementation(compose.runtime)
         implementation(compose.foundation)
-        implementation(compose.material)
         implementation(compose.material3)
         implementation(compose.materialIconsExtended)
         implementation(compose.ui)
@@ -40,13 +39,6 @@ kotlin {
         val ktorVersion = "2.3.12"
         implementation("io.ktor:ktor-client-okhttp:$ktorVersion")
         implementation("io.ktor:ktor-client-logging:$ktorVersion")
-        implementation("io.ktor:ktor-server-core:$ktorVersion") {
-          exclude(group = "org.fusesource.jansi")
-        }
-        implementation("io.ktor:ktor-server-cio:$ktorVersion") {
-          exclude(group = "org.fusesource.jansi")
-        }
-        implementation("io.ktor:ktor-server-content-negotiation:$ktorVersion")
         api("com.squareup.okhttp3:okhttp:4.12.0")
         api("io.coil-kt:coil-compose:2.6.0")
         implementation("com.google.zxing:core:3.5.3")
@@ -62,6 +54,19 @@ kotlin {
         implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
         implementation("androidx.media3:media3-extractor:$media3Version")
         implementation("androidx.media3:media3-effect:$media3Version")
+      }
+    }
+
+    val commonTest by getting {
+      dependencies {
+        implementation(kotlin("test"))
+        implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+      }
+    }
+
+    val androidUnitTest by getting {
+      dependencies {
+        implementation("junit:junit:4.13.2")
       }
     }
   }

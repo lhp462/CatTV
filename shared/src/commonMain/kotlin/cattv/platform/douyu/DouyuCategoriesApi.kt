@@ -3,6 +3,7 @@ package cattv.platform.douyu
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.request.get
+import io.ktor.http.isSuccess
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -10,7 +11,9 @@ class DouyuCategoriesApi(
   private val client: HttpClient,
 ) {
   suspend fun fetchCateList(): DouyuCateListResponse {
-    return client.get("https://m.douyu.com/api/cate/list").body()
+    val resp = client.get("https://m.douyu.com/api/cate/list")
+    if (!resp.status.isSuccess()) return DouyuCateListResponse(code = resp.status.value)
+    return resp.body()
   }
 }
 

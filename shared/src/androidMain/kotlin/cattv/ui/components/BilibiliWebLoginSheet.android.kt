@@ -3,6 +3,7 @@ package cattv.ui.components
 import android.annotation.SuppressLint
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -27,14 +28,44 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import java.util.Locale
 
 private const val BILIBILI_LOGIN_URL = "https://passport.bilibili.com/login"
 private const val BILIBILI_COOKIE_PROBE_URL = "https://www.bilibili.com"
 private const val BILIBILI_COOKIE_PROBE_URL_2 = "https://passport.bilibili.com"
 
+private val BILIBILI_ALLOWED_HOSTS = setOf(
+  "bilibili.com",
+  "biligame.com",
+  "hdslb.com",
+  "biliapi.net",
+  "biliapi.com",
+  "geetest.com",
+  "gtimg.com",
+  "163.com",
+)
+
+private fun isAllowedBilibiliWebUrl(rawUrl: String?): Boolean {
+  val uri = runCatching { android.net.Uri.parse(rawUrl ?: return false) }.getOrNull() ?: return false
+  if (!uri.scheme.equals("https", ignoreCase = true)) return false
+  val host = uri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return false
+  return BILIBILI_ALLOWED_HOSTS.any { allowed -> host == allowed || host.endsWith(".$allowed") }
+}
+
 private fun hasRequiredBilibiliCookies(cookieHeader: String?): Boolean {
-  val raw = cookieHeader?.lowercase().orEmpty()
-  return raw.contains("sessdata=") && raw.contains("bili_jct=")
+  if (cookieHeader.isNullOrBlank()) return false
+  var hasSessdata = false
+  var hasJct = false
+  for (part in cookieHeader.split(';')) {
+    val idx = part.indexOf('=')
+    if (idx <= 0) continue
+    val k = part.substring(0, idx).trim()
+    val v = part.substring(idx + 1).trim()
+    if (v.isEmpty() || v.equals("deleted", ignoreCase = true)) continue
+    if (k.equals("SESSDATA", ignoreCase = true)) hasSessdata = true
+    if (k.equals("bili_jct", ignoreCase = true)) hasJct = true
+  }
+  return hasSessdata && hasJct
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -82,8 +113,22 @@ actual fun BilibiliWebLoginSheet(
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            @Suppress("DEPRECATION")
+            settings.allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            settings.allowUniversalAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            settings.saveFormData = false
             settings.userAgentString = settings.userAgentString + " CatTV"
             webViewClient = object : WebViewClient() {
+              override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString()
+                return !isAllowedBilibiliWebUrl(url)
+              }
+
               override fun onPageFinished(view: WebView?, url: String?) {
                 probeAndMaybeFinish()
               }
@@ -93,15 +138,16 @@ actual fun BilibiliWebLoginSheet(
           }
         },
         onRelease = { view ->
-          runCatching {
-            (view.parent as? ViewGroup)?.removeView(view)
-            view.webViewClient = WebViewClient()
-            view.stopLoading()
-            view.loadUrl("about:blank")
-            view.clearHistory()
-            view.clearCache(true)
-            view.removeAllViews()
-            view.destroy()
+          try {
+            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+            runCatching { view.webViewClient = WebViewClient() }
+            runCatching { view.stopLoading() }
+            runCatching { view.loadUrl("about:blank") }
+            runCatching { view.clearHistory() }
+            runCatching { view.clearCache(true) }
+            runCatching { view.removeAllViews() }
+          } finally {
+            runCatching { view.destroy() }
           }
         },
         modifier = Modifier

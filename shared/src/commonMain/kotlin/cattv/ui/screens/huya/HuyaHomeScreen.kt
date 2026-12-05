@@ -1,31 +1,24 @@
 package cattv.ui.screens.huya
 
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import cattv.model.Platform
-import cattv.model.Streamer
 import cattv.repo.HuyaCate1
 import cattv.repo.HuyaCate2
-import cattv.repo.PagedResult
 import cattv.state.AppState
-import cattv.state.PlatformCatalogSnapshot
 import cattv.state.SubscribedPartition
 import cattv.ui.components.CatalogPillOption
-import cattv.ui.components.LazyGridLoadMoreEffect
 import cattv.ui.components.PlatformCatalogView
+import cattv.ui.screens.CatalogLoadMoreBinder
+import cattv.ui.screens.rememberCatalogFeedController
 import cattv.util.suspendRunCatching
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 
 private const val PAGE_SIZE = 20
 private const val HUYA_CACHE_KEY = "catalog:Huya"
@@ -35,132 +28,64 @@ fun HuyaHomeScreen(
   appState: AppState,
   modifier: Modifier = Modifier,
 ) {
-  val initialSnap = remember { appState.getCatalogSnapshot(HUYA_CACHE_KEY) }
-
-  var categories: List<HuyaCate1> by remember { mutableStateOf(emptyList()) }
-  var selectedCate1: HuyaCate1? by remember { mutableStateOf(null) }
-  var selectedCate2: HuyaCate2? by remember { mutableStateOf(null) }
-
-  var rooms by remember { mutableStateOf<List<Streamer>>(initialSnap?.rooms.orEmpty()) }
-  var loading by remember { mutableStateOf(initialSnap == null) }
-  var loadingMore by remember { mutableStateOf(false) }
-  var hasMore by remember { mutableStateOf(initialSnap?.hasMore ?: true) }
-  var page by remember { mutableIntStateOf(initialSnap?.page ?: 1) }
-  var refreshing by remember { mutableStateOf(false) }
-  var skipInitialFetch by remember { mutableStateOf(initialSnap != null) }
-
-  var loadJob by remember { mutableStateOf<Job?>(null) }
-  var requestGen by remember { mutableIntStateOf(0) }
-
-  val gridState = rememberLazyGridState(
-    initialFirstVisibleItemIndex = initialSnap?.firstVisibleIndex ?: 0,
-    initialFirstVisibleItemScrollOffset = initialSnap?.firstVisibleOffset ?: 0,
+  val feed = rememberCatalogFeedController(
+    appState = appState,
+    cacheKey = HUYA_CACHE_KEY,
+    initialPage = 1,
   )
-  val scope = rememberCoroutineScope()
+  val initialSnap = feed.initialSnapshot
 
-  DisposableEffect(Unit) {
-    onDispose {
-      loadJob?.cancel()
-      loadJob = null
-      appState.updateCatalogScrollPosition(
-        cacheKey = HUYA_CACHE_KEY,
-        firstVisibleIndex = gridState.firstVisibleItemIndex,
-        firstVisibleOffset = gridState.firstVisibleItemScrollOffset,
-      )
+  val cachedInitial = remember { appState.repo.peekCachedHuyaCategories().orEmpty() }
+  val initialC1 = remember(cachedInitial, initialSnap) {
+    if (cachedInitial.isEmpty()) null
+    else if (initialSnap != null) cachedInitial.firstOrNull { it.name == initialSnap.primaryKey } ?: cachedInitial.firstOrNull()
+    else {
+      val savedGid = appState.currentPartition?.takeIf { it.platform == Platform.Huya }?.id?.substringAfter("huya:", "")?.takeIf { it.isNotBlank() }
+      cachedInitial.firstOrNull { c1 -> savedGid != null && c1.cate2List.any { it.gid == savedGid } } ?: cachedInitial.firstOrNull()
+    }
+  }
+  val initialC2 = remember(initialC1, initialSnap) {
+    if (initialC1 == null) null
+    else if (initialSnap != null) initialC1.cate2List.firstOrNull { it.gid == initialSnap.secondaryKey } ?: initialC1.cate2List.firstOrNull()
+    else {
+      val savedGid = appState.currentPartition?.takeIf { it.platform == Platform.Huya }?.id?.substringAfter("huya:", "")?.takeIf { it.isNotBlank() }
+      initialC1.cate2List.firstOrNull { it.gid == savedGid } ?: initialC1.cate2List.firstOrNull()
     }
   }
 
-  fun triggerLoadPage(
-    reset: Boolean,
-    scrollTopOnComplete: Boolean = false,
-    isRefresh: Boolean = false,
-  ): Job? {
+  var categories: List<HuyaCate1> by remember { mutableStateOf(cachedInitial) }
+  var selectedCate1: HuyaCate1? by remember { mutableStateOf(initialC1) }
+  var selectedCate2: HuyaCate2? by remember { mutableStateOf(initialC2) }
+  var categoryReloadTrigger by remember { mutableIntStateOf(0) }
+
+  fun triggerLoadPage(reset: Boolean, scrollTopOnComplete: Boolean = false, isRefresh: Boolean = false): Job? {
     val cate1 = selectedCate1
     val gid = selectedCate2?.gid ?: run {
-      if (reset) {
-        loading = false
-        if (isRefresh) refreshing = false
-        appState.platformSwitchLoading = false
-      }
+      if (reset) feed.finishWithoutCategory()
       return null
     }
-
-    if (!reset && (loading || loadingMore || !hasMore || loadJob?.isActive == true)) {
-      return null
+    return feed.loadPage(
+      reset = reset,
+      primaryKey = cate1?.name,
+      secondaryKey = gid,
+      scrollTopOnComplete = scrollTopOnComplete,
+      isRefresh = isRefresh,
+    ) { fetchPage, _, _ ->
+      appState.repo.fetchHuyaLiveList(gid = gid, page = fetchPage, limit = PAGE_SIZE)
     }
-
-    val myGen = if (reset) {
-      loadJob?.cancel()
-      requestGen += 1
-      rooms = emptyList()
-      hasMore = true
-      page = 1
-      loading = true
-      loadingMore = false
-      if (isRefresh) refreshing = true
-      requestGen
-    } else {
-      loadingMore = true
-      requestGen
-    }
-
-    val fetchPage = page
-    val job = scope.launch {
-      try {
-        val resp: PagedResult<Streamer> = suspendRunCatching {
-          appState.repo.fetchHuyaLiveList(gid = gid, page = fetchPage, limit = PAGE_SIZE)
-        }.getOrElse { PagedResult(emptyList(), total = null) }
-
-        ensureActive()
-        if (myGen != requestGen) return@launch
-
-        val incoming = resp.items
-        val old = if (reset) emptyList() else rooms
-        val (merged, addedCount) = if (reset) {
-          val unique = incoming.distinctBy { it.roomId }
-          unique to unique.size
-        } else {
-          val existing = old.asSequence().map { it.roomId }.toHashSet()
-          val added = incoming.filter { existing.add(it.roomId) }
-          (old + added) to added.size
-        }
-        rooms = merged
-        hasMore = incoming.isNotEmpty() && addedCount > 0
-        page = fetchPage + 1
-        appState.saveCatalogSnapshot(
-          cacheKey = HUYA_CACHE_KEY,
-          snapshot = PlatformCatalogSnapshot(
-            primaryKey = cate1?.name,
-            secondaryKey = gid,
-            rooms = merged,
-            page = page,
-            hasMore = hasMore,
-            firstVisibleIndex = if (reset) 0 else gridState.firstVisibleItemIndex,
-            firstVisibleOffset = if (reset) 0 else gridState.firstVisibleItemScrollOffset,
-          ),
-        )
-        if (scrollTopOnComplete) {
-          gridState.scrollToItem(0)
-        }
-      } finally {
-        if (myGen == requestGen) {
-          if (reset) loading = false else loadingMore = false
-          if (isRefresh) refreshing = false
-          if (reset) appState.platformSwitchLoading = false
-        }
-      }
-    }
-    loadJob = job
-    return job
   }
 
-  LaunchedEffect(Unit) {
-    if (initialSnap == null) loading = true
-    val data = suspendRunCatching { appState.repo.fetchHuyaCategories() }
-      .onFailure {
-        loading = false
+  LaunchedEffect(categoryReloadTrigger) {
+    if (categories.isNotEmpty() && categoryReloadTrigger == 0) {
+      if (initialSnap != null) {
+        feed.loading = false
         appState.platformSwitchLoading = false
       }
+      return@LaunchedEffect
+    }
+    if (initialSnap == null) feed.loading = true
+    val data = suspendRunCatching { appState.repo.fetchHuyaCategories() }
+      .onFailure { feed.finishWithoutCategory() }
       .getOrNull() ?: return@LaunchedEffect
     categories = data
 
@@ -169,70 +94,41 @@ fun HuyaHomeScreen(
       val c2 = c1?.cate2List?.firstOrNull { it.gid == initialSnap.secondaryKey } ?: c1?.cate2List?.firstOrNull()
       selectedCate1 = c1
       selectedCate2 = c2
-      loading = false
+      feed.loading = false
       appState.platformSwitchLoading = false
       return@LaunchedEffect
     }
 
-    val savedGid = appState.currentPartition
-      ?.takeIf { it.platform == Platform.Huya }
-      ?.id
-      ?.substringAfter("huya:", missingDelimiterValue = "")
-      ?.takeIf { it.isNotBlank() }
-
+    val savedGid = appState.currentPartition?.takeIf { it.platform == Platform.Huya }?.id?.substringAfter("huya:", "")?.takeIf { it.isNotBlank() }
     val saved = savedGid?.let { gid ->
-      data.asSequence().mapNotNull { c1 ->
-        val c2 = c1.cate2List.firstOrNull { it.gid == gid }
-        c2?.let { c1 to it }
-      }.firstOrNull()
+      data.asSequence().mapNotNull { c1 -> c1.cate2List.firstOrNull { it.gid == gid }?.let { c1 to it } }.firstOrNull()
     }
-
     selectedCate1 = saved?.first ?: data.firstOrNull()
     selectedCate2 = saved?.second ?: selectedCate1?.cate2List?.firstOrNull()
-    if (selectedCate2 == null) {
-      loading = false
-      appState.platformSwitchLoading = false
-    }
+    if (selectedCate2 == null) feed.finishWithoutCategory()
   }
 
   LaunchedEffect(selectedCate2?.gid) {
     val cate2 = selectedCate2 ?: return@LaunchedEffect
-    appState.currentPartition = SubscribedPartition(
-      id = "huya:${cate2.gid}",
-      name = cate2.name,
-      platform = Platform.Huya,
-    )
-    if (skipInitialFetch) {
-      skipInitialFetch = false
-      loading = false
+    appState.currentPartition = SubscribedPartition(id = "huya:${cate2.gid}", name = cate2.name, platform = Platform.Huya)
+    if (feed.skipInitialFetch) {
+      feed.skipInitialFetch = false
+      feed.loading = false
       appState.platformSwitchLoading = false
       return@LaunchedEffect
     }
     triggerLoadPage(reset = true, scrollTopOnComplete = true)?.join()
   }
 
-  LazyGridLoadMoreEffect(
-    gridState = gridState,
-    enabled = !loading && !loadingMore && hasMore,
-    itemCount = rooms.size,
-  ) {
+  CatalogLoadMoreBinder(controller = feed) {
     triggerLoadPage(reset = false)?.join()
   }
 
-  val currentPartition: SubscribedPartition? = selectedCate2?.let {
-    SubscribedPartition(
-      id = "huya:${it.gid}",
-      name = it.name,
-      platform = Platform.Huya,
-    )
+  val currentPartition = selectedCate2?.let {
+    SubscribedPartition(id = "huya:${it.gid}", name = it.name, platform = Platform.Huya)
   }
-
-  val primaryOptions = remember(categories) {
-    categories.map { CatalogPillOption(key = it.name, label = it.name) }
-  }
-  val secondaryOptions = remember(selectedCate1) {
-    selectedCate1?.cate2List.orEmpty().map { CatalogPillOption(key = it.gid, label = it.name) }
-  }
+  val primaryOptions = remember(categories) { categories.map { CatalogPillOption(key = it.name, label = it.name) } }
+  val secondaryOptions = remember(selectedCate1) { selectedCate1?.cate2List.orEmpty().map { CatalogPillOption(key = it.gid, label = it.name) } }
 
   PlatformCatalogView(
     appState = appState,
@@ -242,9 +138,7 @@ fun HuyaHomeScreen(
     onSelectPrimary = { key ->
       val c1 = categories.firstOrNull { it.name == key } ?: return@PlatformCatalogView
       if (selectedCate1?.name == c1.name) return@PlatformCatalogView
-      loadJob?.cancel()
-      requestGen += 1
-      skipInitialFetch = false
+      feed.cancelPendingLoad()
       selectedCate1 = c1
       selectedCate2 = c1.cate2List.firstOrNull()
     },
@@ -253,23 +147,25 @@ fun HuyaHomeScreen(
     onSelectSecondary = { key ->
       val next = selectedCate1?.cate2List?.firstOrNull { it.gid == key } ?: return@PlatformCatalogView
       if (selectedCate2?.gid == next.gid) return@PlatformCatalogView
-      loadJob?.cancel()
-      requestGen += 1
-      skipInitialFetch = false
+      feed.cancelPendingLoad()
       selectedCate2 = next
     },
     currentPartition = currentPartition,
-    rooms = rooms,
-    loading = loading,
-    loadingMore = loadingMore,
-    hasMore = hasMore,
-    refreshing = refreshing,
+    rooms = feed.rooms,
+    loading = feed.loading,
+    loadingMore = feed.loadingMore,
+    hasMore = feed.hasMore,
+    refreshing = feed.refreshing,
     onRefresh = {
-      if (refreshing || loading) return@PlatformCatalogView
-      skipInitialFetch = false
-      triggerLoadPage(reset = true, scrollTopOnComplete = true, isRefresh = true)
+      if (feed.refreshing || feed.loading) return@PlatformCatalogView
+      feed.skipInitialFetch = false
+      if (categories.isEmpty() || selectedCate2 == null) {
+        categoryReloadTrigger += 1
+      } else {
+        triggerLoadPage(reset = true, scrollTopOnComplete = true, isRefresh = true)
+      }
     },
-    gridState = gridState,
+    gridState = feed.gridState,
     modifier = modifier,
   )
 }

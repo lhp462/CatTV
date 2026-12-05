@@ -401,6 +401,31 @@ internal object Tars {
       }
     }
 
+    fun forEachStructInList(tag: Int, depth: Int = 0, reader: (StructReader) -> Unit) {
+      if (structDepth + depth >= MAX_DEPTH) error("TARS max nesting depth exceeded")
+      val type = skipToTag(tag, depth)
+      if (type != TYPE_LIST) return
+      val len = readInt32(0, required = true, defaultValue = 0, depth = depth + 1)
+      if (len <= 0) return
+      if (len > remaining()) error("TARS bad struct list len=$len")
+      for (i in 0 until len) {
+        val elemHead = readPackedHead()
+        val elemType = elemHead and 0xff
+        if (elemType == TYPE_STRUCT_BEGIN) {
+          structDepth += 1
+          try {
+            val sr = StructReader(this, depth + 1)
+            reader(sr)
+            sr.finish()
+          } finally {
+            structDepth -= 1
+          }
+        } else {
+          skipField(elemType, depth + 1)
+        }
+      }
+    }
+
     fun <T> readStructList(tag: Int, depth: Int = 0, reader: (StructReader) -> T): List<T> {
       if (structDepth + depth >= MAX_DEPTH) error("TARS max nesting depth exceeded")
       val type = skipToTag(tag, depth)

@@ -51,6 +51,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -237,7 +238,7 @@ private fun TvRootLayout(
     onExitPending = { exitConfirmPending = true },
   )
 
-  val liveFollowedCount = appState.followedStreamers.count { it.isLive }
+  val liveFollowedCount = appState.liveFollowedCount
   val palette = MaterialTheme.catTv
   val railScrimBrush = remember(palette) {
     Brush.horizontalGradient(
@@ -288,6 +289,12 @@ private fun TvRootLayout(
           Screen.Search -> SearchScreen(
             modifier = Modifier.fillMaxSize(),
             appState = appState,
+            bilibiliLoggedIn = bilibiliLoggedIn,
+            onOpenBilibiliLogin = onOpenBilibiliLogin,
+            onLogoutBilibili = onLogoutBilibili,
+            douyuLoggedIn = douyuLoggedIn,
+            onOpenDouyuLogin = onOpenDouyuLogin,
+            onLogoutDouyu = onLogoutDouyu,
           )
           Screen.Sync -> SyncScreen(
             modifier = Modifier.fillMaxSize(),
@@ -310,7 +317,6 @@ private fun TvRootLayout(
       currentScreen = appState.currentScreen,
       selectedPlatform = appState.selectedPlatform,
       liveFollowedCount = liveFollowedCount,
-      switchingLoading = appState.platformSwitchLoading,
       focusActiveItemSignal = focusRailSignal,
       onRailFocusChanged = { if (railFocusState.value != it) railFocusState.value = it },
       onHomeClick = appState::openHome,
@@ -319,6 +325,7 @@ private fun TvRootLayout(
       onSyncClick = appState::openSync,
       onSettingsClick = appState::openSettings,
       hasUpdate = updateSession.hasAvailableUpdate,
+      overscanSafeArea = appState.tvOverscanSafeArea,
       modifier = Modifier.align(Alignment.CenterStart),
     )
 
@@ -504,7 +511,6 @@ private fun MobileRootLayout(
           selectedPlatform = appState.selectedPlatform,
           onHomeClick = appState::openHome,
           onPlatformClick = appState::selectPlatform,
-          switchingLoading = appState.platformSwitchLoading,
           requestHomeFocusSignal = requestHomeDockFocusSignal,
           onDockFocusChanged = { dockHasFocus = it },
         )
@@ -555,6 +561,12 @@ private fun MobileRootLayout(
         Screen.Search -> SearchScreen(
           modifier = Modifier.padding(padding),
           appState = appState,
+          bilibiliLoggedIn = bilibiliLoggedIn,
+          onOpenBilibiliLogin = onOpenBilibiliLogin,
+          onLogoutBilibili = onLogoutBilibili,
+          douyuLoggedIn = douyuLoggedIn,
+          onOpenDouyuLogin = onOpenDouyuLogin,
+          onLogoutDouyu = onLogoutDouyu,
         )
         Screen.Sync -> SyncScreen(
           modifier = Modifier.padding(padding),
@@ -660,18 +672,20 @@ private fun HubTopBar(
           shadowElevation = 0.dp,
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)),
         ) {
-          Row(modifier = Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
             Icon(
               imageVector = Icons.Default.Search,
-              contentDescription = "搜索",
+              contentDescription = null,
               tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-              modifier = Modifier.padding(top = 12.dp),
             )
             Text(
               text = "搜索直播、主播",
               color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
               style = MaterialTheme.typography.bodyMedium,
-              modifier = Modifier.padding(top = 12.dp),
             )
             Spacer(modifier = Modifier.width(8.dp))
           }
@@ -799,7 +813,10 @@ private fun TvRailScrim(visibleState: State<Boolean>, brush: Brush) {
     animationSpec = tween(durationMillis = 200),
     label = "railScrim",
   )
-  if (!visible && alpha.value <= 0.01f) return
+  val shouldCompose by remember(alpha) {
+    derivedStateOf { visibleState.value || alpha.value > 0.01f }
+  }
+  if (!shouldCompose) return
   Box(
     modifier = Modifier
       .fillMaxHeight()

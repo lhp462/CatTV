@@ -22,11 +22,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -34,30 +34,26 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import cattv.theme.catTv
 import cattv.ui.system.LocalIsTv
-import kotlinx.coroutines.delay
-
-data class TvCategoryPickerItem(
-  val key: String,
-  val label: String,
-  val selected: Boolean,
-  val onClick: () -> Unit,
-)
 
 @Composable
 fun TvCategoryPickerDialog(
   title: String,
-  items: List<TvCategoryPickerItem>,
+  items: List<CatalogPillOption>,
+  selectedKey: String?,
+  onSelect: (String) -> Unit,
   onDismissRequest: () -> Unit,
 ) {
   val isTv = LocalIsTv
-  val selectedIndex = remember(items) { items.indexOfFirst { it.selected }.coerceAtLeast(0) }
+  val selectedIndex = remember(items, selectedKey) {
+    items.indexOfFirst { it.key == selectedKey }.coerceAtLeast(0)
+  }
   val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = (selectedIndex - 4).coerceAtLeast(0))
+  val firstVisibleIndex by remember { derivedStateOf { gridState.firstVisibleItemIndex } }
   val targetFocusRequester = remember { FocusRequester() }
   val fallbackFocusRequester = remember { FocusRequester() }
   var dialogHasFocus by remember { mutableStateOf(false) }
@@ -67,24 +63,18 @@ fun TvCategoryPickerDialog(
     runCatching {
       gridState.scrollToItem((selectedIndex - 4).coerceAtLeast(0))
     }
-    repeat(14) { attempt ->
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      runCatching { targetFocusRequester.requestFocus() }
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      runCatching { fallbackFocusRequester.requestFocus() }
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      delay(if (attempt < 5) 20L else 35L)
-    }
+    requestFocusWithRetry(
+      primary = targetFocusRequester,
+      fallback = fallbackFocusRequester,
+      hasFocus = { dialogHasFocus },
+      maxAttempts = 14,
+    )
   }
 
   Dialog(
     onDismissRequest = onDismissRequest,
     properties = DialogProperties(usePlatformDefaultWidth = false),
   ) {
-    // Use pointerInput (not .clickable) so backdrop & card container NEVER act as hidden TV D-pad focus traps.
     Box(
       modifier = Modifier
         .fillMaxSize()
@@ -144,13 +134,13 @@ fun TvCategoryPickerDialog(
             itemsIndexed(items, key = { _, it -> it.key }) { index, item ->
               val focusMod = when {
                 index == selectedIndex -> Modifier.focusRequester(targetFocusRequester)
-                index == gridState.firstVisibleItemIndex -> Modifier.focusRequester(fallbackFocusRequester)
+                index == firstVisibleIndex -> Modifier.focusRequester(fallbackFocusRequester)
                 else -> Modifier
               }
               CategoryPill(
                 label = item.label,
-                selected = item.selected,
-                onClick = item.onClick,
+                selected = item.key == selectedKey,
+                onClick = { onSelect(item.key) },
                 modifier = Modifier
                   .fillMaxWidth()
                   .then(focusMod),

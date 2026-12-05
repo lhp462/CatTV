@@ -6,6 +6,12 @@ import cattv.ui.player.VideoRenderMode
 import cattv.ui.player.VideoSharpenMode
 import cattv.ui.system.UiFormFactorMode
 import cattv.util.AppLog
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
@@ -16,17 +22,60 @@ class SubscriptionStoreAndroid(
 ) : SubscriptionStore {
   private val prefs = appContext.getSharedPreferences("cattv_subscriptions", Context.MODE_PRIVATE)
   private val json = Json { ignoreUnknownKeys = true }
+  // Synchronous in-memory cache preserving strict read-after-write consistency across rapid Activity recreation.
+  private val listCache = ConcurrentHashMap<String, List<*>>()
+
+  // Ordered single-lane IO writer: keeps JSON serialization completely off the UI thread while preserving write order.
+  @OptIn(ExperimentalCoroutinesApi::class)
+  private val ioWriterScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
+  init {
+    val currentSchema = prefs.getInt(KEY_SCHEMA_VERSION, 0)
+    if (currentSchema < CURRENT_SCHEMA_VERSION) {
+      prefs.edit().putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION).apply()
+    }
+  }
 
   private fun <T> decodeListOrEmpty(key: String, serializer: KSerializer<T>): List<T> {
-    val raw = prefs.getString(key, null)?.takeIf { it.isNotBlank() } ?: return emptyList()
-    return runCatching { json.decodeFromString(ListSerializer(serializer), raw) }
-      .getOrElse { err ->
-        AppLog.e(TAG, "failed to decode $key; backing up corrupt JSON", err)
-        runCatching {
-          prefs.edit().putString("${key}_corrupt_backup", raw).apply()
+    listCache[key]?.let { cached ->
+      @Suppress("UNCHECKED_CAST")
+      return cached as List<T>
+    }
+    val raw = prefs.getString(key, null)?.takeIf { it.isNotBlank() }
+    val decoded = if (raw == null) {
+      emptyList()
+    } else {
+      runCatching { json.decodeFromString(ListSerializer(serializer), raw) }
+        .getOrElse { err ->
+          AppLog.e(TAG, "failed to decode $key; backing up corrupt JSON", err)
+          runCatching {
+            prefs.edit().putString("${key}_corrupt_backup", raw).apply()
+          }
+          emptyList()
         }
-        emptyList()
+    }
+    val existing = listCache.putIfAbsent(key, decoded)
+    @Suppress("UNCHECKED_CAST")
+    return (existing ?: decoded) as List<T>
+  }
+
+  private fun <T> encodeListAsync(key: String, serializer: KSerializer<T>, items: List<T>) {
+    val snapshot = items.toList()
+    listCache[key] = snapshot
+    ioWriterScope.launch {
+      runCatching {
+        val raw = json.encodeToString(ListSerializer(serializer), snapshot)
+        val committed = prefs.edit()
+          .putString(key, raw)
+          .remove("${key}_corrupt_backup")
+          .commit()
+        if (!committed) {
+          AppLog.w(TAG, "SharedPreferences commit returned false for $key")
+        }
+      }.onFailure { err ->
+        AppLog.e(TAG, "failed to encode/persist $key", err)
       }
+    }
   }
 
   private fun loadFiniteFloat(key: String, default: Float, min: Float, max: Float): Float {
@@ -61,16 +110,38 @@ class SubscriptionStoreAndroid(
     decodeListOrEmpty("followed_streamers", Streamer.serializer())
 
   override fun saveFollowedStreamers(items: List<Streamer>) {
-    val raw = json.encodeToString(ListSerializer(Streamer.serializer()), items)
-    prefs.edit().putString("followed_streamers", raw).apply()
+    encodeListAsync("followed_streamers", Streamer.serializer(), items)
   }
 
   override fun loadPinnedFollowedStreamerKeys(): List<String> =
     decodeListOrEmpty("pinned_followed_streamer_keys", String.serializer())
 
   override fun savePinnedFollowedStreamerKeys(items: List<String>) {
-    val raw = json.encodeToString(ListSerializer(String.serializer()), items)
-    prefs.edit().putString("pinned_followed_streamer_keys", raw).apply()
+    encodeListAsync("pinned_followed_streamer_keys", String.serializer(), items)
+  }
+
+  override fun saveFollowAndPinState(followed: List<Streamer>, pinnedKeys: List<String>) {
+    val followedSnap = followed.toList()
+    val pinnedSnap = pinnedKeys.toList()
+    listCache["followed_streamers"] = followedSnap
+    listCache["pinned_followed_streamer_keys"] = pinnedSnap
+    ioWriterScope.launch {
+      runCatching {
+        val rawFollowed = json.encodeToString(ListSerializer(Streamer.serializer()), followedSnap)
+        val rawPinned = json.encodeToString(ListSerializer(String.serializer()), pinnedSnap)
+        val committed = prefs.edit()
+          .putString("followed_streamers", rawFollowed)
+          .putString("pinned_followed_streamer_keys", rawPinned)
+          .remove("followed_streamers_corrupt_backup")
+          .remove("pinned_followed_streamer_keys_corrupt_backup")
+          .commit()
+        if (!committed) {
+          AppLog.w(TAG, "SharedPreferences commit returned false for follow+pin state")
+        }
+      }.onFailure { err ->
+        AppLog.e(TAG, "failed to persist follow+pin state atomically", err)
+      }
+    }
   }
 
   override fun loadLandscapeDanmakuFontScale(): Float =
@@ -101,32 +172,28 @@ class SubscriptionStoreAndroid(
     decodeListOrEmpty("subscribed_partitions", SubscribedPartition.serializer())
 
   override fun saveSubscribedPartitions(items: List<SubscribedPartition>) {
-    val raw = json.encodeToString(ListSerializer(SubscribedPartition.serializer()), items)
-    prefs.edit().putString("subscribed_partitions", raw).apply()
+    encodeListAsync("subscribed_partitions", SubscribedPartition.serializer(), items)
   }
 
   override fun loadDanmuBlockKeywords(): List<String> =
     decodeListOrEmpty("danmu_block_keywords", String.serializer())
 
   override fun saveDanmuBlockKeywords(items: List<String>) {
-    val raw = json.encodeToString(ListSerializer(String.serializer()), items)
-    prefs.edit().putString("danmu_block_keywords", raw).apply()
+    encodeListAsync("danmu_block_keywords", String.serializer(), items)
   }
 
   override fun loadSimpleModeByPlatform(): List<SimpleModeEntry> =
     decodeListOrEmpty("simple_mode_by_platform", SimpleModeEntry.serializer())
 
   override fun saveSimpleModeByPlatform(items: List<SimpleModeEntry>) {
-    val raw = json.encodeToString(ListSerializer(SimpleModeEntry.serializer()), items)
-    prefs.edit().putString("simple_mode_by_platform", raw).apply()
+    encodeListAsync("simple_mode_by_platform", SimpleModeEntry.serializer(), items)
   }
 
   override fun loadSearchHistory(): List<String> =
     decodeListOrEmpty("search_history", String.serializer())
 
   override fun saveSearchHistory(items: List<String>) {
-    val raw = json.encodeToString(ListSerializer(String.serializer()), items)
-    prefs.edit().putString("search_history", raw).apply()
+    encodeListAsync("search_history", String.serializer(), items)
   }
 
   override fun loadVideoSharpenMode(): VideoSharpenMode {
@@ -157,5 +224,7 @@ class SubscriptionStoreAndroid(
 
   private companion object {
     const val TAG = "CatTV-Prefs"
+    const val KEY_SCHEMA_VERSION = "prefs_schema_version"
+    const val CURRENT_SCHEMA_VERSION = 1
   }
 }

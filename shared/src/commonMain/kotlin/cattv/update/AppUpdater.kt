@@ -3,15 +3,19 @@ package cattv.update
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import cattv.util.suspendRunCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 
 const val GITHUB_REPO = "lhp462/CatTV"
@@ -82,7 +86,7 @@ interface AppUpdateController {
   ): String
 
   suspend fun findCachedApk(release: AppReleaseInfo): String?
-  fun installApk(apkPath: String): InstallLaunchResult
+  suspend fun installApk(apkPath: String): InstallLaunchResult
   suspend fun cleanupStaleApks()
 }
 
@@ -109,13 +113,15 @@ class AppUpdateSession(
     private set
 
   private var startupChecked = false
+  private var cleanupDeferred: Deferred<Unit>? = null
   private var checkJob: Job? = null
   private var downloadJob: Job? = null
+  private var installJob: Job? = null
   private var checkAttemptId = 0L
   private var downloadAttemptId = 0L
 
-  val hasAvailableUpdate: Boolean
-    get() = when (val s = state) {
+  val hasAvailableUpdate: Boolean by derivedStateOf {
+    when (val s = state) {
       is AppUpdateState.UpdateAvailable,
       is AppUpdateState.Downloading,
       is AppUpdateState.ReadyToInstall,
@@ -123,28 +129,39 @@ class AppUpdateSession(
       is AppUpdateState.Error -> s.release != null
       else -> false
     }
+  }
 
-  val availableRelease: AppReleaseInfo?
-    get() = when (val s = state) {
+  val availableRelease: AppReleaseInfo? by derivedStateOf {
+    when (val s = state) {
       is AppUpdateState.UpdateAvailable -> s.release
       is AppUpdateState.Downloading -> s.release
       is AppUpdateState.ReadyToInstall -> s.release
       is AppUpdateState.Error -> s.release
       else -> null
     }
+  }
 
   fun dismissStartupBanner() {
     startupBannerRelease = null
   }
 
+  private fun ensureStartupCleanupStarted(): Deferred<Unit> {
+    cleanupDeferred?.let { return it }
+    return scope.async {
+      suspendRunCatching { controller.cleanupStaleApks() }
+      Unit
+    }.also { cleanupDeferred = it }
+  }
+
   fun checkOnStartup() {
     if (startupChecked) return
     startupChecked = true
+    val cleanup = ensureStartupCleanupStarted()
     checkJob?.cancel()
     val attemptId = ++checkAttemptId
     checkJob = scope.launch {
-      // Serialize stale APK cleanup before checking cached APKs to avoid racing deletion vs cache lookup.
-      suspendRunCatching { controller.cleanupStaleApks() }
+      // Wait for decoupled startup cleanup without letting manual recheck cancel the cleanup task.
+      suspendRunCatching { cleanup.await() }
       if (checkAttemptId != attemptId) return@launch
       performCheck(manual = false, attemptId = attemptId)
     }
@@ -152,12 +169,19 @@ class AppUpdateSession(
 
   fun checkForUpdate(manual: Boolean) {
     if (state is AppUpdateState.Checking || state is AppUpdateState.Downloading) return
+    val cleanup = cleanupDeferred
     checkJob?.cancel()
+    installJob?.cancel()
+    installJob = null
     val attemptId = ++checkAttemptId
     if (manual) {
       state = AppUpdateState.Checking
     }
     checkJob = scope.launch {
+      if (cleanup != null && cleanup.isActive) {
+        suspendRunCatching { cleanup.await() }
+      }
+      if (checkAttemptId != attemptId) return@launch
       performCheck(manual = manual, attemptId = attemptId)
     }
   }
@@ -198,6 +222,8 @@ class AppUpdateSession(
     startupBannerRelease = null
     val attemptId = ++downloadAttemptId
     downloadJob?.cancel()
+    installJob?.cancel()
+    installJob = null
     // Transition synchronously BEFORE awaiting findCachedApk() so rapid double-clicks cannot spawn duplicates.
     state = AppUpdateState.Downloading(
       release = release,
@@ -209,7 +235,7 @@ class AppUpdateSession(
         val cached = suspendRunCatching { controller.findCachedApk(release) }.getOrNull()
         if (downloadAttemptId != attemptId) return@launch
         if (cached != null) {
-          launchInstall(release, cached)
+          launchInstall(release, cached, expectedDownloadAttemptId = attemptId)
           return@launch
         }
 
@@ -223,7 +249,7 @@ class AppUpdateSession(
           }
         }
         if (downloadAttemptId != attemptId) return@launch
-        launchInstall(release, apkPath)
+        launchInstall(release, apkPath, expectedDownloadAttemptId = attemptId)
       } catch (ce: CancellationException) {
         if (downloadAttemptId == attemptId && state is AppUpdateState.Downloading) {
           state = AppUpdateState.UpdateAvailable(release = release)
@@ -250,12 +276,33 @@ class AppUpdateSession(
   }
 
   fun installReady() {
+    if (installJob?.isActive == true) return
     val ready = state as? AppUpdateState.ReadyToInstall ?: return
-    launchInstall(ready.release, ready.apkPath)
+    installJob = scope.launch {
+      try {
+        launchInstall(ready.release, ready.apkPath)
+      } finally {
+        if (installJob === coroutineContext[Job]) {
+          installJob = null
+        }
+      }
+    }
   }
 
-  private fun launchInstall(release: AppReleaseInfo, apkPath: String) {
-    when (controller.installApk(apkPath)) {
+  private suspend fun launchInstall(
+    release: AppReleaseInfo,
+    apkPath: String,
+    expectedDownloadAttemptId: Long? = null,
+  ) {
+    val result = controller.installApk(apkPath)
+    if (expectedDownloadAttemptId != null && downloadAttemptId != expectedDownloadAttemptId) return
+    val stillMatchingState = when (val current = state) {
+      is AppUpdateState.ReadyToInstall -> current.release == release && current.apkPath == apkPath
+      is AppUpdateState.Downloading -> current.release == release
+      else -> false
+    }
+    if (!stillMatchingState) return
+    when (result) {
       InstallLaunchResult.Launched -> {
         state = AppUpdateState.ReadyToInstall(
           release = release,
@@ -284,11 +331,25 @@ class AppUpdateSession(
   }
 }
 
+private object ProcessUpdateSessionHolder {
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  private var cachedSession: AppUpdateSession? = null
+  private var cachedController: AppUpdateController? = null
+
+  fun getOrCreate(controller: AppUpdateController): AppUpdateSession {
+    val existing = cachedSession
+    if (existing != null && cachedController === controller) return existing
+    return AppUpdateSession(controller = controller, scope = scope).also {
+      cachedController = controller
+      cachedSession = it
+    }
+  }
+}
+
 @Composable
 fun rememberAppUpdateSession(): AppUpdateSession {
   val controller = rememberAppUpdateController()
-  val scope = rememberCoroutineScope()
-  return remember(controller, scope) { AppUpdateSession(controller, scope) }
+  return remember(controller) { ProcessUpdateSessionHolder.getOrCreate(controller) }
 }
 
 fun normalizeVersionName(raw: String): String =

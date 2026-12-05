@@ -7,11 +7,18 @@ import cattv.repo.DouyuPlayInfo
 import cattv.repo.DouyuPlayVariant
 import cattv.ui.system.DeviceMediaCapabilities
 import cattv.util.AppLog
+import cattv.util.asIntOrNull
+import cattv.util.asJsonArrayOrNull
+import cattv.util.asJsonObjectOrNull
+import cattv.util.asStringOrNull
+import cattv.util.sanitizeRoomIdSegment
 import cattv.util.suspendRunCatching
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
+import io.ktor.client.request.parameter
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.isSuccess
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Base64
@@ -94,11 +101,16 @@ class HuyaStreamUrlResolverAndroid(
     return sb.toString()
   }
 
-  private fun enforceHttp(url: String): String {
-    return when {
-      url.startsWith("http://") -> url
-      url.startsWith("https://") -> "http://${url.removePrefix("https://")}"
-      else -> url
+  /**
+   * Unconditionally downgrades Huya FLV stream URLs from HTTPS to HTTP: initial hosts like
+   * `al.flv.huya.com` / `tx.flv.huya.com` 302-redirect to underscore edge hosts whose TLS
+   * certificates fail Android hostname/SNI verification.
+   */
+  private fun normalizePlayScheme(url: String): String {
+    return if (url.startsWith("https://", ignoreCase = true)) {
+      "http://" + url.substring(8)
+    } else {
+      url
     }
   }
 
@@ -122,39 +134,68 @@ class HuyaStreamUrlResolverAndroid(
   private fun currentMillis(): Long = System.currentTimeMillis()
 
   private suspend fun fetchHtml(roomId: String, useMobileHeaders: Boolean): String {
-    val url = "https://www.huya.com/$roomId"
-    return client.get(url) {
+    val safeRoomId = sanitizeRoomIdSegment(roomId)
+    val url = "https://www.huya.com/$safeRoomId"
+    val resp = client.get(url) {
       headers {
         if (useMobileHeaders) {
-          append("User-Agent", IOS_MOBILE_UA)
+          set("User-Agent", IOS_MOBILE_UA)
           append("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
           append("Referer", "https://m.huya.com/")
         } else {
-          append("User-Agent", DESKTOP_UA)
+          set("User-Agent", DESKTOP_UA)
           append("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
           append("Referer", "https://www.huya.com/")
         }
-        append("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.6,en;q=0.4")
+        set("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.6,en;q=0.4")
         append("Cookie", HUYA_WEBH5_COOKIE)
       }
-    }.bodyAsText()
+    }
+    if (!resp.status.isSuccess()) error("Huya HTML HTTP ${resp.status.value}")
+    return resp.bodyAsText()
   }
 
   suspend fun isLive(roomId: String): Boolean = withContext(Dispatchers.IO) {
+    val safeRoomId = sanitizeRoomIdSegment(roomId)
+    if (safeRoomId.isEmpty()) return@withContext false
+
+    // Fast path: lightweight profileRoom JSON (~2 KB) instead of downloading 1-2 MB HTML twice for offline rooms.
+    val fromProfile = suspendRunCatching {
+      val resp = client.get("https://mp.huya.com/cache.php") {
+        parameter("m", "Live")
+        parameter("do", "profileRoom")
+        parameter("roomid", safeRoomId)
+        headers { set("User-Agent", DESKTOP_UA) }
+      }
+      if (!resp.status.isSuccess()) return@suspendRunCatching null
+      val root = json.parseToJsonElement(resp.bodyAsText()).asJsonObjectOrNull() ?: return@suspendRunCatching null
+      val data = root["data"].asJsonObjectOrNull() ?: return@suspendRunCatching null
+      data["profileInfo"].asJsonObjectOrNull()?.get("uid").asStringOrNull()?.let { uid ->
+        HuyaHerouiAlgo.primeAyyuid(safeRoomId, uid)
+      }
+      val liveStatus = data["liveStatus"].asStringOrNull()?.trim()
+      when {
+        liveStatus.equals("ON", ignoreCase = true) -> true
+        liveStatus.equals("OFF", ignoreCase = true) || liveStatus.equals("REPLAY", ignoreCase = true) -> false
+        else -> null
+      }
+    }.getOrNull()
+    if (fromProfile != null) return@withContext fromProfile
+
     fun hasCandidates(html: String): Boolean {
       val match = STREAM_JSON_REGEX.find(html) ?: return false
       val jsonStr = match.groupValues[1] + "}"
-      val value = runCatching { json.parseToJsonElement(jsonStr).jsonObject }.getOrNull() ?: return false
-      val dataList = value["data"]?.jsonArray ?: return false
-      val first = dataList.firstOrNull()?.jsonObject ?: return false
-      val streamInfoList = first["gameStreamInfoList"]?.jsonArray ?: return false
+      val value = runCatching { json.parseToJsonElement(jsonStr).asJsonObjectOrNull() }.getOrNull() ?: return false
+      val dataList = value["data"].asJsonArrayOrNull() ?: return false
+      val first = dataList.firstOrNull().asJsonObjectOrNull() ?: return false
+      val streamInfoList = first["gameStreamInfoList"].asJsonArrayOrNull() ?: return false
       return streamInfoList.isNotEmpty()
     }
 
-    val htmlDesktop = suspendRunCatching { fetchHtml(roomId = roomId, useMobileHeaders = false) }.getOrNull()
+    val htmlDesktop = suspendRunCatching { fetchHtml(roomId = safeRoomId, useMobileHeaders = false) }.getOrNull()
     if (htmlDesktop != null && hasCandidates(htmlDesktop)) return@withContext true
-    val htmlMobile = fetchHtml(roomId = roomId, useMobileHeaders = true)
-    hasCandidates(htmlMobile)
+    val htmlMobile = suspendRunCatching { fetchHtml(roomId = safeRoomId, useMobileHeaders = true) }.getOrNull()
+    htmlMobile != null && hasCandidates(htmlMobile)
   }
 
   private fun generateWebAntiCode(streamName: String, antiCode: String, codec: String, cdn: String): String {
@@ -169,8 +210,9 @@ class HuyaStreamUrlResolverAndroid(
     val ctype = if (isTx && rawCtype == "tars_mp") "huya_webh5" else rawCtype
     val fs = if (isTx && rawFs == "bhct") "bgct" else rawFs
 
-    val fmDecoded = urlDecodeOnce(fmValue)
-    val fmPlain = String(Base64.getDecoder().decode(fmDecoded))
+    // URLDecoder turns literal '+' into space; restore '+' and use MimeDecoder for tolerance.
+    val fmDecoded = urlDecodeOnce(fmValue).replace(' ', '+')
+    val fmPlain = String(Base64.getMimeDecoder().decode(fmDecoded))
     val wsPrefix = fmPlain.split('_').firstOrNull().orEmpty()
     if (wsPrefix.isBlank()) error("failed to derive wsSecret prefix")
 
@@ -207,22 +249,25 @@ class HuyaStreamUrlResolverAndroid(
     return parts.joinToString("&") { (k, v) -> "$k=$v" }
   }
 
-  private fun parseStreamFromHtml(html: String): Triple<List<RawCandidate>, List<DouyuPlayVariant>, Boolean> {
+  private fun parseStreamFromHtml(html: String, roomId: String? = null): Triple<List<RawCandidate>, List<DouyuPlayVariant>, Boolean> {
+    if (!roomId.isNullOrBlank()) {
+      HuyaHerouiAlgo.extractAyyuidFromHtml(html)?.let { HuyaHerouiAlgo.primeAyyuid(roomId, it) }
+    }
     val match = STREAM_JSON_REGEX.find(html) ?: return Triple(emptyList(), emptyList(), false)
     val jsonStr = match.groupValues[1] + "}"
-    val value = runCatching { json.parseToJsonElement(jsonStr).jsonObject }.getOrNull()
+    val value = runCatching { json.parseToJsonElement(jsonStr).asJsonObjectOrNull() }.getOrNull()
       ?: return Triple(emptyList(), emptyList(), false)
-    val dataList = value["data"]?.jsonArray ?: return Triple(emptyList(), emptyList(), false)
-    val first = dataList.firstOrNull()?.jsonObject ?: return Triple(emptyList(), emptyList(), false)
-    val streamInfoList = first["gameStreamInfoList"]?.jsonArray ?: return Triple(emptyList(), emptyList(), false)
+    val dataList = value["data"].asJsonArrayOrNull() ?: return Triple(emptyList(), emptyList(), false)
+    val first = dataList.firstOrNull().asJsonObjectOrNull() ?: return Triple(emptyList(), emptyList(), false)
+    val streamInfoList = first["gameStreamInfoList"].asJsonArrayOrNull() ?: return Triple(emptyList(), emptyList(), false)
 
     val candidates = streamInfoList.mapNotNull { item ->
-      val obj = item.jsonObject
-      val cdn = obj["sCdnType"].stringValueOrNull()?.trim().orEmpty()
-      val flvUrl = obj["sFlvUrl"].stringValueOrNull().orEmpty()
-      val streamName = obj["sStreamName"].stringValueOrNull().orEmpty()
-      val suffix = obj["sFlvUrlSuffix"].stringValueOrNull().orEmpty()
-      val anti = obj["sFlvAntiCode"].stringValueOrNull().orEmpty()
+      val obj = item.asJsonObjectOrNull() ?: return@mapNotNull null
+      val cdn = obj["sCdnType"].asStringOrNull()?.trim().orEmpty()
+      val flvUrl = obj["sFlvUrl"].asStringOrNull().orEmpty()
+      val streamName = obj["sStreamName"].asStringOrNull().orEmpty()
+      val suffix = obj["sFlvUrlSuffix"].asStringOrNull().orEmpty()
+      val anti = obj["sFlvAntiCode"].asStringOrNull().orEmpty()
       if (flvUrl.isBlank() || streamName.isBlank() || suffix.isBlank() || anti.isBlank()) return@mapNotNull null
       RawCandidate(
         cdn = cdn,
@@ -234,11 +279,11 @@ class HuyaStreamUrlResolverAndroid(
     }
 
     var anyHevcBitrate = false
-    val multiStream = value["vMultiStreamInfo"]?.jsonArray.orEmpty().mapNotNull { el ->
-      val obj = el.jsonObject
-      val name = obj["sDisplayName"].stringValueOrNull()?.trim().orEmpty()
-      val bitRate = obj["iBitRate"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
-      val hevcBitRate = obj["iHEVCBitRate"]?.jsonPrimitive?.intOrNull ?: -1
+    val multiStream = value["vMultiStreamInfo"].asJsonArrayOrNull().orEmpty().mapNotNull { el ->
+      val obj = el.asJsonObjectOrNull() ?: return@mapNotNull null
+      val name = obj["sDisplayName"].asStringOrNull()?.trim().orEmpty()
+      val bitRate = obj["iBitRate"].asIntOrNull() ?: return@mapNotNull null
+      val hevcBitRate = obj["iHEVCBitRate"].asIntOrNull() ?: -1
       if (hevcBitRate >= 0) anyHevcBitrate = true
       if (name.isBlank()) return@mapNotNull null
       DouyuPlayVariant(name = name, rate = bitRate, bit = bitRate)
@@ -271,12 +316,12 @@ class HuyaStreamUrlResolverAndroid(
       }
 
       val htmlDesktop = suspendRunCatching { fetchHtml(roomId = key, useMobileHeaders = false) }.getOrNull()
-      val desktopParsed = htmlDesktop?.let { parseStreamFromHtml(it) }
+      val desktopParsed = htmlDesktop?.let { parseStreamFromHtml(it, roomId = key) }
       val (rawCandidates, variants, supportsHevc) = if (desktopParsed != null && desktopParsed.first.isNotEmpty()) {
         desktopParsed
       } else {
         val htmlMobile = fetchHtml(roomId = key, useMobileHeaders = true)
-        parseStreamFromHtml(htmlMobile)
+        parseStreamFromHtml(htmlMobile, roomId = key)
       }
 
       val sortedCandidates = rawCandidates.sortedBy { c ->
@@ -299,10 +344,9 @@ class HuyaStreamUrlResolverAndroid(
   }
 
   private fun candidateHealthScore(c: RawCandidate): Int {
-    // Prefer host-specific health when available, otherwise fall back to CDN-tag health
-    // without summing both (which would double-count penalties recorded for the same host).
-    val hostScore = CdnHealthTracker.scoreAdjustmentForUrl(c.flvUrl)
-    return if (hostScore != 0) hostScore else CdnHealthTracker.scoreAdjustmentForKey("huya:${c.cdn}")
+    // Distinguish proven-healthy host (0) from unknown host (null) so healthy nodes don't fall back to CDN-wide penalties.
+    return CdnHealthTracker.scoreAdjustmentForUrlOrNull(c.flvUrl)
+      ?: CdnHealthTracker.scoreAdjustmentForKey("huya:${c.cdn}")
   }
 
   suspend fun fetchPlayInfo(roomId: String): DouyuPlayInfo = withContext(Dispatchers.IO) {
@@ -335,11 +379,10 @@ class HuyaStreamUrlResolverAndroid(
     val useHevc = preferHevc && parsed.supportsHevc && DeviceMediaCapabilities.supportsHardwareHevc
     val codec = if (useHevc) "265" else "264"
     val antiParams = generateWebAntiCode(selected.streamName, selected.antiCode, codec = codec, cdn = selected.cdn)
-    val base = enforceHttp("${selected.flvUrl.trimEnd('/')}/${selected.streamName}.${selected.suffix}?$antiParams")
+    val base = normalizePlayScheme("${selected.flvUrl.trimEnd('/')}/${selected.streamName}.${selected.suffix}?$antiParams")
 
     val ratio = quality?.trim()?.toIntOrNull()
-    val withRatio = if (ratio != null && ratio > 0) "$base&ratio=$ratio" else base
-    val finalUrl = enforceHttp(withRatio)
+    val finalUrl = if (ratio != null && ratio > 0) "$base&ratio=$ratio" else base
     CdnHealthTracker.bindUrlToCdnTag(finalUrl, "huya:${selected.cdn}")
     AppLog.i("CatTV-Huya", "selected stream roomId=$roomId cdn=${selected.cdn} codec=$codec ratio=$ratio url=${redactUrlQuery(finalUrl)}")
     finalUrl

@@ -4,10 +4,8 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,26 +34,30 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -65,25 +67,26 @@ import cattv.model.Platform
 import cattv.state.Screen
 import cattv.theme.catTv
 import cattv.theme.platformBrandColor
-import cattv.ui.components.tvAwareClickable
 import cattv.ui.components.CatTvLogo
+import cattv.ui.components.tvAwareClickable
+import cattv.ui.system.currentScreenHeightDp
 
 /** Width reserved for the collapsed rail; content is always laid out after this so expanding never relayouts content. */
 val TvRailCollapsedWidth: Dp = 84.dp
 private val TvRailExpandedWidth: Dp = 236.dp
+private val NAV_RAIL_PLATFORMS: List<Platform> = Platform.entries.filter { it != Platform.Custom }
 
 /**
  * Google-TV style navigation rail:
  * - Collapsed (84dp): icon-only, accent indicator on the active destination, live-count bubble.
  * - Expands to 236dp *as an overlay* the moment it receives D-pad focus, revealing labels & sections,
- *   then collapses again when focus moves into content (content never relayouts → stays 60fps).
+ *   then smoothly fades labels and collapses when focus moves into content (zero per-frame relayout).
  */
 @Composable
 fun TvNavigationRail(
   currentScreen: Screen,
   selectedPlatform: Platform,
   liveFollowedCount: Int,
-  switchingLoading: Boolean,
   focusActiveItemSignal: Int,
   onRailFocusChanged: (Boolean) -> Unit,
   onHomeClick: () -> Unit,
@@ -92,13 +95,14 @@ fun TvNavigationRail(
   onSyncClick: () -> Unit,
   onSettingsClick: () -> Unit,
   hasUpdate: Boolean = false,
+  overscanSafeArea: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
   val p = MaterialTheme.catTv
   var expanded by remember { mutableStateOf(false) }
 
   // Animated values are read only in layout / draw phases (Modifier.layout + graphicsLayer lambdas),
-  // so the rail expand/collapse never recomposes per frame.
+  // so expand/collapse never recomposes per frame.
   val railWidthState = animateDpAsState(
     targetValue = if (expanded) TvRailExpandedWidth else TvRailCollapsedWidth,
     animationSpec = tween(durationMillis = 200),
@@ -106,9 +110,12 @@ fun TvNavigationRail(
   )
   val labelAlphaState = animateFloatAsState(
     targetValue = if (expanded) 1f else 0f,
-    animationSpec = tween(durationMillis = if (expanded) 180 else 90),
+    animationSpec = tween(durationMillis = if (expanded) 180 else 110),
     label = "railLabelAlpha",
   )
+  val showLabels by remember(labelAlphaState) {
+    derivedStateOf { expanded || labelAlphaState.value > 0.01f }
+  }
   val labelAlpha: () -> Float = { labelAlphaState.value }
 
   val homeRequester = remember { FocusRequester() }
@@ -139,19 +146,29 @@ fun TvNavigationRail(
     runCatching { target.requestFocus() }
   }
 
-  val railBg = if (p.isDark) {
-    Brush.horizontalGradient(listOf(Color(0xFA0A0D14), Color(0xF20C1018)))
-  } else {
-    Brush.horizontalGradient(listOf(Color(0xFAFFFFFF), Color(0xF5F7F9FC)))
+  val railBg = remember(p.isDark) {
+    if (p.isDark) {
+      Brush.horizontalGradient(listOf(Color(0xFA0A0D14), Color(0xF20C1018)))
+    } else {
+      Brush.horizontalGradient(listOf(Color(0xFAFFFFFF), Color(0xF5F7F9FC)))
+    }
   }
+
+  val screenHeightDp = currentScreenHeightDp()
+  val availableHeightDp = (screenHeightDp - if (overscanSafeArea) 32.dp else 0.dp).coerceAtLeast(0.dp)
+  val compact = availableHeightDp < 620.dp
+  val needsScroll = availableHeightDp < 470.dp
+  val verticalPad = if (compact) 12.dp else 22.dp
+  val brandSize = if (compact) 38.dp else 44.dp
+  val brandLogoSize = if (compact) 28.dp else 34.dp
+  val brandBottomPad = if (compact) 12.dp else 20.dp
+  val sectionGap = if (compact) 8.dp else 14.dp
+  val itemHeight = if (compact) 42.dp else 48.dp
 
   val hairline = p.hairline
   Box(
     modifier = modifier
       .fillMaxHeight()
-      // Clip + panel paint use the *animated* width; the items below are measured only once per state change
-      // (full width while expanded, collapsed width otherwise), so the expand animation is a pure clip-reveal:
-      // no per-frame text/row relayout on the Cortex-A55 UI thread.
       .clipToBounds()
       .drawBehind {
         drawRect(railBg)
@@ -160,7 +177,7 @@ fun TvNavigationRail(
       }
       .layout { measurable, constraints ->
         val w = railWidthState.value.roundToPx()
-        val contentW = (if (expanded) TvRailExpandedWidth else TvRailCollapsedWidth).roundToPx()
+        val contentW = (if (showLabels) TvRailExpandedWidth else TvRailCollapsedWidth).roundToPx()
         val placeable = measurable.measure(constraints.copy(minWidth = contentW, maxWidth = contentW))
         layout(w, placeable.height) { placeable.place(0, 0) }
       }
@@ -170,158 +187,146 @@ fun TvNavigationRail(
         onRailFocusChanged(has)
       },
   ) {
-    // Adapt spacing & row height for standard 320dpi Android TVs (960x540 dp, e.g. Sony/Shield/Xiaomi/TCL)
-    // as well as 240dpi boxes (1280x720 dp), plus verticalScroll safety net for ultra-compact projectors.
-    BoxWithConstraints(
+    Column(
       modifier = Modifier
         .fillMaxHeight()
-        .fillMaxWidth(),
+        .fillMaxWidth()
+        .then(if (needsScroll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+        .padding(horizontal = 14.dp, vertical = verticalPad),
     ) {
-      val compact = maxHeight < 620.dp
-      val needsScroll = maxHeight < 470.dp
-      val verticalPad = if (compact) 12.dp else 22.dp
-      val brandSize = if (compact) 38.dp else 44.dp
-      val brandLogoSize = if (compact) 28.dp else 34.dp
-      val brandBottomPad = if (compact) 12.dp else 20.dp
-      val sectionGap = if (compact) 8.dp else 14.dp
-      val itemHeight = if (compact) 42.dp else 48.dp
-
-      Column(
-        modifier = Modifier
-          .fillMaxHeight()
-          .fillMaxWidth()
-          .then(if (needsScroll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
-          .padding(horizontal = 14.dp, vertical = verticalPad),
+      // Brand mark
+      Row(
+        modifier = Modifier.padding(start = 6.dp, bottom = brandBottomPad),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        // Brand mark
-        Row(
-          modifier = Modifier.padding(start = 6.dp, bottom = brandBottomPad),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(12.dp),
+        Box(
+          modifier = Modifier
+            .size(brandSize)
+            .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(13.dp)),
+          contentAlignment = Alignment.Center,
         ) {
-          Box(
-            modifier = Modifier
-              .size(brandSize)
-              .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(13.dp)),
-            contentAlignment = Alignment.Center,
-          ) {
-            CatTvLogo(
-              color = p.onAccent,
-              screenColor = MaterialTheme.colorScheme.primary,
-              modifier = Modifier.size(brandLogoSize),
-            )
-          }
-          if (expanded) {
-            Column(modifier = Modifier.graphicsLayer { alpha = labelAlpha(); compositingStrategy = CompositingStrategy.ModulateAlpha }) {
-              Text(
-                text = "CatTV",
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                color = p.textPrimary,
-              )
-              Text(
-                text = "直播聚合",
-                style = MaterialTheme.typography.labelSmall,
-                color = p.textTertiary,
-              )
-            }
-          }
-        }
-
-        RailItem(
-          label = "我的关注",
-          icon = Icons.Default.Favorite,
-          selected = currentScreen == Screen.Home,
-          badgeCount = liveFollowedCount,
-          expanded = expanded,
-          labelAlpha = labelAlpha,
-          itemHeight = itemHeight,
-          focusRequester = homeRequester,
-          onClick = onHomeClick,
-        )
-
-        Spacer(modifier = Modifier.height(sectionGap))
-        RailSectionLabel(text = "直播平台", expanded = expanded, alpha = labelAlpha)
-
-        Platform.entries.filter { it != Platform.Custom }.forEach { platform ->
-          val icon = when (platform) {
-            Platform.Douyu -> Icons.Default.WaterDrop
-            Platform.Huya -> Icons.Default.Pets
-            Platform.Douyin -> Icons.Default.MusicNote
-            Platform.Bilibili -> Icons.Default.LiveTv
-            Platform.Custom -> Icons.Default.LiveTv
-          }
-          val requester = when (platform) {
-            Platform.Douyu -> douyuRequester
-            Platform.Huya -> huyaRequester
-            Platform.Douyin -> douyinRequester
-            Platform.Bilibili -> bilibiliRequester
-            Platform.Custom -> null
-          }
-          RailItem(
-            label = platform.title,
-            icon = icon,
-            selected = currentScreen == Screen.Platform && selectedPlatform == platform,
-            brandColor = platformBrandColor(platform),
-            expanded = expanded,
-            labelAlpha = labelAlpha,
-            itemHeight = itemHeight,
-            focusRequester = requester,
-            onClick = { onPlatformClick(platform) },
+          CatTvLogo(
+            color = p.onAccent,
+            screenColor = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(brandLogoSize),
           )
         }
-
-        if (needsScroll) {
-          Spacer(modifier = Modifier.height(10.dp))
-        } else {
-          Spacer(modifier = Modifier.weight(1f))
+        if (showLabels) {
+          Column(modifier = Modifier.graphicsLayer { alpha = labelAlpha(); compositingStrategy = CompositingStrategy.ModulateAlpha }) {
+            Text(
+              text = "CatTV",
+              style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+              color = p.textPrimary,
+            )
+            Text(
+              text = "直播聚合",
+              style = MaterialTheme.typography.labelSmall,
+              color = p.textTertiary,
+            )
+          }
         }
+      }
 
+      RailItem(
+        label = "我的关注",
+        icon = Icons.Default.Favorite,
+        selected = currentScreen == Screen.Home,
+        badgeCount = liveFollowedCount,
+        expanded = expanded,
+        showLabels = showLabels,
+        labelAlpha = labelAlpha,
+        itemHeight = itemHeight,
+        focusRequester = homeRequester,
+        onClick = onHomeClick,
+      )
+
+      Spacer(modifier = Modifier.height(sectionGap))
+      RailSectionLabel(text = "直播平台", showLabels = showLabels, alpha = labelAlpha)
+
+      NAV_RAIL_PLATFORMS.forEach { platform ->
+        val icon = when (platform) {
+          Platform.Douyu -> Icons.Default.WaterDrop
+          Platform.Huya -> Icons.Default.Pets
+          Platform.Douyin -> Icons.Default.MusicNote
+          Platform.Bilibili -> Icons.Default.LiveTv
+          Platform.Custom -> Icons.Default.LiveTv
+        }
+        val requester = when (platform) {
+          Platform.Douyu -> douyuRequester
+          Platform.Huya -> huyaRequester
+          Platform.Douyin -> douyinRequester
+          Platform.Bilibili -> bilibiliRequester
+          Platform.Custom -> null
+        }
         RailItem(
-          label = "搜索",
-          icon = Icons.Default.Search,
-          selected = currentScreen == Screen.Search,
+          label = platform.title,
+          icon = icon,
+          selected = currentScreen == Screen.Platform && selectedPlatform == platform,
+          brandColor = platformBrandColor(platform),
           expanded = expanded,
+          showLabels = showLabels,
           labelAlpha = labelAlpha,
           itemHeight = itemHeight,
-          focusRequester = searchRequester,
-          onClick = onSearchClick,
-        )
-        RailItem(
-          label = "多端同步",
-          icon = Icons.Default.Devices,
-          selected = currentScreen == Screen.Sync,
-          expanded = expanded,
-          labelAlpha = labelAlpha,
-          itemHeight = itemHeight,
-          focusRequester = syncRequester,
-          onClick = onSyncClick,
-        )
-        RailItem(
-          label = "设置",
-          icon = Icons.Default.Settings,
-          selected = currentScreen == Screen.Settings,
-          showAlertDot = hasUpdate,
-          expandedBadgeText = if (hasUpdate) "新版本" else null,
-          expanded = expanded,
-          labelAlpha = labelAlpha,
-          itemHeight = itemHeight,
-          focusRequester = settingsRequester,
-          onClick = onSettingsClick,
+          focusRequester = requester,
+          onClick = { onPlatformClick(platform) },
         )
       }
+
+      if (needsScroll) {
+        Spacer(modifier = Modifier.height(10.dp))
+      } else {
+        Spacer(modifier = Modifier.weight(1f))
+      }
+
+      RailItem(
+        label = "搜索",
+        icon = Icons.Default.Search,
+        selected = currentScreen == Screen.Search,
+        expanded = expanded,
+        showLabels = showLabels,
+        labelAlpha = labelAlpha,
+        itemHeight = itemHeight,
+        focusRequester = searchRequester,
+        onClick = onSearchClick,
+      )
+      RailItem(
+        label = "多端同步",
+        icon = Icons.Default.Devices,
+        selected = currentScreen == Screen.Sync,
+        expanded = expanded,
+        showLabels = showLabels,
+        labelAlpha = labelAlpha,
+        itemHeight = itemHeight,
+        focusRequester = syncRequester,
+        onClick = onSyncClick,
+      )
+      RailItem(
+        label = "设置",
+        icon = Icons.Default.Settings,
+        selected = currentScreen == Screen.Settings,
+        showAlertDot = hasUpdate,
+        expandedBadgeText = if (hasUpdate) "新版本" else null,
+        expanded = expanded,
+        showLabels = showLabels,
+        labelAlpha = labelAlpha,
+        itemHeight = itemHeight,
+        focusRequester = settingsRequester,
+        onClick = onSettingsClick,
+      )
     }
   }
 }
 
 @Composable
-private fun RailSectionLabel(text: String, expanded: Boolean, alpha: () -> Float) {
+private fun RailSectionLabel(text: String, showLabels: Boolean, alpha: () -> Float) {
   Box(
     modifier = Modifier
       .height(22.dp)
       .padding(start = 14.dp),
     contentAlignment = Alignment.CenterStart,
   ) {
-    if (expanded) {
+    if (showLabels) {
       Text(
         text = text,
         style = MaterialTheme.typography.labelSmall,
@@ -338,6 +343,7 @@ private fun RailItem(
   icon: ImageVector,
   selected: Boolean,
   expanded: Boolean,
+  showLabels: Boolean,
   labelAlpha: () -> Float,
   onClick: () -> Unit,
   badgeCount: Int = 0,
@@ -371,6 +377,10 @@ private fun RailItem(
     modifier = Modifier
       .fillMaxWidth()
       .padding(vertical = 2.dp)
+      .semantics {
+        this.role = Role.Tab
+        this.selected = selected
+      }
       .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
       .onFocusChanged { isFocused = it.isFocused }
       .background(bg, shape)
@@ -378,7 +388,6 @@ private fun RailItem(
       .height(itemHeight),
     contentAlignment = Alignment.CenterStart,
   ) {
-    // Active destination indicator (visible even when collapsed)
     if (selected && !isFocused) {
       Box(
         modifier = Modifier
@@ -397,7 +406,7 @@ private fun RailItem(
       Box(modifier = Modifier.size(26.dp), contentAlignment = Alignment.Center) {
         Icon(
           imageVector = icon,
-          contentDescription = label,
+          contentDescription = if (showLabels) null else label,
           tint = iconTint,
           modifier = Modifier.size(23.dp),
         )
@@ -410,7 +419,7 @@ private fun RailItem(
               .background(brandColor, CircleShape),
           )
         }
-        if (badgeCount > 0 && !expanded) {
+        if (badgeCount > 0 && !showLabels) {
           Box(
             modifier = Modifier
               .align(Alignment.TopEnd)
@@ -427,7 +436,7 @@ private fun RailItem(
               maxLines = 1,
             )
           }
-        } else if (showAlertDot && !expanded) {
+        } else if (showAlertDot && !showLabels) {
           Box(
             modifier = Modifier
               .align(Alignment.TopEnd)
@@ -438,7 +447,7 @@ private fun RailItem(
         }
       }
 
-      if (expanded) {
+      if (showLabels) {
         Row(
           modifier = Modifier
             .weight(1f)

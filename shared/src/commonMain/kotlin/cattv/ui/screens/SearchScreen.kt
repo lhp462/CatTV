@@ -54,10 +54,8 @@ import androidx.compose.ui.unit.dp
 import cattv.model.Platform
 import cattv.model.Streamer
 import cattv.state.AppState
-import cattv.ui.components.BilibiliLoginDialog
 import cattv.ui.components.CatalogStreamerQuickFollowDialog
 import cattv.ui.components.CategoryPill
-import cattv.ui.components.DouyuLoginDialog
 import cattv.ui.components.ScreenHeader
 import cattv.ui.components.StreamerCard
 import cattv.ui.components.StreamerCardStyle
@@ -66,16 +64,23 @@ import cattv.ui.system.LocalIsTv
 import cattv.util.suspendRunCatching
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @Composable
 fun SearchScreen(
   appState: AppState,
   modifier: Modifier = Modifier,
+  bilibiliLoggedIn: Boolean = appState.bilibiliLoggedIn,
+  onOpenBilibiliLogin: () -> Unit = {},
+  onLogoutBilibili: () -> Unit = {},
+  douyuLoggedIn: Boolean = appState.douyuLoggedIn,
+  onOpenDouyuLogin: () -> Unit = {},
+  onLogoutDouyu: () -> Unit = {},
 ) {
   val isTv = LocalIsTv
   val focusManager = LocalFocusManager.current
-  var query by remember { mutableStateOf("") }
+  var query by remember { mutableStateOf(appState.lastSearchQuery) }
   var results by remember(appState.selectedPlatform) { mutableStateOf<List<Streamer>>(emptyList()) }
   var loading by remember(appState.selectedPlatform) { mutableStateOf(false) }
   var error by remember(appState.selectedPlatform) { mutableStateOf<String?>(null) }
@@ -86,10 +91,6 @@ fun SearchScreen(
   val supported = platform == Platform.Douyu || platform == Platform.Huya || platform == Platform.Bilibili || platform == Platform.Douyin
   val scope = rememberCoroutineScope()
 
-  var showBilibiliLoginDialog by remember { mutableStateOf(false) }
-  var showDouyuLoginDialog by remember { mutableStateOf(false) }
-  val bilibiliLoggedIn = appState.bilibiliLoggedIn
-  val douyuLoggedIn = appState.douyuLoggedIn
   val searchInputFocusRequester = remember { FocusRequester() }
   val restoreFocusRequester = remember { FocusRequester() }
 
@@ -157,41 +158,10 @@ fun SearchScreen(
           error = it.message ?: "搜索失败"
         }
     } finally {
-      loading = false
+      if (coroutineContext.isActive) {
+        loading = false
+      }
     }
-  }
-
-  LaunchedEffect(platform) {
-    if (platform == Platform.Bilibili) {
-      appState.refreshBilibiliLoginState()
-    } else {
-      showBilibiliLoginDialog = false
-    }
-    if (platform == Platform.Douyu) {
-      appState.refreshDouyuLoginState()
-    } else {
-      showDouyuLoginDialog = false
-    }
-  }
-
-  if (platform == Platform.Bilibili && showBilibiliLoginDialog) {
-    BilibiliLoginDialog(
-      repo = appState.repo,
-      onDismissRequest = { showBilibiliLoginDialog = false },
-      onLoginSuccess = {
-        scope.launch { appState.refreshBilibiliLoginState() }
-      },
-    )
-  }
-
-  if (platform == Platform.Douyu && showDouyuLoginDialog) {
-    DouyuLoginDialog(
-      repo = appState.repo,
-      onDismissRequest = { showDouyuLoginDialog = false },
-      onLoginSuccess = {
-        scope.launch { appState.refreshDouyuLoginState() }
-      },
-    )
   }
 
   quickFollowTarget?.let { target ->
@@ -222,10 +192,8 @@ fun SearchScreen(
       withFrameNanos { }
       delay(35)
       runCatching { restoreFocusRequester.requestFocus() }
-      appState.consumeLastFocusedStreamerKey(targetRestoreKey)
-    } else if (results.isNotEmpty()) {
-      appState.consumeLastFocusedStreamerKey(targetRestoreKey)
     }
+    appState.consumeLastFocusedStreamerKey(targetRestoreKey)
   }
 
   // When arriving on SearchScreen on TV, focus the search input cleanly (avoiding bottom-left rail -> bottom empty space jump).
@@ -288,7 +256,10 @@ fun SearchScreen(
     ) {
       OutlinedTextField(
         value = query,
-        onValueChange = { query = it },
+        onValueChange = {
+          query = it
+          appState.lastSearchQuery = it
+        },
         placeholder = { Text(placeholder) },
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(
@@ -303,19 +274,13 @@ fun SearchScreen(
           if (!isTv) {
             Row(verticalAlignment = Alignment.CenterVertically) {
               if (query.isNotEmpty()) {
-                IconButton(onClick = { query = "" }) {
+                IconButton(onClick = { query = ""; appState.lastSearchQuery = "" }) {
                   Icon(Icons.Default.Clear, contentDescription = "清空")
                 }
               }
               if (platform == Platform.Bilibili) {
                 IconButton(
-                  onClick = {
-                    if (bilibiliLoggedIn) {
-                      scope.launch { appState.logoutBilibili() }
-                    } else {
-                      showBilibiliLoginDialog = true
-                    }
-                  },
+                  onClick = if (bilibiliLoggedIn) onLogoutBilibili else onOpenBilibiliLogin,
                 ) {
                   Icon(
                     imageVector = if (bilibiliLoggedIn) Icons.AutoMirrored.Filled.Logout else Icons.Default.AccountCircle,
@@ -329,13 +294,7 @@ fun SearchScreen(
                 }
               } else if (platform == Platform.Douyu) {
                 IconButton(
-                  onClick = {
-                    if (douyuLoggedIn) {
-                      scope.launch { appState.logoutDouyu() }
-                    } else {
-                      showDouyuLoginDialog = true
-                    }
-                  },
+                  onClick = if (douyuLoggedIn) onLogoutDouyu else onOpenDouyuLogin,
                 ) {
                   Icon(
                     imageVector = if (douyuLoggedIn) Icons.AutoMirrored.Filled.Logout else Icons.Default.AccountCircle,
@@ -364,32 +323,20 @@ fun SearchScreen(
           CategoryPill(
             label = "清空",
             selected = false,
-            onClick = { query = "" },
+            onClick = { query = ""; appState.lastSearchQuery = "" },
           )
         }
         if (platform == Platform.Bilibili) {
           CategoryPill(
             label = if (bilibiliLoggedIn) "B站已登录" else "B站扫码登录",
             selected = !bilibiliLoggedIn,
-            onClick = {
-              if (bilibiliLoggedIn) {
-                scope.launch { appState.logoutBilibili() }
-              } else {
-                showBilibiliLoginDialog = true
-              }
-            },
+            onClick = if (bilibiliLoggedIn) onLogoutBilibili else onOpenBilibiliLogin,
           )
         } else if (platform == Platform.Douyu) {
           CategoryPill(
             label = if (douyuLoggedIn) "斗鱼已登录" else "斗鱼扫码登录",
             selected = !douyuLoggedIn,
-            onClick = {
-              if (douyuLoggedIn) {
-                scope.launch { appState.logoutDouyu() }
-              } else {
-                showDouyuLoginDialog = true
-              }
-            },
+            onClick = if (douyuLoggedIn) onLogoutDouyu else onOpenDouyuLogin,
           )
         }
       }
@@ -429,7 +376,10 @@ fun SearchScreen(
             CategoryPill(
               label = keyword,
               selected = false,
-              onClick = { query = keyword },
+              onClick = {
+                query = keyword
+                appState.lastSearchQuery = keyword
+              },
             )
           }
         }

@@ -26,6 +26,11 @@ interface SubscriptionStore {
   fun loadPinnedFollowedStreamerKeys(): List<String>
   fun savePinnedFollowedStreamerKeys(items: List<String>)
 
+  fun saveFollowAndPinState(followed: List<Streamer>, pinnedKeys: List<String>) {
+    saveFollowedStreamers(followed)
+    savePinnedFollowedStreamerKeys(pinnedKeys)
+  }
+
   fun loadLandscapeDanmakuFontScale(): Float
   fun saveLandscapeDanmakuFontScale(value: Float)
 
@@ -99,6 +104,11 @@ object InMemorySubscriptionStore : SubscriptionStore {
 
   override fun savePinnedFollowedStreamerKeys(items: List<String>) {
     pinnedKeys = items.toList()
+  }
+
+  override fun saveFollowAndPinState(followed: List<Streamer>, pinnedKeys: List<String>) {
+    this.followed = followed.toList()
+    this.pinnedKeys = pinnedKeys.toList()
   }
 
   override fun loadLandscapeDanmakuFontScale(): Float = landscapeDanmakuFontScale

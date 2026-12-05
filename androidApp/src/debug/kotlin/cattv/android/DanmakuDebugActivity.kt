@@ -19,7 +19,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import cattv.repo.DanmakuMessage
-import cattv.repo.android.AndroidCatTvRepository
 import cattv.util.AppLog
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -76,7 +75,7 @@ class DanmakuDebugActivity : ComponentActivity() {
       }
     }
 
-    val repo = AndroidCatTvRepository(applicationContext)
+    val repo = (application as CatTvApplication).repository
     val flow = when (platform) {
       "huya" -> repo.observeHuyaDanmaku(room)
       "douyin" -> repo.observeDouyinDanmaku(room)

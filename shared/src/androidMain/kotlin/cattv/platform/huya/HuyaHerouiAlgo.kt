@@ -1,8 +1,11 @@
 package cattv.platform.huya
 
 import cattv.net.awaitCancellable
+import cattv.util.sanitizeRoomIdSegment
+import cattv.util.suspendRunCatching
 import java.net.URI
 import java.nio.charset.Charset
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -37,19 +40,21 @@ internal object HuyaHerouiAlgo {
   private val AYYUID_REGEX = Regex("""\\?"ayyuid\\?"\s*:\s*\\?"?(\d+)\\?"?""")
   private val YYUID_REGEX = Regex("""\\?"yyuid\\?"\s*:\s*\\?"?(\d+)\\?"?""")
   private val PREFERRED_UID_KEYS = arrayOf("ayyuid", "lp", "yyuid")
+  private val ayyuidCache = ConcurrentHashMap<String, String>()
+
+  fun primeAyyuid(roomId: String, ayyuid: String?) {
+    val rid = sanitizeRoomIdSegment(roomId)
+    val uid = ayyuid?.trim()
+    if (rid.isEmpty() || !isValidNumericUid(uid)) return
+    if (ayyuidCache.size >= 64 && !ayyuidCache.containsKey(rid)) {
+      ayyuidCache.keys.firstOrNull()?.let { ayyuidCache.remove(it) }
+    }
+    ayyuidCache[rid] = uid!!
+  }
 
   suspend fun fetchWsInfo(client: OkHttpClient, roomIdOrUrl: String): HuyaWsInfo {
-    val rid = roomIdOrUrl.toRoomId()
-    val page = fetchText(
-      client,
-      "https://www.huya.com/$rid",
-      headers = mapOf(
-        "User-Agent" to genUa(),
-        "Referer" to "https://www.huya.com/",
-      ),
-    )
-
-    val ayyuid = resolveAyyuid(client, rid, page)
+    val rid = sanitizeRoomIdSegment(roomIdOrUrl.toRoomId()).ifEmpty { error("Invalid Huya room id") }
+    val ayyuid = resolveAyyuidFast(client, rid)
     val topics = listOf("live:$ayyuid", "chat:$ayyuid")
 
     val inner = Tars.Output()
@@ -94,41 +99,37 @@ internal object HuyaHerouiAlgo {
    * (`top == 22`, `EWSCmdS2C_MsgPushReq_V2` with `tag 1 = List<WSMsgItem>`).
    */
   fun decodeChats(data: ByteArray): List<HuyaChatDecoded> {
-    return try {
-      val ios = Tars.Input(data, 0, data.size)
-      val top = ios.readInt32(0, required = false, defaultValue = -1)
-      if (top != 7 && top != 22) return emptyList()
+    val ios = Tars.Input(data, 0, data.size)
+    val top = ios.readInt32(0, required = false, defaultValue = -1)
+    if (top != 7 && top != 22) return emptyList()
 
-      val b1Range = ios.readSimpleBytesSliceRange(1)
-      if (b1Range < 0L) return emptyList()
-      val b1Start = (b1Range ushr 32).toInt()
-      val b1Len = b1Range.toInt()
-      if (b1Len <= 0 || b1Start < 0 || b1Len > data.size - b1Start) return emptyList()
+    val b1Range = ios.readSimpleBytesSliceRange(1)
+    if (b1Range < 0L) return emptyList()
+    val b1Start = (b1Range ushr 32).toInt()
+    val b1Len = b1Range.toInt()
+    if (b1Len <= 0 || b1Start < 0 || b1Len > data.size - b1Start) return emptyList()
 
-      val inner = Tars.Input(data, b1Start, b1Start + b1Len)
-      if (top == 7) {
-        val nested = inner.readInt64(1, required = false, defaultValue = -1L)
-        if (nested != 1400L) return emptyList()
-        val b2Range = inner.readSimpleBytesSliceRange(2)
-        if (b2Range < 0L) return emptyList()
-        val decoded = decodeMessageNotice(data, (b2Range ushr 32).toInt(), b2Range.toInt())
-        if (decoded != null) listOf(decoded) else emptyList()
-      } else {
-        // top == 22: WSPushMessage_V2 { 0: sGroupId (string), 1: vMsgItem (list<WSMsgItem>) }
-        val out = ArrayList<HuyaChatDecoded>()
-        inner.readStructList(1) { item ->
-          val uri = item.readInt64(0, defaultValue = -1L)
-          if (uri == 1400L) {
-            val msgRange = item.readSimpleBytesSliceRange(1)
-            if (msgRange > 0L) {
-              decodeMessageNotice(data, (msgRange ushr 32).toInt(), msgRange.toInt())?.let(out::add)
-            }
+    val inner = Tars.Input(data, b1Start, b1Start + b1Len)
+    return if (top == 7) {
+      val nested = inner.readInt64(1, required = false, defaultValue = -1L)
+      if (nested != 1400L) return emptyList()
+      val b2Range = inner.readSimpleBytesSliceRange(2)
+      if (b2Range < 0L) return emptyList()
+      val decoded = decodeMessageNotice(data, (b2Range ushr 32).toInt(), b2Range.toInt())
+      if (decoded != null) listOf(decoded) else emptyList()
+    } else {
+      // top == 22: WSPushMessage_V2 { 0: sGroupId (string), 1: vMsgItem (list<WSMsgItem>) }
+      val out = ArrayList<HuyaChatDecoded>()
+      inner.forEachStructInList(1) { item ->
+        val uri = item.readInt64(0, defaultValue = -1L)
+        if (uri == 1400L) {
+          val msgRange = item.readSimpleBytesSliceRange(1)
+          if (msgRange > 0L) {
+            decodeMessageNotice(data, (msgRange ushr 32).toInt(), msgRange.toInt())?.let(out::add)
           }
         }
-        out
       }
-    } catch (_: Throwable) {
-      emptyList()
+      out
     }
   }
 
@@ -169,7 +170,39 @@ internal object HuyaHerouiAlgo {
     return value.all { it.isDigit() }
   }
 
-  private suspend fun resolveAyyuid(client: OkHttpClient, rid: String, page: String): String {
+  private suspend fun resolveAyyuidFast(client: OkHttpClient, rid: String): String {
+    ayyuidCache[rid]?.let { return it }
+
+    // 1. Try lightweight profileRoom JSON first (~2-5 KB) instead of downloading the full 500KB-1MB HTML page.
+    val api = "https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=$rid"
+    val fromApi = suspendRunCatching {
+      val body = fetchText(client, api, headers = mapOf("User-Agent" to genUa()))
+      val j = json.parseToJsonElement(body)
+      findUidInJson(j)
+    }.getOrNull()
+    if (isValidNumericUid(fromApi)) {
+      primeAyyuid(rid, fromApi)
+      return fromApi!!
+    }
+
+    // 2. Fallback to desktop room HTML scrape if profileRoom did not contain a numeric uid.
+    val page = fetchText(
+      client,
+      "https://www.huya.com/$rid",
+      headers = mapOf(
+        "User-Agent" to genUa(),
+        "Referer" to "https://www.huya.com/",
+      ),
+    )
+    val fromPage = extractAyyuidFromHtml(page)
+    if (isValidNumericUid(fromPage)) {
+      primeAyyuid(rid, fromPage)
+      return fromPage!!
+    }
+    return rid
+  }
+
+  internal fun extractAyyuidFromHtml(page: String): String? {
     TT_PROFILE_INFO_REGEX
       .find(page)
       ?.groupValues
@@ -185,15 +218,7 @@ internal object HuyaHerouiAlgo {
     LP_REGEX.find(page)?.groupValues?.getOrNull(1)?.takeIf { isValidNumericUid(it) }?.let { return it }
     AYYUID_REGEX.find(page)?.groupValues?.getOrNull(1)?.takeIf { isValidNumericUid(it) }?.let { return it }
     YYUID_REGEX.find(page)?.groupValues?.getOrNull(1)?.takeIf { isValidNumericUid(it) }?.let { return it }
-
-    val api = "https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=$rid"
-    val body = fetchText(client, api, headers = mapOf("User-Agent" to genUa()))
-    runCatching {
-      val j = json.parseToJsonElement(body)
-      findUidInJson(j)
-    }.getOrNull()?.let { return it }
-
-    return rid
+    return null
   }
 
   private fun findUidInJson(v: JsonElement): String? {

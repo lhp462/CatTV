@@ -28,17 +28,29 @@ internal class CasSharpenGlEffect(
   initialSharpness: Float,
 ) : GlEffect {
 
-  @Volatile
-  var modeId: Int = initialModeId
+  private data class EnhanceConfig(
+    val modeId: Int,
+    val sharpness: Float,
+  )
 
   @Volatile
-  var sharpness: Float = initialSharpness.coerceIn(0f, 1f)
+  private var config: EnhanceConfig = EnhanceConfig(
+    modeId = initialModeId,
+    sharpness = initialSharpness.coerceIn(0f, 1f),
+  )
+
+  fun updateConfig(modeId: Int, sharpness: Float) {
+    val clamped = sharpness.coerceIn(0f, 1f)
+    val current = config
+    if (current.modeId != modeId || current.sharpness != clamped) {
+      config = EnhanceConfig(modeId = modeId, sharpness = clamped)
+    }
+  }
 
   override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
     return VideoEnhanceShaderProgram(
       useHdr = useHdr,
-      modeProvider = { modeId },
-      sharpnessProvider = { sharpness },
+      configProvider = { config },
     )
   }
 
@@ -46,8 +58,7 @@ internal class CasSharpenGlEffect(
 
   private class VideoEnhanceShaderProgram(
     private val useHdr: Boolean,
-    private val modeProvider: () -> Int,
-    private val sharpnessProvider: () -> Float,
+    private val configProvider: () -> EnhanceConfig,
   ) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity = */ if (useHdr) 1 else 2) {
 
     private val glProgram: GlProgram
@@ -80,12 +91,13 @@ internal class CasSharpenGlEffect(
         glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, /* texUnitIndex = */ 0)
         glProgram.setFloatsUniform("uTexelSize", texelSizeUniform)
         // Bypass SDR [0, 1] sharpening on HDR FP16/PQ inputs so highlights are never clipped/overexposed.
-        val effectiveMode = if (useHdr) 0 else modeProvider()
-        val s = sharpnessProvider().coerceIn(0f, 1f)
+        val cfg = configProvider()
+        val effectiveMode = if (useHdr) 0 else cfg.modeId
+        val s = cfg.sharpness
         val shaderParam = when (effectiveMode) {
           2 -> -1f / (8f - 3f * s) // CAS peak = -1.0 / mix(8.0, 5.0, s)
           3 -> -0.14f - 0.08f * s  // FSR1 RCAS limit = mix(-0.14, -0.22, s)
-          else -> s
+          else -> 0f
         }
         glProgram.setFloatUniform("uMode", effectiveMode.toFloat())
         glProgram.setFloatUniform("uParam", shaderParam)
@@ -212,10 +224,10 @@ internal class CasSharpenGlEffect(
           float noiseGate = smoothstep(0.016, 0.060, lMx - lMn);
           float w = clamp(lobe, uParam, 0.0) * noiseGate;
 
-          vec3 mnRgb = min(min(min(d, e), min(f, b)), h);
-          vec3 mxRgb = max(max(max(d, e), max(f, b)), h);
+          // Official AMD FSR1 RCAS relies on hitMin/hitMax/uParam for anti-ringing; clamping to [mnRgb, mxRgb]
+          // mathematically erases all edge sharpening on local extrema (where w <= 0 pushes outside [mn, mx]).
           vec3 sharpened = (e + (b + d + f + h) * w) / (1.0 + 4.0 * w);
-          vec3 outRgb = clamp(sharpened, mnRgb, mxRgb);
+          vec3 outRgb = clamp(sharpened, 0.0, 1.0);
           gl_FragColor = vec4(outRgb, centerSample.a);
         }
       """

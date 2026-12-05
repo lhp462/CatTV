@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +31,8 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 
 class HuyaDanmakuClientAndroid(
-  private val http: OkHttpClient = SharedOkHttp.directNoProxyClient,
+  // Use system-proxy baseClient (aligned with stream & WebSocket clients) so proxied networks work consistently.
+  private val http: OkHttpClient = SharedOkHttp.baseClient,
   private val wsClient: OkHttpClient = SharedOkHttp.wsClient,
 ) {
   companion object {
@@ -88,7 +90,7 @@ class HuyaDanmakuClientAndroid(
         val registerBytes = wsInfo.registerPayload.toByteString()
         val done = CompletableDeferred<Unit>()
         val openedAtMs = AtomicLong(0L)
-        val sessionHealthy = AtomicBoolean(false)
+        val sessionRecvCount = AtomicLong(0L)
         val peeked = AtomicInteger(0)
 
         val request = Request.Builder()
@@ -103,7 +105,7 @@ class HuyaDanmakuClientAndroid(
           object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
               if (!isActive || done.isCompleted) {
-                runCatching { webSocket.close(1000, "cancelled") }
+                runCatching { webSocket.cancel() }
                 done.complete(Unit)
                 return
               }
@@ -148,7 +150,7 @@ class HuyaDanmakuClientAndroid(
                     val idleMs = currentNow - last
                     val sinceResub = resubscribeAtMs.get().let { if (it <= 0L) Long.MAX_VALUE else (currentNow - it) }
 
-                    if (idleMs >= RESUBSCRIBE_IDLE_MS && !resubscribeSent.get() && recvCount.get() > 0) {
+                    if (idleMs >= RESUBSCRIBE_IDLE_MS && !resubscribeSent.get() && sessionRecvCount.get() > 0) {
                       resubscribeSent.set(true)
                       resubscribeAtMs.set(currentNow)
                       AppLog.w(
@@ -193,15 +195,15 @@ class HuyaDanmakuClientAndroid(
               lastBinaryAtMs.set(SystemClock.elapsedRealtime())
               resubscribeSent.set(false)
               resubscribeAtMs.set(0L)
-              sessionHealthy.set(true)
 
               val recv = recvCount.incrementAndGet()
+              sessionRecvCount.incrementAndGet()
               val data = bytes.toByteArray()
-              if (peeked.get() < 8 || recv % 200L == 0L) {
+              if (AppLog.isDebugBuild() && (peeked.get() < 8 || recv % 200L == 0L)) {
                 peeked.incrementAndGet()
                 runCatching { HuyaHerouiAlgo.peekCmds(data) }
                   .onSuccess { (top, nested) ->
-                    AppLog.i("CatTV-Huya", "huya ws msg len=${data.size} top=$top nested=$nested roomId=$roomId")
+                    AppLog.d("CatTV-Huya", "huya ws msg len=${data.size} top=$top nested=$nested roomId=$roomId")
                   }
                   .onFailure { e ->
                     AppLog.w("CatTV-Huya", "huya ws msg peek failed len=${data.size} roomId=$roomId err=${e::class.java.simpleName}:${e.message}")
@@ -247,7 +249,7 @@ class HuyaDanmakuClientAndroid(
             }
           },
         )
-        wsRef.getAndSet(ws)?.let { runCatching { it.close(1000, "replaced") } }
+        wsRef.getAndSet(ws)?.let { runCatching { it.cancel() } }
 
         try {
           done.await()
@@ -258,21 +260,23 @@ class HuyaDanmakuClientAndroid(
           watchdogJobRef.getAndSet(null)?.cancel()
           heartbeatJobRef.getAndSet(null)?.cancel()
           if (wsRef.compareAndSet(ws, null)) {
-            runCatching { ws.close(1000, "reconnect") }
+            runCatching { ws.cancel() }
           }
         }
 
         if (!isActive) break
         val openedAt = openedAtMs.get()
-        val healthy = sessionHealthy.get() || (openedAt > 0L && SystemClock.elapsedRealtime() - openedAt >= 15_000L)
-        if (healthy) {
+        // Require sustained session duration (>= 15s) before resetting backoff to prevent reconnect storms.
+        val sustainedHealthy = openedAt > 0L && SystemClock.elapsedRealtime() - openedAt >= 15_000L
+        if (sustainedHealthy) {
           backoffMs = 1000L
         }
+        val jittered = (backoffMs * Random.nextDouble(0.8, 1.2)).toLong().coerceAtLeast(500L)
         AppLog.i(
           "CatTV-Huya",
-          "huya danmaku reconnecting roomId=$roomId backoffMs=$backoffMs recv=${recvCount.get()} decoded=${decodedCount.get()} decodeErr=${decodeErrCount.get()} dropped=${droppedCount.get()}",
+          "huya danmaku reconnecting roomId=$roomId backoffMs=$jittered recv=${recvCount.get()} decoded=${decodedCount.get()} decodeErr=${decodeErrCount.get()} dropped=${droppedCount.get()}",
         )
-        delay(backoffMs)
+        delay(jittered)
         backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
       }
     }
@@ -281,7 +285,7 @@ class HuyaDanmakuClientAndroid(
       statsJobRef.getAndSet(null)?.cancel()
       watchdogJobRef.getAndSet(null)?.cancel()
       heartbeatJobRef.getAndSet(null)?.cancel()
-      wsRef.getAndSet(null)?.let { runCatching { it.close(1000, "closed") } }
+      wsRef.getAndSet(null)?.let { runCatching { it.cancel() } }
       job.cancel()
       AppLog.i(
         "CatTV-Huya",

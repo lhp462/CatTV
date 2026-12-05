@@ -15,8 +15,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,11 +29,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -56,7 +55,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,8 +81,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cattv.model.Platform
 import cattv.model.Streamer
+import cattv.theme.platformBrandColor
 import cattv.ui.components.CategoryPill
 import cattv.ui.components.NetworkImage
+import cattv.ui.components.requestFocusWithRetry
 import cattv.ui.player.StreamPlaybackStats
 import cattv.ui.player.VideoRenderMode
 import cattv.ui.player.VideoScaleMode
@@ -107,19 +111,27 @@ enum class TvOsdSection {
   Scale,
 }
 
+@Immutable
 data class TvQualityOption(
   val label: String,
   val selected: Boolean,
   val onSelect: () -> Unit,
 )
 
-private fun platformBadgeColor(platform: Platform): Color = when (platform) {
-  Platform.Douyu -> Color(0xFFFF6A00)
-  Platform.Huya -> Color(0xFFF59E0B)
-  Platform.Douyin -> Color(0xFFFE2C55)
-  Platform.Bilibili -> Color(0xFFFB7299)
-  Platform.Custom -> Color(0xFF38BDF8)
-}
+private val TOP_BANNER_BRUSH = Brush.verticalGradient(
+  colors = listOf(Color(0xD9070B12), Color(0x66070B12), Color.Transparent),
+)
+private val BOTTOM_DOCK_BRUSH = Brush.verticalGradient(
+  colors = listOf(Color.Transparent, Color(0x99060A12), Color(0xE0060A12)),
+)
+private val CHANNEL_THUMB_SCRIM = Brush.verticalGradient(
+  0.45f to Color.Transparent,
+  1.0f to Color.Black.copy(alpha = 0.65f),
+)
+
+private val TV_DANMAKU_SIZES = listOf("小" to 1.0f, "标准" to 1.2f, "大" to 1.45f, "特大" to 1.75f)
+private val TV_DANMAKU_OPACITIES = listOf("100%" to 1.0f, "85%" to 0.85f, "70%" to 0.70f, "50%" to 0.50f)
+private val TV_DANMAKU_AREAS = listOf("上1/4" to 0.25f, "半屏" to 0.5f, "3/4屏" to 0.75f, "全屏" to 1.0f)
 
 @Composable
 fun TvPlayerOsd(
@@ -128,12 +140,16 @@ fun TvPlayerOsd(
   focusRequestSignal: Int,
   expandedSection: TvOsdSection,
   onExpandedSectionChange: (TvOsdSection) -> Unit,
+  onCloseSubSectionAndRestoreFocus: (TvOsdSection) -> Unit,
   onOpenChannelDrawer: () -> Unit,
   onOpenControlsDock: () -> Unit,
   streamer: Streamer?,
+  activeUrl: String?,
+  douyuLoggedIn: Boolean,
+  bilibiliLoggedIn: Boolean,
   followed: Boolean,
   onToggleFollow: () -> Unit,
-  playbackStats: StreamPlaybackStats,
+  playbackStatsState: State<StreamPlaybackStats>,
   currentQualityLabel: String,
   qualityOptions: List<TvQualityOption>,
   currentLineLabel: String,
@@ -155,7 +171,6 @@ fun TvPlayerOsd(
   overscanSafeArea: Boolean = false,
   restoreDockSection: TvOsdSection = TvOsdSection.None,
   restoreDockSectionSignal: Int = 0,
-  qualityLimitHint: String? = null,
   loginActionLabel: String? = null,
   onLoginAction: (() -> Unit)? = null,
   playlistTitle: String = "正在直播",
@@ -185,15 +200,6 @@ fun TvPlayerOsd(
   var drawerHasFocus by remember { mutableStateOf(false) }
   var dockHasFocus by remember { mutableStateOf(false) }
   var subPanelHasFocus by remember { mutableStateOf(false) }
-  var clockText by remember { mutableStateOf(formatCurrentClockHm()) }
-
-  LaunchedEffect(topBannerVisible || drawerVisible) {
-    if (!(topBannerVisible || drawerVisible)) return@LaunchedEffect
-    while (true) {
-      clockText = formatCurrentClockHm()
-      delay(15_000L)
-    }
-  }
 
   val dedupedPlaylist = remember(playlist) {
     playlist.distinctBy { "${it.platform.name}:${it.roomId}" }
@@ -203,8 +209,11 @@ fun TvPlayerOsd(
     else dedupedPlaylist.indexOfFirst { it.platform == streamer.platform && it.roomId == streamer.roomId }.coerceAtLeast(0)
   }
   val channelListState = rememberLazyListState()
+  val firstVisibleChannelIndex by remember(channelListState) {
+    derivedStateOf { channelListState.firstVisibleItemIndex }
+  }
+  val subRowListState = rememberLazyListState()
 
-  // Deterministic frame-synchronized focus routing for Channel Drawer (verifies actual focus landed!).
   LaunchedEffect(drawerVisible, focusRequestSignal, dedupedPlaylist.size, activeChannelIndex) {
     if (!drawerVisible) {
       drawerHasFocus = false
@@ -215,45 +224,29 @@ fun TvPlayerOsd(
         channelListState.scrollToItem((activeChannelIndex - 2).coerceAtLeast(0))
       }
     }
-    repeat(14) { attempt ->
-      withFrameNanos { }
-      if (drawerHasFocus) return@LaunchedEffect
-      if (dedupedPlaylist.isNotEmpty()) {
-        runCatching { activeChannelFocusRequester.requestFocus() }
-        withFrameNanos { }
-        if (drawerHasFocus) return@LaunchedEffect
-        runCatching { fallbackChannelFocusRequester.requestFocus() }
-      } else {
-        runCatching { drawerControlsFallbackRequester.requestFocus() }
-      }
-      withFrameNanos { }
-      if (drawerHasFocus) return@LaunchedEffect
-      delay(if (attempt < 5) 20L else 35L)
-    }
+    requestFocusWithRetry(
+      primary = if (dedupedPlaylist.isNotEmpty()) activeChannelFocusRequester else drawerControlsFallbackRequester,
+      fallback = if (dedupedPlaylist.isNotEmpty()) fallbackChannelFocusRequester else null,
+      hasFocus = { drawerHasFocus },
+      maxAttempts = 14,
+    )
   }
 
-  // Deterministic frame-synchronized focus routing for Bottom Controls Dock.
   LaunchedEffect(controlsVisible, focusRequestSignal) {
     if (!controlsVisible) {
       dockHasFocus = false
       return@LaunchedEffect
     }
-    repeat(12) { attempt ->
-      withFrameNanos { }
-      if (dockHasFocus || subPanelHasFocus) return@LaunchedEffect
-      val primaryTarget = if (dedupedPlaylist.isNotEmpty()) channelsBtnFocusRequester else reloadFocusRequester
-      runCatching { primaryTarget.requestFocus() }
-      withFrameNanos { }
-      if (dockHasFocus || subPanelHasFocus) return@LaunchedEffect
-      runCatching { reloadFocusRequester.requestFocus() }
-      withFrameNanos { }
-      if (dockHasFocus || subPanelHasFocus) return@LaunchedEffect
-      delay(if (attempt < 5) 20L else 35L)
-    }
+    val primaryTarget = if (dedupedPlaylist.isNotEmpty()) channelsBtnFocusRequester else reloadFocusRequester
+    requestFocusWithRetry(
+      primary = primaryTarget,
+      fallback = reloadFocusRequester,
+      hasFocus = { dockHasFocus || subPanelHasFocus },
+      maxAttempts = 12,
+    )
   }
 
-  // Restore focus directly to the parent dock button when pressing Back inside an expanded sub-panel.
-  // Always request focus on the parent target even if Compose temporarily moved focus onto another dock button.
+  // Restore focus directly to the parent dock button when closing an expanded sub-panel.
   LaunchedEffect(controlsVisible, restoreDockSectionSignal) {
     if (!controlsVisible || restoreDockSectionSignal <= 0 || restoreDockSection == TvOsdSection.None) return@LaunchedEffect
     val target = when (restoreDockSection) {
@@ -278,33 +271,25 @@ fun TvPlayerOsd(
     }
   }
 
-  // Deterministic focus routing into expanded sub-panel (Quality / Line / Enhance / Danmaku / Scale).
+  // Scroll selected option into view before requesting focus inside expanded sub-panel.
   LaunchedEffect(controlsVisible, expandedSection) {
     if (!controlsVisible || expandedSection == TvOsdSection.None) {
       subPanelHasFocus = false
       return@LaunchedEffect
     }
-    repeat(12) { attempt ->
-      withFrameNanos { }
-      if (subPanelHasFocus) return@LaunchedEffect
-      runCatching { selectedSubOptionFocusRequester.requestFocus() }
-      withFrameNanos { }
-      if (subPanelHasFocus) return@LaunchedEffect
-      delay(if (attempt < 5) 20L else 35L)
+    val targetScrollIdx = when (expandedSection) {
+      TvOsdSection.Quality -> qualityOptions.indexOfFirst { it.selected }.coerceAtLeast(0)
+      TvOsdSection.Line -> lineOptions.indexOfFirst { it.selected }.coerceAtLeast(0)
+      else -> 0
     }
-  }
-
-  fun closeSubSectionAndRestoreFocus(section: TvOsdSection) {
-    onExpandedSectionChange(TvOsdSection.None)
-    val requester = when (section) {
-      TvOsdSection.Quality -> qualityPillFocusRequester
-      TvOsdSection.Line -> linePillFocusRequester
-      TvOsdSection.Enhance -> enhancePillFocusRequester
-      TvOsdSection.Danmaku -> danmakuPillFocusRequester
-      TvOsdSection.Scale -> scalePillFocusRequester
-      TvOsdSection.None -> null
+    if (expandedSection == TvOsdSection.Quality || expandedSection == TvOsdSection.Line) {
+      suspendRunCatching { subRowListState.scrollToItem((targetScrollIdx - 1).coerceAtLeast(0)) }
     }
-    requester?.let { runCatching { it.requestFocus() } }
+    requestFocusWithRetry(
+      primary = selectedSubOptionFocusRequester,
+      hasFocus = { subPanelHasFocus },
+      maxAttempts = 12,
+    )
   }
 
   Box(
@@ -322,15 +307,7 @@ fun TvPlayerOsd(
       Box(
         modifier = Modifier
           .fillMaxWidth()
-          .background(
-            Brush.verticalGradient(
-              colors = listOf(
-                Color(0xD9070B12),
-                Color(0x66070B12),
-                Color.Transparent,
-              ),
-            ),
-          )
+          .background(TOP_BANNER_BRUSH)
           .padding(horizontal = 32.dp, vertical = 22.dp),
       ) {
         Row(
@@ -343,8 +320,8 @@ fun TvPlayerOsd(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier.weight(1f),
           ) {
-            val avatar = normalizeHttpUrl(streamer?.avatarUrl)
-            val badgeColor = streamer?.platform?.let(::platformBadgeColor) ?: MaterialTheme.colorScheme.primary
+            val avatar = remember(streamer?.avatarUrl) { normalizeHttpUrl(streamer?.avatarUrl) }
+            val badgeColor = streamer?.platform?.let(::platformBrandColor) ?: MaterialTheme.colorScheme.primary
             Box(
               modifier = Modifier
                 .size(48.dp)
@@ -356,7 +333,7 @@ fun TvPlayerOsd(
               contentAlignment = Alignment.Center,
             ) {
               if (avatar != null) {
-                NetworkImage(url = avatar, contentDescription = streamer?.name, modifier = Modifier.fillMaxSize())
+                NetworkImage(url = avatar, contentDescription = null, modifier = Modifier.fillMaxSize())
               } else {
                 Text(
                   text = streamer?.name?.take(1).orEmpty(),
@@ -391,7 +368,9 @@ fun TvPlayerOsd(
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
                 )
-                val viewer = streamer?.viewerText?.takeIf { it.isNotBlank() }?.let(::formatViewerCountWanIfNeeded)
+                val viewer = remember(streamer?.viewerText) {
+                  streamer?.viewerText?.takeIf { it.isNotBlank() }?.let(::formatViewerCountWanIfNeeded)
+                }
                 if (viewer != null) {
                   Text(
                     text = "· $viewer",
@@ -415,51 +394,15 @@ fun TvPlayerOsd(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            if (!qualityLimitHint.isNullOrBlank()) {
-              TvTelemetryChip(
-                text = qualityLimitHint,
-                containerColor = Color(0xD8452408),
-                borderColor = Color(0xFFF59E0B).copy(alpha = 0.65f),
-                textColor = Color(0xFFFDE68A),
-              )
-            }
-            if (sharpenMode != VideoSharpenMode.Off) {
-              TvTelemetryChip(
-                text = "增强·${sharpenMode.label}",
-                containerColor = Color(0xCC0A2E2A),
-                borderColor = Color(0xFF2DD4BF).copy(alpha = 0.50f),
-                textColor = Color(0xFF5EEAD4),
-              )
-            }
-            if (playbackStats.softwareDecodeActive) {
-              TvTelemetryChip(
-                text = "兼容软解",
-                containerColor = Color(0xCC2A1E0A),
-                borderColor = Color(0xFFF59E0B).copy(alpha = 0.55f),
-                textColor = Color(0xFFFDE68A),
-              )
-            } else if (playbackStats.colorSafeActive) {
-              TvTelemetryChip(
-                text = "色彩防过曝",
-                containerColor = Color(0xCC1E2914),
-                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.50f),
-                textColor = MaterialTheme.colorScheme.primary,
-              )
-            }
-            if (playbackStats.summaryLabel.isNotBlank()) {
-              TvTelemetryChip(
-                text = playbackStats.summaryLabel,
-                containerColor = Color(0xAA0C1320),
-                borderColor = Color.White.copy(alpha = 0.16f),
-                textColor = MaterialTheme.colorScheme.primary,
-              )
-            }
-            TvTelemetryChip(
-              text = clockText,
-              containerColor = Color(0xAA0C1320),
-              borderColor = Color.White.copy(alpha = 0.14f),
-              textColor = Color.White.copy(alpha = 0.94f),
+            TvTopTelemetryBadges(
+              platform = streamer?.platform,
+              activeUrl = activeUrl,
+              douyuLoggedIn = douyuLoggedIn,
+              bilibiliLoggedIn = bilibiliLoggedIn,
+              sharpenMode = sharpenMode,
+              playbackStatsState = playbackStatsState,
             )
+            TvClockChip(asPill = true)
           }
         }
       }
@@ -483,7 +426,7 @@ fun TvPlayerOsd(
         shape = RoundedCornerShape(24.dp),
         color = Color(0xEB0B1220),
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.13f)),
-        shadowElevation = 24.dp,
+        shadowElevation = 0.dp,
         tonalElevation = 0.dp,
       ) {
         Column(
@@ -492,7 +435,6 @@ fun TvPlayerOsd(
             .padding(horizontal = 16.dp, vertical = 18.dp),
           verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-          // Drawer Header
           Row(
             modifier = Modifier
               .fillMaxWidth()
@@ -527,14 +469,9 @@ fun TvPlayerOsd(
                 )
               }
             }
-            Text(
-              text = clockText,
-              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-              color = Color.White.copy(alpha = 0.60f),
-            )
+            TvClockChip(asPill = false)
           }
 
-          // Subtle separator
           Box(
             modifier = Modifier
               .fillMaxWidth()
@@ -578,14 +515,14 @@ fun TvPlayerOsd(
             ) {
               itemsIndexed(
                 dedupedPlaylist,
-                key = { idx, s -> "${s.platform.name}:${s.roomId}:$idx" },
+                key = { _, s -> "${s.platform.name}:${s.roomId}" },
               ) { index, candidate ->
                 val isPlaying = streamer != null &&
                   candidate.platform == streamer.platform &&
                   candidate.roomId == streamer.roomId
                 val itemModifier = when {
                   index == activeChannelIndex -> Modifier.focusRequester(activeChannelFocusRequester)
-                  index == channelListState.firstVisibleItemIndex -> Modifier.focusRequester(fallbackChannelFocusRequester)
+                  index == firstVisibleChannelIndex -> Modifier.focusRequester(fallbackChannelFocusRequester)
                   else -> Modifier
                 }
                 TvChannelDrawerRow(
@@ -604,7 +541,6 @@ fun TvPlayerOsd(
             }
           }
 
-          // Drawer Footer Key Legend
           Box(
             modifier = Modifier
               .fillMaxWidth()
@@ -645,26 +581,17 @@ fun TvPlayerOsd(
       Column(
         modifier = Modifier
           .fillMaxWidth()
-          .background(
-            Brush.verticalGradient(
-              colors = listOf(
-                Color.Transparent,
-                Color(0x99060A12),
-                Color(0xE0060A12),
-              ),
-            ),
-          )
+          .background(BOTTOM_DOCK_BRUSH)
           .padding(start = 28.dp, end = 28.dp, top = 26.dp, bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
       ) {
-        // Expandable Frosted Sub-Panel (Quality / Line / Enhance / Danmaku / Scale)
         if (expandedSection != TvOsdSection.None) {
           Surface(
             shape = RoundedCornerShape(20.dp),
             color = Color(0xF0101829),
             border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-            shadowElevation = 18.dp,
+            shadowElevation = 0.dp,
             modifier = Modifier
               .fillMaxWidth()
               .onFocusChanged { subPanelHasFocus = it.hasFocus },
@@ -677,14 +604,14 @@ fun TvPlayerOsd(
                 TvOsdSection.Quality -> {
                   val targetIdx = qualityOptions.indexOfFirst { it.selected }.coerceAtLeast(0)
                   Text("选择清晰度", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold), color = Color.White.copy(alpha = 0.78f))
-                  LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                  LazyRow(state = subRowListState, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     itemsIndexed(qualityOptions, key = { idx, it -> "${it.label}_$idx" }) { idx, opt ->
                       CategoryPill(
                         label = opt.label,
                         selected = opt.selected,
                         onClick = {
                           opt.onSelect()
-                          closeSubSectionAndRestoreFocus(TvOsdSection.Quality)
+                          onCloseSubSectionAndRestoreFocus(TvOsdSection.Quality)
                         },
                         modifier = if (idx == targetIdx) Modifier.focusRequester(selectedSubOptionFocusRequester) else Modifier,
                       )
@@ -695,14 +622,14 @@ fun TvPlayerOsd(
                 TvOsdSection.Line -> {
                   val targetIdx = lineOptions.indexOfFirst { it.selected }.coerceAtLeast(0)
                   Text("选择 CDN 播放线路", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold), color = Color.White.copy(alpha = 0.78f))
-                  LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                  LazyRow(state = subRowListState, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     itemsIndexed(lineOptions, key = { idx, it -> "${it.label}_$idx" }) { idx, opt ->
                       CategoryPill(
                         label = opt.label,
                         selected = opt.selected,
                         onClick = {
                           opt.onSelect()
-                          closeSubSectionAndRestoreFocus(TvOsdSection.Line)
+                          onCloseSubSectionAndRestoreFocus(TvOsdSection.Line)
                         },
                         modifier = if (idx == targetIdx) Modifier.focusRequester(selectedSubOptionFocusRequester) else Modifier,
                       )
@@ -757,11 +684,6 @@ fun TvPlayerOsd(
                       color = Color.White.copy(alpha = 0.78f),
                       modifier = Modifier.width(74.dp),
                     )
-                    val activeRenderHint = when {
-                      playbackStats.softwareDecodeActive -> "当前: 兼容软解"
-                      playbackStats.colorSafeActive -> "当前: GPU sRGB"
-                      else -> "当前: 硬解直出"
-                    }
                     LazyRow(
                       horizontalArrangement = Arrangement.spacedBy(10.dp),
                       verticalAlignment = Alignment.CenterVertically,
@@ -775,11 +697,7 @@ fun TvPlayerOsd(
                         )
                       }
                       item(key = "render_hint") {
-                        Text(
-                          text = activeRenderHint,
-                          style = MaterialTheme.typography.labelSmall,
-                          color = Color.White.copy(alpha = 0.50f),
-                        )
+                        TvRenderCompatHint(playbackStatsState = playbackStatsState)
                       }
                     }
                   }
@@ -796,7 +714,7 @@ fun TvPlayerOsd(
                         selected = mode == scaleMode,
                         onClick = {
                           onSelectScaleMode(mode)
-                          closeSubSectionAndRestoreFocus(TvOsdSection.Scale)
+                          onCloseSubSectionAndRestoreFocus(TvOsdSection.Scale)
                         },
                         modifier = if (idx == targetIdx) Modifier.focusRequester(selectedSubOptionFocusRequester) else Modifier,
                       )
@@ -828,8 +746,7 @@ fun TvPlayerOsd(
                       horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                       Text("字号", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = Color.White.copy(alpha = 0.72f), modifier = Modifier.width(46.dp))
-                      val sizes = listOf("小" to 1.0f, "标准" to 1.2f, "大" to 1.45f, "特大" to 1.75f)
-                      sizes.forEach { (label, v) ->
+                      TV_DANMAKU_SIZES.forEach { (label, v) ->
                         val sel = kotlin.math.abs(danmakuFontScale - v) < 0.08f
                         CategoryPill(
                           label = label,
@@ -843,8 +760,7 @@ fun TvPlayerOsd(
                       horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                       Text("透明", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = Color.White.copy(alpha = 0.72f), modifier = Modifier.width(46.dp))
-                      val opacities = listOf("100%" to 1.0f, "85%" to 0.85f, "70%" to 0.70f, "50%" to 0.50f)
-                      opacities.forEach { (label, v) ->
+                      TV_DANMAKU_OPACITIES.forEach { (label, v) ->
                         val sel = kotlin.math.abs(danmakuOpacity - v) < 0.06f
                         CategoryPill(
                           label = label,
@@ -858,8 +774,7 @@ fun TvPlayerOsd(
                       horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                       Text("区域", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = Color.White.copy(alpha = 0.72f), modifier = Modifier.width(46.dp))
-                      val areas = listOf("上1/4" to 0.25f, "半屏" to 0.5f, "3/4屏" to 0.75f, "全屏" to 1.0f)
-                      areas.forEach { (label, v) ->
+                      TV_DANMAKU_AREAS.forEach { (label, v) ->
                         val sel = kotlin.math.abs(danmakuAreaFraction - v) < 0.06f
                         CategoryPill(
                           label = label,
@@ -882,7 +797,7 @@ fun TvPlayerOsd(
           shape = RoundedCornerShape(22.dp),
           color = Color(0xE80D1524),
           border = BorderStroke(1.dp, Color.White.copy(alpha = 0.13f)),
-          shadowElevation = 20.dp,
+          shadowElevation = 0.dp,
           modifier = Modifier
             .fillMaxWidth()
             .onFocusChanged { dockHasFocus = it.hasFocus },
@@ -1023,7 +938,6 @@ fun TvPlayerOsd(
           }
         }
 
-        // Quiet remote shortcut legend
         Text(
           text = "下键 打开选台列表   ·   频道± 快速换台   ·   菜单/确认 播控   ·   返回 收起",
           style = MaterialTheme.typography.labelSmall,
@@ -1031,6 +945,109 @@ fun TvPlayerOsd(
         )
       }
     }
+  }
+}
+
+/** Isolated leaf that reads [playbackStatsState] only while top banner is visible (0Hz recompositions when OSD hidden). */
+@Composable
+private fun TvTopTelemetryBadges(
+  platform: Platform?,
+  activeUrl: String?,
+  douyuLoggedIn: Boolean,
+  bilibiliLoggedIn: Boolean,
+  sharpenMode: VideoSharpenMode,
+  playbackStatsState: State<StreamPlaybackStats>,
+) {
+  val stats = playbackStatsState.value
+  val qualityLimitHint: String? = when (platform) {
+    Platform.Douyu -> if (!douyuLoggedIn && (activeUrl?.contains("_4000") == true || (stats.bitrateKbps in 200..4400 && stats.height >= 1080))) {
+      "未登录限4M"
+    } else {
+      null
+    }
+    Platform.Bilibili -> if (!bilibiliLoggedIn) "未登录限超清" else null
+    else -> null
+  }
+
+  if (!qualityLimitHint.isNullOrBlank()) {
+    TvTelemetryChip(
+      text = qualityLimitHint,
+      containerColor = Color(0xD8452408),
+      borderColor = Color(0xFFF59E0B).copy(alpha = 0.65f),
+      textColor = Color(0xFFFDE68A),
+    )
+  }
+  if (sharpenMode != VideoSharpenMode.Off) {
+    TvTelemetryChip(
+      text = "增强·${sharpenMode.label}",
+      containerColor = Color(0xCC0A2E2A),
+      borderColor = Color(0xFF2DD4BF).copy(alpha = 0.50f),
+      textColor = Color(0xFF5EEAD4),
+    )
+  }
+  if (stats.softwareDecodeActive) {
+    TvTelemetryChip(
+      text = "兼容软解",
+      containerColor = Color(0xCC2A1E0A),
+      borderColor = Color(0xFFF59E0B).copy(alpha = 0.55f),
+      textColor = Color(0xFFFDE68A),
+    )
+  } else if (stats.colorSafeActive) {
+    TvTelemetryChip(
+      text = "色彩防过曝",
+      containerColor = Color(0xCC1E2914),
+      borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.50f),
+      textColor = MaterialTheme.colorScheme.primary,
+    )
+  }
+  if (stats.summaryLabel.isNotBlank()) {
+    TvTelemetryChip(
+      text = stats.summaryLabel,
+      containerColor = Color(0xAA0C1320),
+      borderColor = Color.White.copy(alpha = 0.16f),
+      textColor = MaterialTheme.colorScheme.primary,
+    )
+  }
+}
+
+@Composable
+private fun TvRenderCompatHint(playbackStatsState: State<StreamPlaybackStats>) {
+  val stats = playbackStatsState.value
+  val activeRenderHint = when {
+    stats.softwareDecodeActive -> "当前: 兼容软解"
+    stats.colorSafeActive -> "当前: GPU sRGB"
+    else -> "当前: 硬解直出"
+  }
+  Text(
+    text = activeRenderHint,
+    style = MaterialTheme.typography.labelSmall,
+    color = Color.White.copy(alpha = 0.50f),
+  )
+}
+
+/** Self-contained clock chip so 15s clock updates only recompose this tiny text node. */
+@Composable
+private fun TvClockChip(asPill: Boolean) {
+  var clockText by remember { mutableStateOf(formatCurrentClockHm()) }
+  LaunchedEffect(Unit) {
+    while (true) {
+      clockText = formatCurrentClockHm()
+      delay(15_000L)
+    }
+  }
+  if (asPill) {
+    TvTelemetryChip(
+      text = clockText,
+      containerColor = Color(0xAA0C1320),
+      borderColor = Color.White.copy(alpha = 0.14f),
+      textColor = Color.White.copy(alpha = 0.94f),
+    )
+  } else {
+    Text(
+      text = clockText,
+      style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+      color = Color.White.copy(alpha = 0.60f),
+    )
   }
 }
 
@@ -1068,7 +1085,7 @@ private fun TvDockActionButton(
   var isFocused by remember { mutableStateOf(false) }
   val bringIntoViewRequester = remember { BringIntoViewRequester() }
   val scope = rememberCoroutineScope()
-  val scale by animateFloatAsState(
+  val scaleState = animateFloatAsState(
     targetValue = if (isFocused) 1.06f else 1.0f,
     animationSpec = spring(
       dampingRatio = Spring.DampingRatioNoBouncy,
@@ -1100,14 +1117,18 @@ private fun TvDockActionButton(
   Surface(
     modifier = modifier
       .graphicsLayer {
-        scaleX = scale
-        scaleY = scale
+        val s = scaleState.value
+        scaleX = s
+        scaleY = s
       }
       .bringIntoViewRequester(bringIntoViewRequester)
       .onFocusChanged { state ->
-        isFocused = state.isFocused
-        if (state.isFocused) {
-          scope.launch { suspendRunCatching { bringIntoViewRequester.bringIntoView() } }
+        val next = state.isFocused
+        if (isFocused != next) {
+          isFocused = next
+          if (next) {
+            scope.launch { suspendRunCatching { bringIntoViewRequester.bringIntoView() } }
+          }
         }
       }
       .clip(shape)
@@ -1125,7 +1146,7 @@ private fun TvDockActionButton(
     ) {
       Icon(
         imageVector = icon,
-        contentDescription = label,
+        contentDescription = null,
         tint = contentColor,
         modifier = Modifier.size(18.dp),
       )
@@ -1153,7 +1174,7 @@ private fun TvChannelDrawerRow(
   var isFocused by remember { mutableStateOf(false) }
   val bringIntoViewRequester = remember { BringIntoViewRequester() }
   val scope = rememberCoroutineScope()
-  val scale by animateFloatAsState(
+  val scaleState = animateFloatAsState(
     targetValue = if (isFocused) 1.025f else 1.0f,
     animationSpec = spring(
       dampingRatio = Spring.DampingRatioNoBouncy,
@@ -1163,8 +1184,10 @@ private fun TvChannelDrawerRow(
   )
 
   val shape = RoundedCornerShape(15.dp)
-  val cover = normalizeHttpUrl(streamer.coverUrl) ?: normalizeHttpUrl(streamer.avatarUrl)
-  val badgeColor = platformBadgeColor(streamer.platform)
+  val cover = remember(streamer.coverUrl, streamer.avatarUrl) {
+    normalizeHttpUrl(streamer.coverUrl) ?: normalizeHttpUrl(streamer.avatarUrl)
+  }
+  val badgeColor = platformBrandColor(streamer.platform)
 
   val bgColor = when {
     isFocused -> Color(0xFF232B3A)
@@ -1181,14 +1204,18 @@ private fun TvChannelDrawerRow(
     modifier = modifier
       .fillMaxWidth()
       .graphicsLayer {
-        scaleX = scale
-        scaleY = scale
+        val s = scaleState.value
+        scaleX = s
+        scaleY = s
       }
       .bringIntoViewRequester(bringIntoViewRequester)
       .onFocusChanged { state ->
-        isFocused = state.isFocused
-        if (state.isFocused) {
-          scope.launch { suspendRunCatching { bringIntoViewRequester.bringIntoView() } }
+        val next = state.isFocused
+        if (isFocused != next) {
+          isFocused = next
+          if (next) {
+            scope.launch { suspendRunCatching { bringIntoViewRequester.bringIntoView() } }
+          }
         }
       }
       .clip(shape)
@@ -1206,7 +1233,6 @@ private fun TvChannelDrawerRow(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      // Compact 16:9 Live Preview Thumbnail
       Box(
         modifier = Modifier
           .width(96.dp)
@@ -1215,33 +1241,25 @@ private fun TvChannelDrawerRow(
           .background(Color(0xFF172233)),
         contentAlignment = Alignment.Center,
       ) {
+        Text(
+          text = streamer.name.take(1),
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Black),
+          color = Color.White.copy(alpha = 0.72f),
+        )
         if (cover != null) {
           NetworkImage(
             url = cover,
-            contentDescription = streamer.title,
+            contentDescription = null,
             modifier = Modifier.fillMaxSize(),
-          )
-        } else {
-          Text(
-            text = streamer.name.take(1),
-            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Black),
-            color = Color.White.copy(alpha = 0.72f),
           )
         }
 
-        // Subtle bottom scrim for legibility
         Box(
           modifier = Modifier
             .matchParentSize()
-            .background(
-              Brush.verticalGradient(
-                0.45f to Color.Transparent,
-                1.0f to Color.Black.copy(alpha = 0.65f),
-              ),
-            ),
+            .background(CHANNEL_THUMB_SCRIM),
         )
 
-        // Platform mini tag on top-left
         Surface(
           shape = RoundedCornerShape(4.dp),
           color = badgeColor.copy(alpha = 0.92f),
@@ -1279,7 +1297,6 @@ private fun TvChannelDrawerRow(
         }
       }
 
-      // Streamer Name, Title & Status
       Column(
         modifier = Modifier.weight(1f),
         verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -1308,7 +1325,9 @@ private fun TvChannelDrawerRow(
               color = MaterialTheme.colorScheme.primary,
             )
           } else {
-            val viewer = streamer.viewerText.takeIf { it.isNotBlank() }?.let(::formatViewerCountWanIfNeeded)
+            val viewer = remember(streamer.viewerText) {
+              streamer.viewerText.takeIf { it.isNotBlank() }?.let(::formatViewerCountWanIfNeeded)
+            }
             if (viewer != null) {
               Text(
                 text = viewer,

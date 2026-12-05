@@ -104,52 +104,57 @@ fun Modifier.tvFocusRing(
     ),
     label = "tvFocusScale",
   )
-  val ringAlphaState = animateFloatAsState(
-    targetValue = if (focused) 1f else 0f,
-    animationSpec = tween(durationMillis = if (focused) 140 else 90),
-    label = "tvFocusRingAlpha",
-  )
+  val ringAlphaState = if (drawRing) {
+    animateFloatAsState(
+      targetValue = if (focused) 1f else 0f,
+      animationSpec = tween(durationMillis = if (focused) 140 else 90),
+      label = "tvFocusRingAlpha",
+    )
+  } else {
+    null
+  }
 
   val palette = MaterialTheme.catTv
   val ringColor = palette.focus
   val haloColor = if (palette.isDark) palette.focus else palette.accent
 
-  return this
+  var result = this
     .zIndex(if (focused) 1f else 0f)
     .graphicsLayer {
       // Read animated scale in the layer phase only (no recomposition per animation frame).
-      // The ring is drawn inside this same layer (no clipToBounds), so focus animation damage stays card-local.
+      // Keeping CompositingStrategy.Auto avoids per-card Offscreen FBO allocations and tile-GPU flushes
+      // on focus transitions and grid scrolls across all Android TV & mobile GPUs.
       val s = scaleState.value
       scaleX = s
       scaleY = s
-      if (cacheWhenIdle && profile.supportsIdleCardLayerCache) {
-        // Idle (unfocused, settled) cards are rasterized once into a retained GPU layer, so every later frame
-        // (focus moves elsewhere, grid scroll) composites a single textured quad instead of re-issuing ~15 draw ops.
-        // While focused/animating we draw directly for pixel-crisp text at the lifted scale.
-        val idle = s == 1f && ringAlphaState.value <= 0.01f
-        compositingStrategy = if (idle) CompositingStrategy.Offscreen else CompositingStrategy.Auto
-      }
     }
-    .drawWithCache {
-      // Outlines are rebuilt only when size/shape change; the animated alpha is read in the draw phase only,
-      // so focus transitions never allocate or recompose.
+
+  if (drawRing || clipContent) {
+    result = result.drawWithCache {
       val strokePx = width.toPx()
       val gapPx = ringGap.toPx()
       val haloInset = gapPx + strokePx + 2.dp.toPx()
-      val haloOutline = shape.createOutline(
-        Size(size.width + haloInset * 2, size.height + haloInset * 2),
-        layoutDirection,
-        this,
-      )
-      val haloStroke = Stroke(width = 6.dp.toPx())
+      val haloOutline = if (drawRing) {
+        shape.createOutline(
+          Size(size.width + haloInset * 2, size.height + haloInset * 2),
+          layoutDirection,
+          this,
+        )
+      } else {
+        null
+      }
+      val haloStroke = if (drawRing) Stroke(width = 6.dp.toPx()) else null
       val inset = gapPx + strokePx / 2f
-      val ringOutline = shape.createOutline(
-        Size(size.width + inset * 2, size.height + inset * 2),
-        layoutDirection,
-        this,
-      )
-      val ringStroke = Stroke(width = strokePx)
-      // Canvas-level rounded clip (analytic rrect in Skia) instead of an extra clipping RenderNode.
+      val ringOutline = if (drawRing) {
+        shape.createOutline(
+          Size(size.width + inset * 2, size.height + inset * 2),
+          layoutDirection,
+          this,
+        )
+      } else {
+        null
+      }
+      val ringStroke = if (drawRing) Stroke(width = strokePx) else null
       val contentClip: Path? = if (clipContent) {
         Path().apply { addOutline(shape.createOutline(size, layoutDirection, this@drawWithCache)) }
       } else {
@@ -161,30 +166,38 @@ fun Modifier.tvFocusRing(
         } else {
           drawContent()
         }
+        if (!drawRing || ringAlphaState == null) return@onDrawWithContent
         val a = ringAlphaState.value
-        if (!drawRing || a <= 0.01f) return@onDrawWithContent
-        translate(-haloInset, -haloInset) {
-          drawOutline(outline = haloOutline, color = haloColor.copy(alpha = 0.10f * a), style = haloStroke)
+        if (a <= 0.01f) return@onDrawWithContent
+        if (haloOutline != null && haloStroke != null) {
+          translate(-haloInset, -haloInset) {
+            drawOutline(outline = haloOutline, color = haloColor.copy(alpha = 0.10f * a), style = haloStroke)
+          }
         }
-        translate(-inset, -inset) {
-          drawOutline(
-            outline = ringOutline,
-            color = ringColor.copy(alpha = a * (if (selected) 1f else 0.96f)),
-            style = ringStroke,
-          )
+        if (ringOutline != null && ringStroke != null) {
+          translate(-inset, -inset) {
+            drawOutline(
+              outline = ringOutline,
+              color = ringColor.copy(alpha = a * (if (selected) 1f else 0.96f)),
+              style = ringStroke,
+            )
+          }
         }
       }
     }
+  }
+
+  return result
     .bringIntoViewRequester(bringIntoViewRequester)
     .onFocusChanged { state ->
       val next = if (matchChildFocus) (state.isFocused || state.hasFocus) else state.isFocused
       if (focused != next) {
         focused = next
         onFocusedChanged?.invoke(next)
-      }
-      if (next) {
-        scope.launch {
-          runCatching { bringIntoViewRequester.bringIntoView() }
+        if (next) {
+          scope.launch {
+            runCatching { bringIntoViewRequester.bringIntoView() }
+          }
         }
       }
     }

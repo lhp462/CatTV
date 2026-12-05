@@ -67,6 +67,7 @@ internal class SeamlessFlvRelayDataSource(
   private val initialUrl: String,
   private val requestHeaders: Map<String, String>,
   private val proactiveRenewIntervalMs: Long,
+  private val maxStandbyBufferBytes: Int = DEFAULT_MAX_STANDBY_BUFFER_BYTES,
   private val refreshStreamUrl: suspend (rotateLine: Boolean) -> String?,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
@@ -86,11 +87,16 @@ internal class SeamlessFlvRelayDataSource(
     private const val TAG_TYPE_SCRIPT = 18
 
     private const val MAX_SINGLE_TAG_DATA_BYTES = 8 * 1024 * 1024 // 8 MB safety ceiling
-    private const val MAX_STANDBY_BUFFER_BYTES = 3 * 1024 * 1024 // ~3 MB max overlap RAM
+    private const val BASE_TAG_BUF_BYTES = 192 * 1024
+    private const val DEFAULT_MAX_STANDBY_BUFFER_BYTES = 6 * 1024 * 1024
     private const val MAX_STANDBY_LIFETIME_MS = 18_000L // Prevent lagging standby from burning 2x bandwidth
     private const val MAX_REACTIVE_RESCUE_ATTEMPTS = 3
+    private const val MAX_REACTIVE_RESCUE_WALL_MS = 7_500L // Stay strictly inside StreamPlayer's 10s buffering watchdog
+    private const val MAX_REACTIVE_KEYFRAME_SCAN_TAGS = 900
     private const val KEYFRAME_HISTORY_CAPACITY = 32
     private const val TIMESTAMP_BACKWARDS_RESET_THRESHOLD_MS = 10_000L
+    private const val MIN_CLAMPED_CTS_MS = -1_000
+    private const val MAX_CLAMPED_CTS_MS = 3_000
 
     private val sharedHttpClient: OkHttpClient
       get() = SharedOkHttp.flvStreamClient
@@ -167,18 +173,8 @@ internal class SeamlessFlvRelayDataSource(
       return false
     }
 
-    private fun isValidLengthPrefixed(buf: ByteArray, start: Int, end: Int, nalLengthSize: Int): Boolean {
-      if (nalLengthSize !in 1..4) return false
-      var pos = start
-      var nalCount = 0
-      while (pos + nalLengthSize <= end) {
-        val nalLen = readNalLengthBE(buf, pos, nalLengthSize)
-        if (nalLen <= 0 || nalLen > end - pos - nalLengthSize) return false
-        pos += nalLengthSize + nalLen
-        nalCount += 1
-      }
-      return nalCount > 0 && pos == end
-    }
+    private fun isValidLengthPrefixed(buf: ByteArray, start: Int, end: Int, nalLengthSize: Int): Boolean =
+      isValidLengthPrefixedNalStream(buf, start, end, nalLengthSize)
 
     private inline fun forEachAnnexBNal(
       buf: ByteArray,
@@ -469,11 +465,30 @@ internal class SeamlessFlvRelayDataSource(
       return 0L
     }
 
-    private fun computeEffectiveRenewDelayMs(url: String, configuredIntervalMs: Long): Long {
+    private fun readNalLengthSizeFromSeqHeader(
+      buf: ByteArray,
+      dataSize: Int,
+      cfgStart: Int,
+      codecKind: VideoCodecKind,
+    ): Int {
+      if (codecKind == VideoCodecKind.HEVC_ANNEXB || codecKind == VideoCodecKind.AV1) return 4
+      val cfgEnd = 11 + dataSize
+      if (cfgStart >= cfgEnd) return 4
+      return if (codecKind == VideoCodecKind.HEVC_HVCC) {
+        if (cfgEnd - cfgStart < 23) 4 else (buf[cfgStart + 21].toInt() and 0x03) + 1
+      } else {
+        if (cfgEnd - cfgStart < 7 || (buf[cfgStart].toInt() and 0xFF) != 1) 4 else (buf[cfgStart + 4].toInt() and 0x03) + 1
+      }
+    }
+
+    private fun computeEffectiveRenewDelayMs(
+      url: String,
+      configuredIntervalMs: Long,
+      serverNowMs: Long = System.currentTimeMillis(),
+    ): Long {
       var explicitLeadMs = Long.MAX_VALUE
       runCatching {
         val uri = Uri.parse(url)
-        val nowMs = System.currentTimeMillis()
         val candidates = listOf(
           uri.getQueryParameter("expire") to false,
           uri.getQueryParameter("expires") to false,
@@ -482,9 +497,14 @@ internal class SeamlessFlvRelayDataSource(
         )
         for ((param, preferHex) in candidates) {
           if (param.isNullOrBlank()) continue
-          val ttlMs = parseExpiryTtlMs(param, preferHex = preferHex, nowMs = nowMs)
-          if (ttlMs >= 75_000L) {
-            val lead = (ttlMs - 65_000L).coerceAtLeast(45_000L)
+          val ttlMs = parseExpiryTtlMs(param, preferHex = preferHex, nowMs = serverNowMs)
+          // Support short-TTL tokens (>= 20s) too instead of ignoring 20s..74s tokens.
+          if (ttlMs >= 20_000L) {
+            val lead = if (ttlMs >= 75_000L) {
+              (ttlMs - 65_000L).coerceAtLeast(45_000L)
+            } else {
+              (ttlMs / 2L).coerceAtLeast(8_000L)
+            }
             if (lead < explicitLeadMs) {
               explicitLeadMs = lead
             }
@@ -513,6 +533,7 @@ internal class SeamlessFlvRelayDataSource(
     var videoCodecKind: VideoCodecKind = VideoCodecKind.UNKNOWN,
     var videoPayloadOffset: Int = 16,
     var isAudioSeqHeader: Boolean = false,
+    var isAudioCoded: Boolean = false,
     var keyframeFingerprint: Long = 0L,
   )
 
@@ -535,6 +556,7 @@ internal class SeamlessFlvRelayDataSource(
     val call: Call,
     val response: Response,
     val input: InputStream,
+    val serverDateEpochMs: Long? = null,
     val openedAtElapsedMs: Long = SystemClock.elapsedRealtime(),
   ) : Closeable {
     var flvTypeFlags: Int = 0x05
@@ -544,41 +566,12 @@ internal class SeamlessFlvRelayDataSource(
     var nonFlvInitialBytes: ByteArray? = null
       private set
 
-    // Per-connection codec & 32-bit timestamp rollover/reset unwrapping state
+    // Per-connection codec & per-track 32-bit timestamp rollover/reset unwrapping state
     private var detectedHevcAnnexB: Boolean = false
-    private var hasLastRawDts: Boolean = false
-    private var lastRawDtsMs: Long = 0L
-    private var rawTimestampEpochOffsetMs: Long = 0L
-    private var maxUnwrappedRawDtsMs: Long = 0L
-
-    private fun unwrapRawMediaDtsMs(rawMs: Long): Long {
-      val unwrapped: Long
-      if (hasLastRawDts) {
-        if (rawTimestampEpochOffsetMs >= 0x1_0000_0000L && lastRawDtsMs <= 0x0FFFFFFFL && rawMs >= 0xF0000000L) {
-          // Slightly-late interleaved tag from the other track just prior to 32-bit rollover.
-          unwrapped = rawMs + (rawTimestampEpochOffsetMs - 0x1_0000_0000L)
-        } else {
-          if (lastRawDtsMs >= 0xF0000000L && rawMs <= 0x0FFFFFFFL) {
-            rawTimestampEpochOffsetMs += 0x1_0000_0000L
-            AppLog.i(TAG, "unwrapped upstream 32-bit FLV timestamp rollover: lastRaw=$lastRawDtsMs raw=$rawMs")
-          } else if (rawMs < lastRawDtsMs - TIMESTAMP_BACKWARDS_RESET_THRESHOLD_MS) {
-            val newAnchorMs = maxUnwrappedRawDtsMs + 20L
-            rawTimestampEpochOffsetMs = newAnchorMs - rawMs
-            AppLog.w(TAG, "handled upstream FLV backwards timestamp reset: lastRaw=$lastRawDtsMs raw=$rawMs anchorMs=$newAnchorMs")
-          }
-          lastRawDtsMs = rawMs
-          unwrapped = rawMs + rawTimestampEpochOffsetMs
-        }
-      } else {
-        lastRawDtsMs = rawMs
-        hasLastRawDts = true
-        unwrapped = rawMs + rawTimestampEpochOffsetMs
-      }
-      if (unwrapped > maxUnwrappedRawDtsMs) {
-        maxUnwrappedRawDtsMs = unwrapped
-      }
-      return unwrapped
-    }
+    private val timestampUnwrapper = FlvTimestampUnwrapper(
+      backwardsResetThresholdMs = TIMESTAMP_BACKWARDS_RESET_THRESHOLD_MS,
+      onLog = { msg -> AppLog.w(TAG, msg) },
+    )
 
     fun readHeader() {
       val hdr = ByteArray(9)
@@ -591,9 +584,10 @@ internal class SeamlessFlvRelayDataSource(
         return
       }
       val rawFlags = hdr[4].toInt() and 0xFF
-      // Huya TX/AL/HS CDNs frequently emit video-only FLV header flags (0x01) despite carrying AAC audio tags.
-      // Always advertise audio+video (0x05) so downstream FLV parsers never discard audio tracks.
-      flvTypeFlags = rawFlags or 0x05
+      // Huya TX/AL/HS CDNs frequently emit video-only FLV header flags (0x01) despite carrying AAC audio tags,
+      // and some broken origin muxers emit 0x00. Treat 0x00 as full A/V (0x05) so HevcFlvExtractor keeps the
+      // 4-second video probe window; otherwise ensure audio (0x04) without falsely advertising video on audio-only streams.
+      flvTypeFlags = if (rawFlags == 0) 0x05 else (rawFlags or 0x04)
       if (rawFlags != flvTypeFlags) {
         AppLog.i(TAG, "normalized FLV header flags 0x${rawFlags.toString(16)} -> 0x${flvTypeFlags.toString(16)} url=${redactStreamUrlForLog(url)}")
       }
@@ -622,7 +616,10 @@ internal class SeamlessFlvRelayDataSource(
       val maxWire = 11 + MAX_SINGLE_TAG_DATA_BYTES + 4
       if (buf.size < totalWire) {
         val nextCap = minOf((buf.size * 2).coerceAtLeast(totalWire + 4096), maxWire)
-        buf = buf.copyOf(nextCap)
+        // Only copy the 11 already-read FLV header bytes rather than megabytes of stale trailing bytes.
+        val grown = ByteArray(nextCap)
+        System.arraycopy(buf, 0, grown, 0, 11)
+        buf = grown
       }
       if (!readFullyOrEof(buf, 11, dataSize + 4)) {
         throw EOFException("Truncated FLV tag payload")
@@ -643,6 +640,7 @@ internal class SeamlessFlvRelayDataSource(
       outMeta.videoCodecKind = VideoCodecKind.UNKNOWN
       outMeta.videoPayloadOffset = 16
       outMeta.isAudioSeqHeader = false
+      outMeta.isAudioCoded = false
       outMeta.keyframeFingerprint = 0L
 
       when (tagType) {
@@ -651,7 +649,11 @@ internal class SeamlessFlvRelayDataSource(
           val isExHeader = (b0 and 0x80) != 0
           val frameType = (b0 ushr 4) and 0x07
           val payloadEnd = 11 + dataSize
-          if (!isExHeader) {
+          // Ignore FLV video info/command frames (frameType == 5, e.g. seek start/end) so they never
+          // overwrite video sequence headers or feed synthetic ts=0 into the timestamp unwrapper.
+          if (frameType == 5) {
+            // Skip command frame completely
+          } else if (!isExHeader) {
             val codecId = b0 and 0x0F
             val pktType = buf[12].toInt() and 0xFF
             if (codecId == 7 || codecId == 12) {
@@ -804,18 +806,29 @@ internal class SeamlessFlvRelayDataSource(
           val b0 = buf[11].toInt() and 0xFF
           val soundFormat = (b0 ushr 4) and 0x0F
           val aacPktType = buf[12].toInt() and 0xFF
-          if ((soundFormat == 10 && aacPktType == 0) || (soundFormat == 9 && (b0 and 0x0F) == 0)) {
-            outMeta.isAudioSeqHeader = true
+          when (soundFormat) {
+            10 -> {
+              if (aacPktType == 0) outMeta.isAudioSeqHeader = true
+              else if (aacPktType == 1 && dataSize > 2) outMeta.isAudioCoded = true
+            }
+            9 -> {
+              val exPktType = b0 and 0x0F
+              if (exPktType == 0 && dataSize >= 5) outMeta.isAudioSeqHeader = true
+              else if (exPktType == 1 && dataSize > 5) outMeta.isAudioCoded = true
+            }
+            else -> {
+              outMeta.isAudioCoded = true
+            }
           }
         }
       }
 
-      // Unwrap 32-bit unsigned rollover and mid-stream encoder resets on coded media tags only
-      // (never on script data or ts=0 sequence headers).
-      val isCodedMediaTag = (tagType == TAG_TYPE_VIDEO && outMeta.isVideoNalu) ||
-        (tagType == TAG_TYPE_AUDIO && !outMeta.isAudioSeqHeader)
-      if (isCodedMediaTag) {
-        outMeta.rawDtsMs = unwrapRawMediaDtsMs(rawTs32Ms)
+      // Unwrap 32-bit unsigned rollover and mid-stream encoder resets per track on coded media tags only
+      // (never on script data, video command frames, sequence headers, or Enhanced-FLV control packets).
+      if (tagType == TAG_TYPE_VIDEO && outMeta.isVideoNalu) {
+        outMeta.rawDtsMs = timestampUnwrapper.unwrap(rawTs32Ms, isVideo = true)
+      } else if (tagType == TAG_TYPE_AUDIO && outMeta.isAudioCoded) {
+        outMeta.rawDtsMs = timestampUnwrapper.unwrap(rawTs32Ms, isVideo = false)
       }
 
       return buf
@@ -1031,8 +1044,9 @@ internal class SeamlessFlvRelayDataSource(
   private fun openHttpFlvConnection(
     targetUrl: String,
     callSlot: AtomicReference<Call?> = activeConnectCall,
+    isAborted: () -> Boolean = { false },
   ): UpstreamFlvConnection {
-    if (closed.get() || Thread.currentThread().isInterrupted) {
+    if (closed.get() || isAborted() || Thread.currentThread().isInterrupted) {
       throw InterruptedIOException("Relay closed or interrupted")
     }
     val t0 = SystemClock.elapsedRealtime()
@@ -1043,7 +1057,7 @@ internal class SeamlessFlvRelayDataSource(
     val call = sharedHttpClient.newCall(reqBuilder.build())
     inFlightCalls.add(call)
     callSlot.set(call)
-    if (closed.get() || Thread.currentThread().isInterrupted) {
+    if (closed.get() || isAborted() || Thread.currentThread().isInterrupted) {
       callSlot.compareAndSet(call, null)
       inFlightCalls.remove(call)
       runCatching { call.cancel() }
@@ -1074,7 +1088,7 @@ internal class SeamlessFlvRelayDataSource(
       throw InterruptedIOException("HTTP-FLV connect interrupted").apply { initCause(ie) }
     } catch (ee: ExecutionException) {
       val cause = ee.cause ?: ee
-      if (!closed.get() && !Thread.currentThread().isInterrupted) {
+      if (!closed.get() && !isAborted() && !Thread.currentThread().isInterrupted) {
         CdnHealthTracker.recordFailure(targetUrl, isStallTimeout = cause is SocketTimeoutException)
       }
       throw cause
@@ -1083,7 +1097,7 @@ internal class SeamlessFlvRelayDataSource(
       inFlightCalls.remove(call)
     }
 
-    if (closed.get() || Thread.currentThread().isInterrupted) {
+    if (closed.get() || isAborted() || Thread.currentThread().isInterrupted) {
       runCatching { resp.close() }
       runCatching { call.cancel() }
       throw InterruptedIOException("Relay closed or interrupted")
@@ -1100,11 +1114,13 @@ internal class SeamlessFlvRelayDataSource(
       CdnHealthTracker.recordFailure(targetUrl, isStallTimeout = false)
       throw IOException("Empty HTTP body")
     }
+    val serverDateEpochMs = runCatching { resp.headers.getDate("Date")?.time }.getOrNull()
     val conn = UpstreamFlvConnection(
       url = targetUrl,
       call = call,
       response = resp,
       input = BufferedInputStream(body.byteStream(), 64 * 1024),
+      serverDateEpochMs = serverDateEpochMs,
     )
     try {
       conn.readHeader()
@@ -1113,7 +1129,7 @@ internal class SeamlessFlvRelayDataSource(
       return conn
     } catch (t: Throwable) {
       conn.close()
-      if (!closed.get() && !Thread.currentThread().isInterrupted) {
+      if (!closed.get() && !isAborted() && !Thread.currentThread().isInterrupted) {
         CdnHealthTracker.recordFailure(targetUrl, isStallTimeout = t is SocketTimeoutException)
       }
       throw t
@@ -1121,7 +1137,8 @@ internal class SeamlessFlvRelayDataSource(
   }
 
   private fun scheduleNextProactiveRenew(conn: UpstreamFlvConnection) {
-    val delayMs = computeEffectiveRenewDelayMs(conn.url, proactiveRenewIntervalMs)
+    val serverNowMs = conn.serverDateEpochMs ?: System.currentTimeMillis()
+    val delayMs = computeEffectiveRenewDelayMs(conn.url, proactiveRenewIntervalMs, serverNowMs)
     activeRenewDelayMs = delayMs
     nextProactiveTriggerElapsedMs = if (delayMs > 0L) {
       conn.openedAtElapsedMs + delayMs
@@ -1137,6 +1154,9 @@ internal class SeamlessFlvRelayDataSource(
     activeConn = null
     relayScope.cancel()
     relayScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    if (activeTagBuf.size > BASE_TAG_BUF_BYTES * 2) {
+      activeTagBuf = ByteArray(BASE_TAG_BUF_BYTES)
+    }
 
     currentUri = Uri.parse(initialUrl)
     activeRenewDelayMs = 0L
@@ -1357,7 +1377,11 @@ internal class SeamlessFlvRelayDataSource(
         if (freshUrl.isBlank() || closed.get()) {
           throw IOException("Empty refreshed stream URL")
         }
-        val opened = openHttpFlvConnection(freshUrl, callSlot = session.connectCall)
+        val opened = openHttpFlvConnection(
+          targetUrl = freshUrl,
+          callSlot = session.connectCall,
+          isAborted = { synchronized(session.lock) { session.failedOrAborted } },
+        )
         if (!opened.isFlvContainer) {
           opened.close()
           throw IOException("Standby URL is not an FLV container")
@@ -1435,7 +1459,8 @@ internal class SeamlessFlvRelayDataSource(
             continue
           }
 
-          val isMedia = (meta.tagType == TAG_TYPE_VIDEO && meta.isVideoNalu) || meta.tagType == TAG_TYPE_AUDIO
+          val isMedia = (meta.tagType == TAG_TYPE_VIDEO && meta.isVideoNalu) ||
+            (meta.tagType == TAG_TYPE_AUDIO && meta.isAudioCoded)
           if (!isMedia) continue
 
           synchronized(session.lock) {
@@ -1453,12 +1478,12 @@ internal class SeamlessFlvRelayDataSource(
 
             // Enforce hard RAM ceiling on EVERY tag append (not just keyframes) to prevent OOM on long/high-bitrate GOPs.
             val incomingSize = meta.totalWireBytes
-            if (incomingSize > MAX_STANDBY_BUFFER_BYTES) {
+            if (incomingSize > maxStandbyBufferBytes) {
               session.gopTags.clear()
               session.gopBytes = 0
               return@synchronized
             }
-            while (session.gopTags.isNotEmpty() && session.gopBytes + incomingSize > MAX_STANDBY_BUFFER_BYTES) {
+            while (session.gopTags.isNotEmpty() && session.gopBytes + incomingSize > maxStandbyBufferBytes) {
               val nextKfIdx = session.findNextKeyframeIndexLocked(startIndex = 1)
               if (nextKfIdx > 0) {
                 session.trimBeforeIndexLocked(nextKfIdx)
@@ -1854,16 +1879,24 @@ internal class SeamlessFlvRelayDataSource(
     }
 
     // 2. Cold reactive rescue behind ExoPlayer's SampleQueue buffer: fetch fresh URL & lock onto first IDR keyframe!
+    // Enforce a unified wall-clock deadline so retries finish cleanly before StreamPlayer's 10s buffering watchdog fires.
+    val rescueDeadlineMs = SystemClock.elapsedRealtime() + MAX_REACTIVE_RESCUE_WALL_MS
     for (attempt in 1..MAX_REACTIVE_RESCUE_ATTEMPTS) {
       if (closed.get()) return false
       if (Thread.currentThread().isInterrupted) {
         throw InterruptedIOException("Reactive rescue interrupted")
       }
+      val remainingBudgetMs = rescueDeadlineMs - SystemClock.elapsedRealtime()
+      if (remainingBudgetMs < 800L) {
+        AppLog.w(TAG, "reactive rescue wall-clock budget exhausted before attempt=$attempt")
+        break
+      }
       val rotateLine = preferRotateFirst || attempt >= 2
       val freshUrl = try {
         runBlocking(Dispatchers.IO) {
           if (attempt > 1) kotlinx.coroutines.delay(250L * attempt)
-          withTimeoutOrNull(5_500L) {
+          val urlTimeoutMs = (rescueDeadlineMs - SystemClock.elapsedRealtime() - 1_500L).coerceIn(1_200L, 4_500L)
+          withTimeoutOrNull(urlTimeoutMs) {
             suspendRunCatching { refreshStreamUrl(rotateLine) }.getOrNull()
           }
         }
@@ -1873,6 +1906,7 @@ internal class SeamlessFlvRelayDataSource(
       }?.trim().orEmpty()
 
       if (freshUrl.isBlank()) continue
+      if (SystemClock.elapsedRealtime() >= rescueDeadlineMs) break
 
       var candidate: UpstreamFlvConnection? = null
       try {
@@ -1883,7 +1917,8 @@ internal class SeamlessFlvRelayDataSource(
         }
         candidate = opened
 
-        // Read until the candidate stream's first IDR keyframe (typically arrives in <80ms from CDN GOP cache).
+        // Read until the candidate stream's first IDR keyframe (typically arrives in <80ms from CDN GOP cache,
+        // up to 4s GOP = ~420+ tags at 60fps video + 45fps AAC).
         var scratch = activeTagBuf
         var spsPps: ByteArray? = null
         var videoSeqWire: ByteArray? = null
@@ -1892,7 +1927,12 @@ internal class SeamlessFlvRelayDataSource(
         var audioSeqPayload: ByteArray? = null
         var lockedFirstKf: QueuedFlvTag? = null
         var safetyTags = 0
-        while (safetyTags < 400 && !closed.get() && !Thread.currentThread().isInterrupted) {
+        while (
+          safetyTags < MAX_REACTIVE_KEYFRAME_SCAN_TAGS &&
+          SystemClock.elapsedRealtime() < rescueDeadlineMs &&
+          !closed.get() &&
+          !Thread.currentThread().isInterrupted
+        ) {
           safetyTags += 1
           val nextBuf = opened.readNextTagInto(scratch, parsedMeta, stream0NalLengthSize) ?: break
           scratch = nextBuf
@@ -1991,18 +2031,16 @@ internal class SeamlessFlvRelayDataSource(
 
       TAG_TYPE_VIDEO -> {
         if (meta.isVideoSeqHeader) {
-          val payload = buf.copyOfRange(11, 11 + meta.dataSize)
-          if (emittedVideoSeqHeader && lastVideoSeqConfigBytes?.contentEquals(payload) == true) {
+          if (emittedVideoSeqHeader && byteSliceEquals(lastVideoSeqConfigBytes, buf, 11, meta.dataSize)) {
             return false
           }
-          val (nalSize, _) = extractInbandParamSetsFromSeqHeader(
+          val payload = buf.copyOfRange(11, 11 + meta.dataSize)
+          stream0NalLengthSize = readNalLengthSizeFromSeqHeader(
             buf = buf,
             dataSize = meta.dataSize,
             cfgStart = meta.videoPayloadOffset,
             codecKind = meta.videoCodecKind,
-            targetNalLengthSize = 4,
           )
-          stream0NalLengthSize = nalSize
           stream0CodecKind = meta.videoCodecKind
           lastVideoSeqConfigBytes = payload
           emittedVideoSeqHeader = true
@@ -2026,7 +2064,7 @@ internal class SeamlessFlvRelayDataSource(
           if (lastOutVideoDtsMs == 0L && maxOutVideoPtsMs == 0L) 0L else lastOutVideoDtsMs + 1L,
         )
         lastOutVideoDtsMs = mappedDts
-        maxOutVideoPtsMs = maxOf(maxOutVideoPtsMs, mappedDts + meta.ctsMs)
+        maxOutVideoPtsMs = maxOf(maxOutVideoPtsMs, mappedDts + meta.ctsMs.coerceIn(MIN_CLAMPED_CTS_MS, MAX_CLAMPED_CTS_MS))
         if (meta.isVideoKeyframe) {
           recordEmittedKeyframe(meta.keyframeFingerprint)
         }
@@ -2037,16 +2075,17 @@ internal class SeamlessFlvRelayDataSource(
 
       TAG_TYPE_AUDIO -> {
         if (meta.isAudioSeqHeader) {
-          val payload = buf.copyOfRange(11, 11 + meta.dataSize)
-          if (emittedAudioSeqHeader && lastAudioSeqConfigBytes?.contentEquals(payload) == true) {
+          if (emittedAudioSeqHeader && byteSliceEquals(lastAudioSeqConfigBytes, buf, 11, meta.dataSize)) {
             return false
           }
+          val payload = buf.copyOfRange(11, 11 + meta.dataSize)
           lastAudioSeqConfigBytes = payload
           emittedAudioSeqHeader = true
           writeFlvTagTimestampMs(buf, lastOutAudioDtsMs)
           setCurrentOutputSlice(buf, 0, meta.totalWireBytes)
           return true
         }
+        if (!meta.isAudioCoded) return false
         if (!initializedTimelineBase) {
           // Do not lock the stream timeline epoch from a synthetic 0ms pre-video audio frame
           // when the video sequence header hasn't arrived yet (avoids A/V epoch jump if video GOP starts >0ms).
@@ -2103,7 +2142,7 @@ internal class SeamlessFlvRelayDataSource(
           if (lastOutVideoDtsMs == 0L && maxOutVideoPtsMs == 0L) 0L else lastOutVideoDtsMs + 1L,
         )
         lastOutVideoDtsMs = mappedDts
-        maxOutVideoPtsMs = maxOf(maxOutVideoPtsMs, mappedDts + tag.ctsMs)
+        maxOutVideoPtsMs = maxOf(maxOutVideoPtsMs, mappedDts + tag.ctsMs.coerceIn(MIN_CLAMPED_CTS_MS, MAX_CLAMPED_CTS_MS))
         if (tag.isVideoKeyframe) {
           recordEmittedKeyframe(tag.keyframeFingerprint)
         }

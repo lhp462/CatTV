@@ -3,6 +3,7 @@ package cattv.ui.system
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.unit.Dp
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -18,7 +19,6 @@ data class DeviceProfile(
   val hasTouchscreen: Boolean = true,
   val hasCamera: Boolean = true,
   val isLowSpecDevice: Boolean = false,
-  val supportsIdleCardLayerCache: Boolean = true,
   val isLargeLandscape: Boolean = false,
   val dpadDetected: Boolean = false,
   val mode: UiFormFactorMode = UiFormFactorMode.Auto,
@@ -39,13 +39,15 @@ val LocalIsTv: Boolean
 @Composable
 expect fun rememberHardwareDeviceCapabilities(): HardwareDeviceCapabilities
 
+@Composable
+expect fun currentScreenHeightDp(): Dp
+
 @Immutable
 data class HardwareDeviceCapabilities(
   val isSystemTv: Boolean,
   val hasTouchscreen: Boolean,
   val hasCamera: Boolean,
   val isLowSpecDevice: Boolean = false,
-  val supportsIdleCardLayerCache: Boolean = true,
 )
 
 @Immutable

@@ -30,41 +30,55 @@ class DouyuJsSignerAndroid(
 
   // Strictly confined to `executor`'s single thread.
   private var warmEngine: QuickJs? = null
+  private var lastEvaluatedScript: String? = null
+  private var distinctScriptsLoaded: Int = 0
+  @Volatile private var engineReady: Boolean = false
+  @Volatile private var cachedCryptoJs: String? = null
 
   private fun loadCryptoJs(): String {
+    cachedCryptoJs?.let { return it }
     return appContext.assets.open("douyu/cryptojs.min.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+      .also { cachedCryptoJs = it }
   }
 
-  private suspend fun ensureEngineLoaded(): Boolean {
-    val alreadyReady = withContext(qjsDispatcher) {
-      check(!closed.get()) { "DouyuJsSignerAndroid is closed" }
-      warmEngine != null
+  private suspend fun ensureEngineAndEval(homeH5EncScript: String, callExpr: String, errorMsg: String): String {
+    val scriptToLoad = if (!engineReady) {
+      withContext(Dispatchers.IO) { loadCryptoJs() }
+    } else {
+      null
     }
-    if (alreadyReady) return true
-
-    val script = withContext(Dispatchers.IO) { loadCryptoJs() }
-    withContext(qjsDispatcher) {
-      check(!closed.get()) { "DouyuJsSignerAndroid is closed" }
-      if (warmEngine != null) return@withContext
-      val engine = QuickJs.create()
-      try {
-        engine.evaluate("globalThis.window = globalThis; globalThis.self = globalThis;")
-        engine.evaluate(script)
-        warmEngine = engine
-      } catch (t: Throwable) {
-        runCatching { engine.close() }
-        throw t
-      }
-    }
-    return true
-  }
-
-  private suspend fun evalOnce(homeH5EncScript: String, callExpr: String, errorMsg: String): String {
-    ensureEngineLoaded()
     return withContext(qjsDispatcher) {
       check(!closed.get()) { "DouyuJsSignerAndroid is closed" }
-      val qjs = warmEngine ?: error("Douyu QuickJS engine unavailable")
-      qjs.evaluate(homeH5EncScript)
+      // Periodically recreate context after many distinct room scripts so global symbols don't accumulate indefinitely.
+      if (warmEngine != null && lastEvaluatedScript != homeH5EncScript && distinctScriptsLoaded >= 32) {
+        runCatching { warmEngine?.close() }
+        warmEngine = null
+        lastEvaluatedScript = null
+        distinctScriptsLoaded = 0
+        engineReady = false
+      }
+      var qjs = warmEngine
+      if (qjs == null) {
+        val baseJs = scriptToLoad ?: loadCryptoJs()
+        val created = QuickJs.create()
+        try {
+          created.evaluate("globalThis.window = globalThis; globalThis.self = globalThis;")
+          created.evaluate(baseJs)
+          warmEngine = created
+          lastEvaluatedScript = null
+          distinctScriptsLoaded = 0
+          engineReady = true
+          qjs = created
+        } catch (t: Throwable) {
+          runCatching { created.close() }
+          throw t
+        }
+      }
+      if (lastEvaluatedScript != homeH5EncScript) {
+        qjs.evaluate(homeH5EncScript)
+        lastEvaluatedScript = homeH5EncScript
+        distinctScriptsLoaded += 1
+      }
       (qjs.evaluate(callExpr) as? String)?.trim().orEmpty().also {
         if (it.isEmpty()) error(errorMsg)
       }
@@ -75,6 +89,23 @@ class DouyuJsSignerAndroid(
     withContext(qjsDispatcher) {
       runCatching { warmEngine?.close() }
       warmEngine = null
+      lastEvaluatedScript = null
+      distinctScriptsLoaded = 0
+      engineReady = false
+    }
+  }
+
+  fun trimMemory() {
+    if (closed.get()) return
+    cachedCryptoJs = null
+    runCatching {
+      executor.execute {
+        runCatching { warmEngine?.close() }
+        warmEngine = null
+        lastEvaluatedScript = null
+        distinctScriptsLoaded = 0
+        engineReady = false
+      }
     }
   }
 
@@ -90,22 +121,27 @@ class DouyuJsSignerAndroid(
     val callExpr = "String(ub98484234($ridJs,$didJs,$tsSeconds));"
 
     return engineMutex.withLock {
+      check(!closed.get()) { "DouyuJsSignerAndroid is closed" }
       suspendRunCatching {
-        evalOnce(homeH5EncScript, callExpr, "Empty Douyu signature output")
-      }.getOrElse {
+        ensureEngineAndEval(homeH5EncScript, callExpr, "Empty Douyu signature output")
+      }.getOrElse { firstErr ->
+        if (closed.get()) throw firstErr
         // Recreate native context once if an anomalous upstream script polluted global state.
         resetEngineOnQjsThread()
-        evalOnce(homeH5EncScript, callExpr, "Empty Douyu signature output after reset")
+        ensureEngineAndEval(homeH5EncScript, callExpr, "Empty Douyu signature output after reset")
       }
     }
   }
 
   override fun close() {
     if (!closed.compareAndSet(false, true)) return
+    engineReady = false
+    cachedCryptoJs = null
     runCatching {
       executor.execute {
         runCatching { warmEngine?.close() }
         warmEngine = null
+        lastEvaluatedScript = null
       }
     }
     runCatching { qjsDispatcher.close() }

@@ -1,6 +1,5 @@
 package cattv.util
 
-import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -11,6 +10,8 @@ import java.io.StringWriter
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
@@ -22,6 +23,7 @@ object CrashFileLogger {
 
   private val installed = AtomicBoolean(false)
   private val handlingCrash = AtomicBoolean(false)
+  private val crashWriteFinished = CountDownLatch(1)
 
   fun install(context: Context) {
     if (!installed.compareAndSet(false, true)) return
@@ -30,6 +32,8 @@ object CrashFileLogger {
     val previous = Thread.getDefaultUncaughtExceptionHandler()
     Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
       if (!handlingCrash.compareAndSet(false, true)) {
+        // Wait briefly for the first crashing thread to finish flushing the crash log before terminating.
+        runCatching { crashWriteFinished.await(2_000L, TimeUnit.MILLISECONDS) }
         previous?.uncaughtException(thread, throwable) ?: run {
           Process.killProcess(Process.myPid())
           exitProcess(10)
@@ -37,7 +41,11 @@ object CrashFileLogger {
         return@setDefaultUncaughtExceptionHandler
       }
 
-      runCatching { writeCrashFile(appContext, thread, throwable) }
+      try {
+        runCatching { writeCrashFile(appContext, thread, throwable) }
+      } finally {
+        crashWriteFinished.countDown()
+      }
 
       previous?.uncaughtException(thread, throwable) ?: run {
         Process.killProcess(Process.myPid())
@@ -112,11 +120,10 @@ object CrashFileLogger {
 
   private fun processName(context: Context): String {
     if (Build.VERSION.SDK_INT >= 28) return android.app.Application.getProcessName()
-
-    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-    val pid = Process.myPid()
-    val list = am?.runningAppProcesses.orEmpty()
-    return list.firstOrNull { it.pid == pid }?.processName.orEmpty()
+    // Read /proc/self/cmdline directly instead of synchronous Binder IPC inside an uncaught crash handler.
+    return runCatching {
+      File("/proc/self/cmdline").readText(Charsets.UTF_8).trim('\u0000', ' ', '\n', '\r')
+    }.getOrDefault(context.packageName.orEmpty())
   }
 
   private fun appVersionName(context: Context): String {

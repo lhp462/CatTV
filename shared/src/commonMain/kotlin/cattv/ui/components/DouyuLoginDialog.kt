@@ -26,7 +26,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,6 +58,7 @@ fun DouyuLoginDialog(
   var useCookieInput by remember { mutableStateOf(false) }
   var cookieInput by remember { mutableStateOf("") }
   var cookieError by remember { mutableStateOf<String?>(null) }
+  var webLoginError by remember { mutableStateOf<String?>(null) }
 
   var qrCode by remember { mutableStateOf<DouyuQrCode?>(null) }
   var statusText by remember { mutableStateOf("正在生成斗鱼登录二维码…") }
@@ -87,9 +87,21 @@ fun DouyuLoginDialog(
   LaunchedEffect(qrCode?.code, useCookieInput, useWebLogin) {
     if (useCookieInput || useWebLogin) return@LaunchedEffect
     val code = qrCode?.code ?: return@LaunchedEffect
+    var consecutiveErrors = 0
     while (isActive && !expired) {
       delay(2_000L)
-      val poll = suspendRunCatching { repo.pollDouyuQrCode(code) }.getOrNull() ?: continue
+      val poll = suspendRunCatching { repo.pollDouyuQrCode(code) }.getOrNull()
+      if (poll == null) {
+        consecutiveErrors += 1
+        if (consecutiveErrors >= 6) {
+          expired = true
+          statusText = "网络请求连续失败，请检查网络后刷新二维码"
+        } else if (consecutiveErrors >= 3) {
+          statusText = "网络连接波动，正在重试查询扫码状态…"
+        }
+        continue
+      }
+      consecutiveErrors = 0
       when (poll.status) {
         DouyuQrStatus.Waiting -> {
           statusText = "请使用手机斗鱼 App 扫码登录"
@@ -98,6 +110,7 @@ fun DouyuLoginDialog(
           statusText = "已扫码，请在斗鱼 App 中点击确认登录"
         }
         DouyuQrStatus.Confirmed -> {
+          webLoginError = null
           statusText = "登录成功！"
           onLoginSuccess()
           onDismissRequest()
@@ -116,31 +129,35 @@ fun DouyuLoginDialog(
   }
 
   LaunchedEffect(useCookieInput, useWebLogin) {
-    if (useWebLogin) return@LaunchedEffect
     dialogHasFocus = false
-    val target = if (useCookieInput) cookieInputFocusRequester else closeFocusRequester
-    repeat(12) { attempt ->
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      runCatching { target.requestFocus() }
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      if (useCookieInput) {
-        runCatching { closeFocusRequester.requestFocus() }
-      }
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      delay(if (attempt < 5) 20L else 35L)
-    }
   }
+
+  TvDialogFocusEffect(
+    key1 = useCookieInput,
+    enabled = !useWebLogin,
+    primary = if (useCookieInput) cookieInputFocusRequester else closeFocusRequester,
+    fallback = if (useCookieInput) closeFocusRequester else null,
+    hasFocus = { dialogHasFocus },
+  )
 
   if (useWebLogin) {
     var capturedHeader by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(capturedHeader) {
       val header = capturedHeader ?: return@LaunchedEffect
-      suspendRunCatching { repo.mergeDouyuCookie(header) }
-      onLoginSuccess()
-      onDismissRequest()
+      val saved = suspendRunCatching {
+        repo.mergeDouyuCookie(header)
+        repo.isDouyuLoggedIn()
+      }.getOrDefault(false)
+      if (saved) {
+        webLoginError = null
+        onLoginSuccess()
+        onDismissRequest()
+      } else {
+        capturedHeader = null
+        webLoginError = "未能保存完整登录凭据，请重试或粘贴 Cookie"
+        dialogHasFocus = false
+        useWebLogin = false
+      }
     }
     DouyuWebLoginSheet(
       onDismissRequest = onDismissRequest,
@@ -188,6 +205,7 @@ fun DouyuLoginDialog(
             modifier = Modifier
               .fillMaxWidth()
               .focusRequester(cookieInputFocusRequester)
+              .onFocusChanged { if (it.hasFocus) dialogHasFocus = true }
               .tvFocusRing(RoundedCornerShape(12.dp), focusedScale = 1.0f, matchChildFocus = true),
             shape = RoundedCornerShape(12.dp),
             minLines = 3,
@@ -218,7 +236,17 @@ fun DouyuLoginDialog(
                   return@CategoryPill
                 }
                 scope.launch {
-                  suspendRunCatching { repo.mergeDouyuCookie(raw) }
+                  val saved = suspendRunCatching {
+                    repo.mergeDouyuCookie(raw)
+                    repo.isDouyuLoggedIn()
+                  }.getOrElse { err ->
+                    cookieError = "保存 Cookie 失败：${err.message ?: "请重试"}"
+                    return@launch
+                  }
+                  if (!saved) {
+                    cookieError = "Cookie 缺少必要登录字段（需包含 acf_auth 及 acf_uid/acf_ltkid）"
+                    return@launch
+                  }
                   onLoginSuccess()
                   onDismissRequest()
                 }
@@ -227,13 +255,18 @@ fun DouyuLoginDialog(
             CategoryPill(
               label = "返回扫码",
               selected = false,
-              onClick = { useCookieInput = false },
+              onClick = {
+                dialogHasFocus = false
+                useCookieInput = false
+              },
             )
             CategoryPill(
               label = "关闭",
               selected = false,
               onClick = onDismissRequest,
-              modifier = Modifier.focusRequester(closeFocusRequester),
+              modifier = Modifier
+                .focusRequester(closeFocusRequester)
+                .onFocusChanged { if (it.hasFocus) dialogHasFocus = true },
             )
           }
         } else {
@@ -268,6 +301,14 @@ fun DouyuLoginDialog(
             color = MaterialTheme.colorScheme.primary,
             textAlign = TextAlign.Center,
           )
+          if (webLoginError != null) {
+            Text(
+              text = webLoginError!!,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.error,
+              textAlign = TextAlign.Center,
+            )
+          }
 
           Spacer(modifier = Modifier.height(2.dp))
 
@@ -279,26 +320,39 @@ fun DouyuLoginDialog(
               CategoryPill(
                 label = "刷新二维码",
                 selected = true,
-                onClick = { reloadTrigger += 1 },
+                onClick = {
+                  webLoginError = null
+                  reloadTrigger += 1
+                },
               )
             }
             CategoryPill(
               label = "粘贴Cookie",
               selected = false,
-              onClick = { useCookieInput = true },
+              onClick = {
+                webLoginError = null
+                dialogHasFocus = false
+                useCookieInput = true
+              },
             )
             if (!isTv) {
               CategoryPill(
                 label = "网页登录",
                 selected = false,
-                onClick = { useWebLogin = true },
+                onClick = {
+                  webLoginError = null
+                  dialogHasFocus = false
+                  useWebLogin = true
+                },
               )
             }
             CategoryPill(
               label = "关闭",
               selected = false,
               onClick = onDismissRequest,
-              modifier = Modifier.focusRequester(closeFocusRequester),
+              modifier = Modifier
+                .focusRequester(closeFocusRequester)
+                .onFocusChanged { if (it.hasFocus) dialogHasFocus = true },
             )
           }
         }

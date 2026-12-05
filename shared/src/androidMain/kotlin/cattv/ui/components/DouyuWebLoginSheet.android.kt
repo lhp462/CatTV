@@ -3,6 +3,7 @@ package cattv.ui.components
 import android.annotation.SuppressLint
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -27,14 +28,50 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import java.util.Locale
 
 private const val DOUYU_LOGIN_URL = "https://passport.douyu.com/member/login"
 private const val DOUYU_COOKIE_PROBE_URL_1 = "https://www.douyu.com"
 private const val DOUYU_COOKIE_PROBE_URL_2 = "https://passport.douyu.com"
 
+private val DOUYU_ALLOWED_HOSTS = setOf(
+  "douyu.com",
+  "douyucdn.cn",
+  "geetest.com",
+  "gtimg.com",
+  "qq.com",
+  "163.com",
+)
+
+private fun isAllowedDouyuWebUrl(rawUrl: String?): Boolean {
+  val uri = runCatching { android.net.Uri.parse(rawUrl ?: return false) }.getOrNull() ?: return false
+  if (!uri.scheme.equals("https", ignoreCase = true)) return false
+  val host = uri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return false
+  return DOUYU_ALLOWED_HOSTS.any { allowed -> host == allowed || host.endsWith(".$allowed") }
+}
+
+private fun parseCookieValues(cookieHeader: String?): Map<String, String> {
+  if (cookieHeader.isNullOrBlank()) return emptyMap()
+  val map = LinkedHashMap<String, String>()
+  for (part in cookieHeader.split(';')) {
+    val idx = part.indexOf('=')
+    if (idx <= 0) continue
+    val k = part.substring(0, idx).trim().lowercase(Locale.US)
+    val v = part.substring(idx + 1).trim()
+    if (k.isNotEmpty() && v.isNotEmpty() && !v.equals("deleted", ignoreCase = true)) {
+      map[k] = v
+    }
+  }
+  return map
+}
+
 private fun hasRequiredDouyuCookies(cookieHeader: String?): Boolean {
-  val raw = cookieHeader?.lowercase().orEmpty()
-  return raw.contains("acf_auth=") || (raw.contains("acf_uid=") && raw.contains("acf_ltkid="))
+  val map = parseCookieValues(cookieHeader)
+  val hasAuth = !map["acf_auth"].isNullOrBlank()
+  val uid = map["acf_uid"]
+  val hasUid = !uid.isNullOrBlank() && uid != "0"
+  val hasLtkId = !map["acf_ltkid"].isNullOrBlank()
+  return hasAuth && (hasUid || hasLtkId)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -82,7 +119,21 @@ actual fun DouyuWebLoginSheet(
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            @Suppress("DEPRECATION")
+            settings.allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            settings.allowUniversalAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            settings.saveFormData = false
             webViewClient = object : WebViewClient() {
+              override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString()
+                return !isAllowedDouyuWebUrl(url)
+              }
+
               override fun onPageFinished(view: WebView?, url: String?) {
                 probeAndMaybeFinish()
               }
@@ -92,15 +143,16 @@ actual fun DouyuWebLoginSheet(
           }
         },
         onRelease = { view ->
-          runCatching {
-            (view.parent as? ViewGroup)?.removeView(view)
-            view.webViewClient = WebViewClient()
-            view.stopLoading()
-            view.loadUrl("about:blank")
-            view.clearHistory()
-            view.clearCache(true)
-            view.removeAllViews()
-            view.destroy()
+          try {
+            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+            runCatching { view.webViewClient = WebViewClient() }
+            runCatching { view.stopLoading() }
+            runCatching { view.loadUrl("about:blank") }
+            runCatching { view.clearHistory() }
+            runCatching { view.clearCache(true) }
+            runCatching { view.removeAllViews() }
+          } finally {
+            runCatching { view.destroy() }
           }
         },
         modifier = Modifier

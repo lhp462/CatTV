@@ -1,37 +1,19 @@
 package cattv.ui.screens
 
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import cattv.model.Platform
-import cattv.model.Streamer
 import cattv.repo.PagedResult
 import cattv.state.AppState
-import cattv.state.PlatformCatalogSnapshot
 import cattv.state.SubscribedPartition
 import cattv.ui.components.CatalogPillOption
-import cattv.ui.components.LazyGridLoadMoreEffect
 import cattv.ui.components.PlatformCatalogView
-import cattv.util.suspendRunCatching
-import kotlin.random.Random
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
-
-private fun generateMsToken(length: Int = 107): String {
-  val charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-  return buildString(length) {
-    repeat(length) { append(charset[Random.nextInt(charset.length)]) }
-  }
-}
 
 @Composable
 fun SimpleModePlatformScreen(
@@ -47,210 +29,99 @@ fun SimpleModePlatformScreen(
 ) {
   val platform = partitions.firstOrNull()?.platform ?: appState.selectedPlatform
   val cacheKey = "simple:${platform.name}"
-  val initialSnap = remember(cacheKey) { appState.getCatalogSnapshot(cacheKey) }
   val pageSize = if (platform == Platform.Douyin) 15 else 20
 
-  val initialPartitionId = initialSnap?.primaryKey
-    ?: appState.currentPartition?.takeIf { it.platform == platform }?.id
-  var selectedPartition by remember(partitions) {
-    val initial = partitions.firstOrNull { it.id == initialPartitionId } ?: partitions.first()
-    mutableStateOf(initial)
+  // Keep selectedPartitionId stable across subscription list updates unless the active partition was removed.
+  var selectedPartitionId by remember(cacheKey) {
+    val snap = appState.getCatalogSnapshot(cacheKey)
+    val initialId = snap?.primaryKey
+      ?: appState.currentPartition?.takeIf { it.platform == platform }?.id
+      ?: partitions.first().id
+    mutableStateOf(initialId)
   }
-
-  val snapMatchesInitial = initialSnap != null && initialSnap.primaryKey == selectedPartition.id
-  var rooms by remember(cacheKey) {
-    mutableStateOf(if (snapMatchesInitial) initialSnap!!.rooms else emptyList())
+  val selectedPartition = remember(partitions, selectedPartitionId) {
+    partitions.firstOrNull { it.id == selectedPartitionId } ?: partitions.first()
   }
-  var loading by remember(cacheKey) { mutableStateOf(!snapMatchesInitial) }
-  var loadingMore by remember(cacheKey) { mutableStateOf(false) }
-  var hasMore by remember(cacheKey) { mutableStateOf(if (snapMatchesInitial) initialSnap!!.hasMore else true) }
-  var page by remember(cacheKey) { mutableIntStateOf(if (snapMatchesInitial) initialSnap!!.page else 0) }
-  var offset by remember(cacheKey) { mutableIntStateOf(if (snapMatchesInitial) initialSnap!!.offset else 0) }
-  var msToken by remember(cacheKey) { mutableStateOf(generateMsToken()) }
-  var refreshing by remember(cacheKey) { mutableStateOf(false) }
-  var skipInitialFetch by remember(cacheKey) { mutableStateOf(snapMatchesInitial) }
-
-  var loadJob by remember(cacheKey) { mutableStateOf<Job?>(null) }
-  var requestGen by remember(cacheKey) { mutableIntStateOf(0) }
-
-  val gridState = rememberLazyGridState(
-    initialFirstVisibleItemIndex = if (snapMatchesInitial) initialSnap!!.firstVisibleIndex else 0,
-    initialFirstVisibleItemScrollOffset = if (snapMatchesInitial) initialSnap!!.firstVisibleOffset else 0,
-  )
-  val scope = rememberCoroutineScope()
-
-  DisposableEffect(cacheKey) {
-    onDispose {
-      loadJob?.cancel()
-      loadJob = null
-      appState.updateCatalogScrollPosition(
-        cacheKey = cacheKey,
-        firstVisibleIndex = gridState.firstVisibleItemIndex,
-        firstVisibleOffset = gridState.firstVisibleItemScrollOffset,
-      )
+  LaunchedEffect(selectedPartition.id) {
+    if (selectedPartitionId != selectedPartition.id) {
+      selectedPartitionId = selectedPartition.id
     }
   }
 
-  fun triggerLoadPage(
-    reset: Boolean,
-    scrollTopOnComplete: Boolean = false,
-    isRefresh: Boolean = false,
-  ): Job? {
+  val feed = rememberCatalogFeedController(
+    appState = appState,
+    cacheKey = cacheKey,
+    initialPage = 0,
+    useOffsetCursor = platform == Platform.Douyin,
+    snapshotMatches = { it.primaryKey == selectedPartition.id },
+  )
+
+  fun triggerLoadPage(reset: Boolean, scrollTopOnComplete: Boolean = false, isRefresh: Boolean = false): Job? {
     val partitionSnapshot = selectedPartition
     val key = partitionSnapshot.id
     if (key.isBlank()) {
-      if (reset) {
-        loading = false
-        if (isRefresh) refreshing = false
-        appState.platformSwitchLoading = false
-      }
+      if (reset) feed.finishWithoutCategory()
       return null
     }
-
-    if (!reset && (loading || loadingMore || !hasMore || loadJob?.isActive == true)) {
-      return null
-    }
-
-    val myGen = if (reset) {
-      loadJob?.cancel()
-      requestGen += 1
-      rooms = emptyList()
-      hasMore = true
-      page = 0
-      offset = 0
-      msToken = generateMsToken()
-      loading = true
-      loadingMore = false
-      if (isRefresh) refreshing = true
-      requestGen
-    } else {
-      loadingMore = true
-      requestGen
-    }
-
-    val fetchPage = page
-    val fetchOffset = offset
-    val fetchToken = msToken
-    val job = scope.launch {
-      try {
-        val resp: PagedResult<Streamer> = suspendRunCatching {
-          when (platform) {
-            Platform.Douyu -> {
-              val parts = key.split(':')
-              val isCate3 = parts.getOrNull(1) == "c3"
-              val id = parts.getOrNull(2).orEmpty()
-              if (isCate3) {
-                appState.repo.fetchDouyuLiveListByCate3(
-                  cate3Id = id,
-                  page = (fetchPage + 1).coerceAtLeast(1),
-                  limit = pageSize,
-                )
-              } else {
-                appState.repo.fetchDouyuLiveListByCate2(
-                  cate2Id = id,
-                  offset = fetchPage * pageSize,
-                  limit = pageSize,
-                )
-              }
-            }
-            Platform.Huya -> {
-              val gid = key.substringAfter("huya:", missingDelimiterValue = "")
-              appState.repo.fetchHuyaLiveList(
-                gid = gid,
-                page = (fetchPage + 1).coerceAtLeast(1),
-                limit = pageSize,
-              )
-            }
-            Platform.Douyin -> {
-              val parts = key.split(':')
-              val partitionType = parts.getOrNull(1).orEmpty()
-              val partition = parts.getOrNull(2).orEmpty()
-              appState.repo.fetchDouyinPartitionLiveList(
-                partition = partition,
-                partitionType = partitionType,
-                offset = fetchOffset,
-                limit = pageSize,
-                msToken = fetchToken,
-              )
-            }
-            Platform.Bilibili -> {
-              val parts = key.split(':')
-              val parentAreaId = parts.getOrNull(1)?.toIntOrNull() ?: 0
-              val areaId = parts.getOrNull(2)?.toIntOrNull() ?: 0
-              appState.repo.fetchBilibiliLiveList(
-                parentAreaId = parentAreaId,
-                areaId = areaId,
-                page = (fetchPage + 1).coerceAtLeast(1),
-                pageSize = pageSize,
-              )
-            }
-            else -> PagedResult(emptyList())
+    return feed.loadPage(
+      reset = reset,
+      primaryKey = partitionSnapshot.id,
+      secondaryKey = null,
+      scrollTopOnComplete = scrollTopOnComplete,
+      isRefresh = isRefresh,
+    ) { fetchPage, fetchOffset, fetchToken ->
+      when (platform) {
+        Platform.Douyu -> {
+          val parts = key.split(':')
+          val id = parts.getOrNull(2).orEmpty()
+          if (parts.getOrNull(1) == "c3") {
+            appState.repo.fetchDouyuLiveListByCate3(cate3Id = id, page = (fetchPage + 1).coerceAtLeast(1), limit = pageSize)
+          } else {
+            appState.repo.fetchDouyuLiveListByCate2(cate2Id = id, offset = fetchPage * pageSize, limit = pageSize)
           }
-        }.getOrElse { PagedResult(emptyList(), total = null) }
-
-        ensureActive()
-        if (myGen != requestGen) return@launch
-
-        val incoming = resp.items
-        val old = if (reset) emptyList() else rooms
-        val (merged, addedCount) = if (reset) {
-          val unique = incoming.distinctBy { it.roomId }
-          unique to unique.size
-        } else {
-          val existing = old.asSequence().map { it.roomId }.toHashSet()
-          val added = incoming.filter { existing.add(it.roomId) }
-          (old + added) to added.size
         }
-        rooms = merged
-        hasMore = incoming.isNotEmpty() && addedCount > 0
-
-        if (platform == Platform.Douyin) {
-          offset = fetchOffset + incoming.size
+        Platform.Huya -> {
+          val gid = key.substringAfter("huya:", missingDelimiterValue = "")
+          appState.repo.fetchHuyaLiveList(gid = gid, page = (fetchPage + 1).coerceAtLeast(1), limit = pageSize)
         }
-        page = fetchPage + 1
-        appState.saveCatalogSnapshot(
-          cacheKey = cacheKey,
-          snapshot = PlatformCatalogSnapshot(
-            primaryKey = partitionSnapshot.id,
-            secondaryKey = null,
-            rooms = merged,
-            page = page,
-            offset = offset,
-            hasMore = hasMore,
-            firstVisibleIndex = if (reset) 0 else gridState.firstVisibleItemIndex,
-            firstVisibleOffset = if (reset) 0 else gridState.firstVisibleItemScrollOffset,
-          ),
-        )
-        if (scrollTopOnComplete) {
-          gridState.scrollToItem(0)
+        Platform.Douyin -> {
+          val parts = key.split(':')
+          appState.repo.fetchDouyinPartitionLiveList(
+            partition = parts.getOrNull(2).orEmpty(),
+            partitionType = parts.getOrNull(1).orEmpty(),
+            offset = fetchOffset,
+            limit = pageSize,
+            msToken = fetchToken,
+          )
         }
-      } finally {
-        if (myGen == requestGen) {
-          if (reset) loading = false else loadingMore = false
-          if (isRefresh) refreshing = false
-          if (reset) appState.platformSwitchLoading = false
+        Platform.Bilibili -> {
+          val parts = key.split(':')
+          appState.repo.fetchBilibiliLiveList(
+            parentAreaId = parts.getOrNull(1)?.toIntOrNull() ?: 0,
+            areaId = parts.getOrNull(2)?.toIntOrNull() ?: 0,
+            page = (fetchPage + 1).coerceAtLeast(1),
+            pageSize = pageSize,
+          )
         }
+        else -> PagedResult(emptyList())
       }
     }
-    loadJob = job
-    return job
   }
 
   LaunchedEffect(selectedPartition.id) {
     appState.currentPartition = selectedPartition
-    if (skipInitialFetch) {
-      skipInitialFetch = false
-      loading = false
+    if (feed.skipInitialFetch) {
+      feed.skipInitialFetch = false
+      feed.loading = false
       appState.platformSwitchLoading = false
       return@LaunchedEffect
     }
     triggerLoadPage(reset = true, scrollTopOnComplete = true)?.join()
   }
 
-  LazyGridLoadMoreEffect(
-    gridState = gridState,
-    enabled = !loading && !loadingMore && hasMore && !appState.platformSwitchLoading,
-    itemCount = rooms.size,
+  CatalogLoadMoreBinder(
+    controller = feed,
+    enabledExtra = !appState.platformSwitchLoading,
   ) {
     triggerLoadPage(reset = false)?.join()
   }
@@ -267,27 +138,25 @@ fun SimpleModePlatformScreen(
     onSelectPrimary = { key ->
       val p = partitions.firstOrNull { it.id == key } ?: return@PlatformCatalogView
       if (selectedPartition.id == p.id) return@PlatformCatalogView
-      loadJob?.cancel()
-      requestGen += 1
-      skipInitialFetch = false
-      selectedPartition = p
+      feed.cancelPendingLoad()
+      selectedPartitionId = p.id
       appState.currentPartition = p
     },
     secondaryCategories = emptyList(),
     selectedSecondaryKey = null,
     onSelectSecondary = {},
     currentPartition = selectedPartition,
-    rooms = rooms,
-    loading = loading,
-    loadingMore = loadingMore,
-    hasMore = hasMore,
-    refreshing = refreshing,
+    rooms = feed.rooms,
+    loading = feed.loading,
+    loadingMore = feed.loadingMore,
+    hasMore = feed.hasMore,
+    refreshing = feed.refreshing,
     onRefresh = {
-      if (refreshing || loading) return@PlatformCatalogView
-      skipInitialFetch = false
+      if (feed.refreshing || feed.loading) return@PlatformCatalogView
+      feed.skipInitialFetch = false
       triggerLoadPage(reset = true, scrollTopOnComplete = true, isRefresh = true)
     },
-    gridState = gridState,
+    gridState = feed.gridState,
     showAuthAction = platform == Platform.Bilibili || platform == Platform.Douyu,
     authLoggedIn = when (platform) {
       Platform.Bilibili -> bilibiliLoggedIn

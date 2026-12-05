@@ -25,10 +25,10 @@ enum class VideoRenderMode(
   val label: String,
   val shortDesc: String,
 ) {
-  Auto("智能适配", "自动匹配芯片：MStar/MTK 电视防过曝，盒端硬件直出，故障自动回退软解"),
-  ColorSafe("色彩防过曝", "GPU 标准 sRGB 合成，解决 TCL/雷鸟/海信/小米等过曝发白"),
-  SurfaceDirect("硬件直出", "SurfaceView 零拷贝直通，低配盒子 60fps 最省资源"),
-  SoftwareSafe("兼容软解", "系统软解 + H.264 兼容流，解决绿屏、花屏或硬解黑屏"),
+  Auto("智能适配", "按设备形态与解码器能力自动选择：电视防过曝，盒端/移动端零拷贝直出，异常自动回退软解"),
+  ColorSafe("色彩防过曝", "GPU 标准 sRGB 合成，抑制部分智能电视直通图层过曝发白"),
+  SurfaceDirect("硬件直出", "SurfaceView 零拷贝直通，兼顾 60fps 流畅度、低功耗与原生 HDR"),
+  SoftwareSafe("兼容软解", "系统软解 + H.264 兼容流，解决异常硬件解码器绿屏、花屏或黑屏"),
 }
 
 @Immutable

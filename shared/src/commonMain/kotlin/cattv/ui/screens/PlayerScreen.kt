@@ -56,13 +56,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -95,6 +96,7 @@ import cattv.repo.DouyuPlayInfo
 import cattv.state.AppState
 import cattv.ui.components.CategoryPill
 import cattv.ui.components.NetworkImage
+import cattv.ui.components.requestFocusWithRetry
 import cattv.ui.components.tvFocusRing
 import cattv.ui.player.CanvasDanmakuOverlay
 import cattv.ui.player.IndexedDanmakuMessage
@@ -113,14 +115,41 @@ import cattv.util.normalizeHttpUrl
 import cattv.util.suspendRunCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val MAX_AUTO_HEAL_ATTEMPTS = 4
 // Douyu CDN enforces a ~300s (5-min) connection/token lease on H5 FLV streams; pre-warm & splice at 215s (85s early).
 private const val DOUYU_PROACTIVE_RENEW_MS = 215_000L
+
+private val DOUYIN_QUALITY_OPTIONS = listOf(
+  "自动" to null,
+  "原画" to "ORIGIN",
+  "超清" to "FULL_HD1",
+  "高清" to "HD1",
+  "标清" to "SD1",
+)
+
+private val BILIBILI_QUALITY_OPTIONS = listOf(
+  "自动最高" to null,
+  "杜比" to 30000,
+  "4K" to 20000,
+  "2K" to 15000,
+  "原画" to 10000,
+  "蓝光" to 400,
+  "超清" to 250,
+  "高清" to 150,
+  "流畅" to 80,
+)
+
+private val MOBILE_DANMAKU_FONT_OPTIONS = listOf("小" to 0.90f, "中" to 1.00f, "大" to 1.15f)
+private val MOBILE_DANMAKU_OPACITY_OPTIONS = listOf("100%" to 1.00f, "85%" to 0.85f, "70%" to 0.70f, "50%" to 0.50f)
+private val MOBILE_DANMAKU_AREA_OPTIONS = listOf("上1/4" to 0.25f, "上1/2" to 0.5f, "上3/4" to 0.75f, "全屏" to 1.0f)
+private val LANDSCAPE_DANMAKU_FONT_OPTIONS = listOf("小" to 1.0f, "中" to 1.15f, "大" to 1.30f, "特大" to 1.45f)
 
 private class RelayLineCursor {
   @kotlin.concurrent.Volatile var rotationOffset: Int = 0
@@ -172,7 +201,8 @@ fun PlayerScreen(
 
   var videoAspectRatio by remember(roomSessionKey) { mutableStateOf<Float?>(null) }
   var videoReady by remember(roomSessionKey) { mutableStateOf(false) }
-  var playbackStats by remember(roomSessionKey) { mutableStateOf(StreamPlaybackStats()) }
+  // Held as a State object (never read at top-level PlayerScreen) so 2s telemetry ticks NEVER recompose the player.
+  val playbackStatsState = remember(roomSessionKey) { mutableStateOf(StreamPlaybackStats()) }
 
   var fullscreen by remember(roomSessionKey, isTv) { mutableStateOf(isTv) }
   var fullscreenEntry by remember(roomSessionKey) { mutableStateOf(FullscreenEntry.None) }
@@ -184,7 +214,8 @@ fun PlayerScreen(
   var tvOsdRestoreSection by remember { mutableStateOf(TvOsdSection.None) }
   var tvOsdRestoreSignal by remember { mutableIntStateOf(0) }
   var tvOsdFocusSignal by remember { mutableIntStateOf(0) }
-  var tvOsdInteractionTick by remember { mutableIntStateOf(0) }
+  // Conflated channel resets the 8s OSD auto-hide timer with ZERO Compose recompositions per D-pad keypress.
+  val tvOsdPingChannel = remember { Channel<Unit>(Channel.CONFLATED) }
   var tvStatusCardHasFocus by remember { mutableStateOf(false) }
 
   val scope = rememberCoroutineScope()
@@ -214,9 +245,12 @@ fun PlayerScreen(
     tvBannerOnlyVisible = false
   }
 
-  LaunchedEffect(tvOsdMode, tvOsdInteractionTick, loginDialogOpen) {
+  LaunchedEffect(tvOsdMode, loginDialogOpen) {
     if (tvOsdMode == TvOsdMode.Hidden || loginDialogOpen) return@LaunchedEffect
-    delay(8_000L)
+    while (true) {
+      val pinged = withTimeoutOrNull(8_000L) { tvOsdPingChannel.receive() }
+      if (pinged == null) break
+    }
     tvOsdMode = TvOsdMode.Hidden
     tvOsdExpandedSection = TvOsdSection.None
     delay(40)
@@ -364,7 +398,7 @@ fun PlayerScreen(
     val s = streamer ?: return@LaunchedEffect
     videoAspectRatio = null
     videoReady = false
-    playbackStats = StreamPlaybackStats()
+    playbackStatsState.value = StreamPlaybackStats()
     streamerWentOffline = !s.isLive
     if (!s.isLive) {
       loading = false
@@ -566,449 +600,429 @@ fun PlayerScreen(
     triggerStreamAutoHeal(reason = "player_error", fallbackErrorMessage = errMsg)
   }
 
-  BoxWithConstraints(
-    modifier = Modifier
-      .fillMaxSize()
-      .then(modifier),
-  ) {
-    val isPortraitLayout = maxHeight >= maxWidth
-    val isLandscapeLayout = !isPortraitLayout
-
-    val effectiveAspect = videoAspectRatio?.takeIf { it > 0f }
-    val isVideoAspectKnown = effectiveAspect != null
-    val layoutAspect = effectiveAspect ?: (16f / 9f)
-    val isVerticalVideo = isVideoAspectKnown && (effectiveAspect!! < 1f)
-    val isHorizontalVideo = isVideoAspectKnown && !isVerticalVideo
-    val verticalFullBleed = !isTv && !fullscreen && isVerticalVideo
-
-    val collectMobileChatHistory = !isTv && !fullscreen && !verticalFullBleed
-    val collectMobileChatHistoryLatest by rememberUpdatedState(collectMobileChatHistory)
-
-    LaunchedEffect(roomSessionKey, danmakuEnabled, url != null) {
-      val s = streamer ?: return@LaunchedEffect
-      if (!danmakuEnabled || url == null) {
-        danmakuEngine.clear()
-        return@LaunchedEffect
+  fun handleHardwareVideoDecoderFailed() {
+    if (!hardwareHevcFailed && defaultPreferHevc() && streamer?.platform != Platform.Douyin) {
+      hardwareHevcFailed = true
+      hevcFallbackActive = true
+      if (!loading && !streamerWentOffline && autoHealJob?.isActive != true) {
+        // Re-resolve to an H.264/AVC stream and bump codecResetGeneration so hardware AVC takes over cleanly.
+        triggerStreamAutoHeal(reason = "video_decoder_frozen")
       }
-      val flow = when (s.platform) {
-        Platform.Douyu -> appState.repo.observeDouyuDanmaku(s.roomId)
-        Platform.Huya -> appState.repo.observeHuyaDanmaku(s.roomId)
-        Platform.Douyin -> appState.repo.observeDouyinDanmaku(s.roomId)
-        Platform.Bilibili -> appState.repo.observeBilibiliDanmaku(s.roomId)
-        else -> null
-      } ?: return@LaunchedEffect
+    } else {
+      // 2nd failure (AVC also failed) or stream was already AVC/Douyin: latch software decode directly
+      // so StreamPlayer receives forceSoftwareDecode = true permanently without redundant reconnect loops.
+      hardwareHevcFailed = true
+      hevcFallbackActive = true
+      softwareFallbackActive = true
+    }
+  }
 
-      danmakuEngine.collectFrom(
-        flow = flow,
-        keywordMatcherProvider = { blockKeywordMatcher },
-        collectChatHistoryProvider = { collectMobileChatHistoryLatest },
-        enableChatHistoryFlusher = !isTv,
+  LaunchedEffect(roomSessionKey, danmakuEnabled, url != null) {
+    val s = streamer ?: return@LaunchedEffect
+    if (!danmakuEnabled || url == null) {
+      danmakuEngine.clear()
+      return@LaunchedEffect
+    }
+    val flow = when (s.platform) {
+      Platform.Douyu -> appState.repo.observeDouyuDanmaku(s.roomId)
+      Platform.Huya -> appState.repo.observeHuyaDanmaku(s.roomId)
+      Platform.Douyin -> appState.repo.observeDouyinDanmaku(s.roomId)
+      Platform.Bilibili -> appState.repo.observeBilibiliDanmaku(s.roomId)
+      else -> null
+    } ?: return@LaunchedEffect
+
+    danmakuEngine.collectFrom(
+      flow = flow,
+      enableChatHistoryFlusher = !isTv,
+    )
+  }
+
+  if (isTv) {
+    SideEffect {
+      danmakuEngine.updateRuntimeConfig(
+        keywordMatcher = blockKeywordMatcher,
+        collectChatHistory = false,
       )
     }
 
-    if (isTv) {
-      FullscreenEffect(
-        enabled = true,
-        lockLandscape = false,
-        exitToPortrait = false,
-      )
+    FullscreenEffect(
+      enabled = true,
+      lockLandscape = false,
+      exitToPortrait = false,
+    )
 
-      PlatformBackHandler(enabled = true) {
-        when {
-          tvOsdMode == TvOsdMode.ControlsDock && tvOsdExpandedSection != TvOsdSection.None -> {
-            tvOsdRestoreSection = tvOsdExpandedSection
-            tvOsdExpandedSection = TvOsdSection.None
-            tvOsdRestoreSignal += 1
-            tvOsdInteractionTick += 1
-          }
-          tvOsdMode != TvOsdMode.Hidden -> {
-            tvOsdMode = TvOsdMode.Hidden
-            tvOsdExpandedSection = TvOsdSection.None
-            scope.launch {
-              withFrameNanos { }
-              delay(35)
-              runCatching { videoFocusRequester.requestFocus() }
-            }
-          }
-          else -> {
-            appState.playerFullscreen = false
-            appState.back()
-          }
+    fun closeSubSectionWithRestore(section: TvOsdSection) {
+      tvOsdRestoreSection = section
+      tvOsdExpandedSection = TvOsdSection.None
+      tvOsdRestoreSignal += 1
+      tvOsdPingChannel.trySend(Unit)
+    }
+
+    PlatformBackHandler(enabled = true) {
+      when {
+        tvOsdMode == TvOsdMode.ControlsDock && tvOsdExpandedSection != TvOsdSection.None -> {
+          closeSubSectionWithRestore(tvOsdExpandedSection)
         }
-      }
-
-      LaunchedEffect(roomSessionKey, tvOsdMode, error, streamerWentOffline) {
-        if ((error != null || streamerWentOffline) && tvOsdMode == TvOsdMode.Hidden) {
-          tvStatusCardHasFocus = false
-          repeat(12) { attempt ->
+        tvOsdMode != TvOsdMode.Hidden -> {
+          tvOsdMode = TvOsdMode.Hidden
+          tvOsdExpandedSection = TvOsdSection.None
+          scope.launch {
             withFrameNanos { }
-            if (tvStatusCardHasFocus) return@LaunchedEffect
-            runCatching { errorRetryFocusRequester.requestFocus() }
-            withFrameNanos { }
-            if (tvStatusCardHasFocus) return@LaunchedEffect
-            delay(if (attempt < 5) 20L else 35L)
+            delay(35)
+            runCatching { videoFocusRequester.requestFocus() }
           }
-        } else if (tvOsdMode == TvOsdMode.Hidden) {
-          withFrameNanos { }
-          delay(35)
-          runCatching { videoFocusRequester.requestFocus() }
+        }
+        else -> {
+          appState.playerFullscreen = false
+          appState.back()
         }
       }
+    }
 
-      // Adjacent-channel metadata pre-warming (zero video data): caches Douyu/Huya session & room sign
-      // for next/previous channels after 3.5s healthy playback OR when opening the Channel Drawer, cutting zapping latency by ~400ms!
-      LaunchedEffect(roomSessionKey, tvOsdMode == TvOsdMode.ChannelDrawer, videoReady) {
-        val list = appState.playerPlaylist
-        val cur = streamer ?: return@LaunchedEffect
-        if (list.size <= 1) return@LaunchedEffect
-        if (tvOsdMode != TvOsdMode.ChannelDrawer) {
-          if (!videoReady) return@LaunchedEffect
-          delay(3_500L)
+    LaunchedEffect(roomSessionKey, tvOsdMode, error, streamerWentOffline) {
+      if ((error != null || streamerWentOffline) && tvOsdMode == TvOsdMode.Hidden) {
+        tvStatusCardHasFocus = false
+        requestFocusWithRetry(
+          primary = errorRetryFocusRequester,
+          hasFocus = { tvStatusCardHasFocus },
+          maxAttempts = 12,
+        )
+      } else if (tvOsdMode == TvOsdMode.Hidden) {
+        withFrameNanos { }
+        delay(35)
+        runCatching { videoFocusRequester.requestFocus() }
+      }
+    }
+
+    // Adjacent-channel metadata pre-warming (zero video data): caches Douyu/Huya session & room sign
+    // for next/previous channels after 3.5s healthy playback OR when opening the Channel Drawer.
+    LaunchedEffect(roomSessionKey, tvOsdMode == TvOsdMode.ChannelDrawer, videoReady) {
+      val list = appState.playerPlaylist
+      val cur = streamer ?: return@LaunchedEffect
+      if (list.size <= 1) return@LaunchedEffect
+      if (tvOsdMode != TvOsdMode.ChannelDrawer) {
+        if (!videoReady) return@LaunchedEffect
+        delay(3_500L)
+      }
+      val curIdx = list.indexOfFirst { it.platform == cur.platform && it.roomId == cur.roomId }
+      if (curIdx < 0) return@LaunchedEffect
+      val neighbors = buildList {
+        val next = list[(curIdx + 1) % list.size]
+        if (next.roomId != cur.roomId || next.platform != cur.platform) add(next)
+        if (list.size >= 3) {
+          val prev = list[(curIdx - 1 + list.size) % list.size]
+          if (prev.roomId != cur.roomId || prev.platform != cur.platform) add(prev)
         }
-        val curIdx = list.indexOfFirst { it.platform == cur.platform && it.roomId == cur.roomId }
-        if (curIdx < 0) return@LaunchedEffect
-        val neighbors = buildList {
-          val next = list[(curIdx + 1) % list.size]
-          if (next.roomId != cur.roomId || next.platform != cur.platform) add(next)
-          if (list.size >= 3) {
-            val prev = list[(curIdx - 1 + list.size) % list.size]
-            if (prev.roomId != cur.roomId || prev.platform != cur.platform) add(prev)
-          }
-        }
-        withContext(Dispatchers.IO) {
-          for (neighbor in neighbors) {
-            if (!neighbor.isLive) continue
-            when (neighbor.platform) {
-              Platform.Douyu -> suspendRunCatching { appState.repo.fetchDouyuPlayInfo(neighbor.roomId) }
-              Platform.Huya -> suspendRunCatching { appState.repo.fetchHuyaPlayInfo(neighbor.roomId) }
-              else -> Unit
-            }
+      }
+      withContext(Dispatchers.IO) {
+        for (neighbor in neighbors) {
+          if (!neighbor.isLive) continue
+          when (neighbor.platform) {
+            Platform.Douyu -> suspendRunCatching { appState.repo.fetchDouyuPlayInfo(neighbor.roomId) }
+            Platform.Huya -> suspendRunCatching { appState.repo.fetchHuyaPlayInfo(neighbor.roomId) }
+            else -> Unit
           }
         }
       }
+    }
 
-      val qualityOptions = remember(
-        streamer?.platform,
-        playInfo,
-        selectedDouyuRate,
-        selectedHuyaRate,
-        selectedDouyinQuality,
-        selectedBilibiliQn,
-      ) {
-        when (streamer?.platform) {
-          Platform.Douyu -> {
-            val base = listOf("自动" to null) + playInfo?.variants.orEmpty().map { it.name to it.rate.toString() }
-            base.map { (label, v) ->
-              TvQualityOption(
-                label = label,
-                selected = v == selectedDouyuRate,
-                onSelect = {
-                  selectedDouyuRate = v
-                  manualReloadUrl()
-                },
-              )
-            }
-          }
-          Platform.Huya -> {
-            val base = listOf("原画自动" to null) + playInfo?.variants.orEmpty().map { it.name to it.rate.toString() }
-            base.map { (label, v) ->
-              TvQualityOption(
-                label = label,
-                selected = v == selectedHuyaRate,
-                onSelect = {
-                  selectedHuyaRate = v
-                  manualReloadUrl()
-                },
-              )
-            }
-          }
-          Platform.Douyin -> {
-            val base = listOf(
-              "自动" to null,
-              "原画" to "ORIGIN",
-              "超清" to "FULL_HD1",
-              "高清" to "HD1",
-              "标清" to "SD1",
+    val qualityOptions = remember(
+      streamer?.platform,
+      playInfo,
+      selectedDouyuRate,
+      selectedHuyaRate,
+      selectedDouyinQuality,
+      selectedBilibiliQn,
+    ) {
+      when (streamer?.platform) {
+        Platform.Douyu -> {
+          val base = listOf("自动" to null) + playInfo?.variants.orEmpty().map { it.name to it.rate.toString() }
+          base.map { (label, v) ->
+            TvQualityOption(
+              label = label,
+              selected = v == selectedDouyuRate,
+              onSelect = {
+                selectedDouyuRate = v
+                manualReloadUrl()
+              },
             )
-            base.map { (label, v) ->
-              TvQualityOption(
-                label = label,
-                selected = v == selectedDouyinQuality,
-                onSelect = {
-                  selectedDouyinQuality = v
-                  manualReloadUrl()
-                },
-              )
-            }
           }
-          Platform.Bilibili -> {
-            val base = listOf(
-              "自动最高" to null,
-              "杜比" to 30000,
-              "4K" to 20000,
-              "2K" to 15000,
-              "原画" to 10000,
-              "蓝光" to 400,
-              "超清" to 250,
-              "高清" to 150,
-              "流畅" to 80,
+        }
+        Platform.Huya -> {
+          val base = listOf("原画自动" to null) + playInfo?.variants.orEmpty().map { it.name to it.rate.toString() }
+          base.map { (label, v) ->
+            TvQualityOption(
+              label = label,
+              selected = v == selectedHuyaRate,
+              onSelect = {
+                selectedHuyaRate = v
+                manualReloadUrl()
+              },
             )
-            base.map { (label, v) ->
-              TvQualityOption(
-                label = label,
-                selected = v == selectedBilibiliQn,
-                onSelect = {
-                  selectedBilibiliQn = v
-                  manualReloadUrl()
-                },
-              )
-            }
           }
-          else -> emptyList()
         }
+        Platform.Douyin -> DOUYIN_QUALITY_OPTIONS.map { (label, v) ->
+          TvQualityOption(
+            label = label,
+            selected = v == selectedDouyinQuality,
+            onSelect = {
+              selectedDouyinQuality = v
+              manualReloadUrl()
+            },
+          )
+        }
+        Platform.Bilibili -> BILIBILI_QUALITY_OPTIONS.map { (label, v) ->
+          TvQualityOption(
+            label = label,
+            selected = v == selectedBilibiliQn,
+            onSelect = {
+              selectedBilibiliQn = v
+              manualReloadUrl()
+            },
+          )
+        }
+        else -> emptyList()
       }
+    }
 
-      val lineOptions = remember(streamer?.platform, playInfo, selectedDouyuCdn, selectedHuyaCdn) {
-        when (streamer?.platform) {
-          Platform.Douyu -> {
-            val cdns = playInfo?.cdns.orEmpty()
-            if (cdns.isEmpty()) emptyList()
-            else (listOf("自动" to null) + cdns.map { it.uppercase() to it }).map { (label, v) ->
-              TvQualityOption(
-                label = label,
-                selected = v == selectedDouyuCdn,
-                onSelect = {
-                  selectedDouyuCdn = v
-                  relayLineCursor.rotationOffset = 0
-                  manualReloadUrl()
-                },
-              )
-            }
+    val lineOptions = remember(streamer?.platform, playInfo, selectedDouyuCdn, selectedHuyaCdn) {
+      when (streamer?.platform) {
+        Platform.Douyu -> {
+          val cdns = playInfo?.cdns.orEmpty()
+          if (cdns.isEmpty()) emptyList()
+          else (listOf("自动" to null) + cdns.map { it.uppercase() to it }).map { (label, v) ->
+            TvQualityOption(
+              label = label,
+              selected = v == selectedDouyuCdn,
+              onSelect = {
+                selectedDouyuCdn = v
+                relayLineCursor.rotationOffset = 0
+                manualReloadUrl()
+              },
+            )
           }
-          Platform.Huya -> {
-            val cdns = playInfo?.cdns.orEmpty()
-            if (cdns.isEmpty()) emptyList()
-            else (listOf("自动" to null) + cdns.map { it.uppercase() to it }).map { (label, v) ->
-              TvQualityOption(
-                label = label,
-                selected = v == selectedHuyaCdn,
-                onSelect = {
-                  selectedHuyaCdn = v
-                  relayLineCursor.rotationOffset = 0
-                  manualReloadUrl()
-                },
-              )
-            }
+        }
+        Platform.Huya -> {
+          val cdns = playInfo?.cdns.orEmpty()
+          if (cdns.isEmpty()) emptyList()
+          else (listOf("自动" to null) + cdns.map { it.uppercase() to it }).map { (label, v) ->
+            TvQualityOption(
+              label = label,
+              selected = v == selectedHuyaCdn,
+              onSelect = {
+                selectedHuyaCdn = v
+                relayLineCursor.rotationOffset = 0
+                manualReloadUrl()
+              },
+            )
           }
-          else -> emptyList()
         }
+        else -> emptyList()
       }
+    }
 
-      val currentQualityLabel = qualityOptions.firstOrNull { it.selected }?.label ?: "自动"
-      val currentLineLabel = lineOptions.firstOrNull { it.selected }?.label ?: "自动"
+    val currentQualityLabel = qualityOptions.firstOrNull { it.selected }?.label ?: "自动"
+    val currentLineLabel = lineOptions.firstOrNull { it.selected }?.label ?: "自动"
 
-      fun openTvChannelDrawer() {
-        tvOsdExpandedSection = TvOsdSection.None
-        tvOsdMode = TvOsdMode.ChannelDrawer
-        tvOsdFocusSignal += 1
-        tvOsdInteractionTick += 1
+    fun openTvChannelDrawer() {
+      tvOsdExpandedSection = TvOsdSection.None
+      tvOsdMode = TvOsdMode.ChannelDrawer
+      tvOsdFocusSignal += 1
+      tvOsdPingChannel.trySend(Unit)
+    }
+
+    fun openTvControlsDock() {
+      tvOsdExpandedSection = TvOsdSection.None
+      tvOsdMode = TvOsdMode.ControlsDock
+      tvOsdFocusSignal += 1
+      tvOsdPingChannel.trySend(Unit)
+    }
+
+    fun closeTvOsd() {
+      tvOsdMode = TvOsdMode.Hidden
+      tvOsdExpandedSection = TvOsdSection.None
+      scope.launch {
+        delay(40)
+        runCatching { videoFocusRequester.requestFocus() }
       }
+    }
 
-      fun openTvControlsDock() {
-        tvOsdExpandedSection = TvOsdSection.None
-        tvOsdMode = TvOsdMode.ControlsDock
-        tvOsdFocusSignal += 1
-        tvOsdInteractionTick += 1
-      }
+    fun stepTvChannel(delta: Int): Boolean {
+      val list = appState.playerPlaylist
+      if (list.size <= 1) return false
+      val cur = streamer
+      val curIdx = if (cur == null) 0 else list.indexOfFirst { it.platform == cur.platform && it.roomId == cur.roomId }.coerceAtLeast(0)
+      val nextIdx = (curIdx + delta + list.size) % list.size
+      tvOsdExpandedSection = TvOsdSection.None
+      appState.switchChannelInPlayer(list[nextIdx])
+      return true
+    }
 
-      fun closeTvOsd() {
-        tvOsdMode = TvOsdMode.Hidden
-        tvOsdExpandedSection = TvOsdSection.None
-        scope.launch {
-          delay(40)
-          runCatching { videoFocusRequester.requestFocus() }
-        }
-      }
+    val isVideoBackdropFocusable = tvOsdMode == TvOsdMode.Hidden && error == null && !streamerWentOffline
 
-      fun stepTvChannel(delta: Int): Boolean {
-        val list = appState.playerPlaylist
-        if (list.size <= 1) return false
-        val cur = streamer
-        val curIdx = if (cur == null) 0 else list.indexOfFirst { it.platform == cur.platform && it.roomId == cur.roomId }.coerceAtLeast(0)
-        val nextIdx = (curIdx + delta + list.size) % list.size
-        tvOsdExpandedSection = TvOsdSection.None
-        appState.switchChannelInPlayer(list[nextIdx])
-        return true
-      }
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .then(modifier)
+        .background(Color.Black)
+        .onPreviewKeyEvent { event ->
+          if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
 
-      val isVideoBackdropFocusable = tvOsdMode == TvOsdMode.Hidden && error == null && !streamerWentOffline
-
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .background(Color.Black)
-          .onPreviewKeyEvent { event ->
-            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-
-            // Physical TV remote Channel+/Channel- (and PageUp/PageDown) directly zap channels anytime!
-            when (event.key) {
-              Key.ChannelUp, Key.PageUp -> if (stepTvChannel(-1)) return@onPreviewKeyEvent true
-              Key.ChannelDown, Key.PageDown -> if (stepTvChannel(+1)) return@onPreviewKeyEvent true
-              Key.Escape -> {
-                when {
-                  tvOsdMode == TvOsdMode.ControlsDock && tvOsdExpandedSection != TvOsdSection.None -> {
-                    tvOsdRestoreSection = tvOsdExpandedSection
-                    tvOsdExpandedSection = TvOsdSection.None
-                    tvOsdRestoreSignal += 1
-                    tvOsdInteractionTick += 1
-                  }
-                  tvOsdMode != TvOsdMode.Hidden -> closeTvOsd()
-                  else -> {
-                    appState.playerFullscreen = false
-                    appState.back()
-                  }
+          when (event.key) {
+            Key.ChannelUp, Key.PageUp -> if (stepTvChannel(-1)) return@onPreviewKeyEvent true
+            Key.ChannelDown, Key.PageDown -> if (stepTvChannel(+1)) return@onPreviewKeyEvent true
+            Key.Escape -> {
+              when {
+                tvOsdMode == TvOsdMode.ControlsDock && tvOsdExpandedSection != TvOsdSection.None -> {
+                  closeSubSectionWithRestore(tvOsdExpandedSection)
                 }
-                return@onPreviewKeyEvent true
-              }
-              else -> Unit
-            }
-
-            val isMenuOrInfoKey = event.key == Key.Menu ||
-              event.key == Key.Info ||
-              event.key == Key.Guide ||
-              event.key == Key.Settings ||
-              event.key == Key.Bookmark
-
-            when (tvOsdMode) {
-              TvOsdMode.ChannelDrawer -> {
-                tvOsdInteractionTick += 1
-                when {
-                  event.key == Key.DirectionRight || isMenuOrInfoKey -> {
-                    openTvControlsDock()
-                    return@onPreviewKeyEvent true
-                  }
-                  event.key == Key.DirectionLeft -> {
-                    closeTvOsd()
-                    return@onPreviewKeyEvent true
-                  }
-                  else -> return@onPreviewKeyEvent false
+                tvOsdMode != TvOsdMode.Hidden -> closeTvOsd()
+                else -> {
+                  appState.playerFullscreen = false
+                  appState.back()
                 }
               }
-              TvOsdMode.ControlsDock -> {
-                tvOsdInteractionTick += 1
-                if (isMenuOrInfoKey) {
+              return@onPreviewKeyEvent true
+            }
+            else -> Unit
+          }
+
+          val isMenuOrInfoKey = event.key == Key.Menu ||
+            event.key == Key.Info ||
+            event.key == Key.Guide ||
+            event.key == Key.Settings ||
+            event.key == Key.Bookmark
+
+          when (tvOsdMode) {
+            TvOsdMode.ChannelDrawer -> {
+              tvOsdPingChannel.trySend(Unit)
+              when {
+                event.key == Key.DirectionRight || isMenuOrInfoKey -> {
+                  openTvControlsDock()
+                  return@onPreviewKeyEvent true
+                }
+                event.key == Key.DirectionLeft -> {
                   closeTvOsd()
                   return@onPreviewKeyEvent true
                 }
-                return@onPreviewKeyEvent false
+                else -> return@onPreviewKeyEvent false
               }
-              TvOsdMode.Hidden -> Unit
             }
-
-            // When error/offline card is visible, let D-pad navigate its retry buttons directly
-            if (error != null || streamerWentOffline) return@onPreviewKeyEvent false
-
-            when {
-              event.key == Key.DirectionDown -> {
-                openTvChannelDrawer()
-                true
+            TvOsdMode.ControlsDock -> {
+              tvOsdPingChannel.trySend(Unit)
+              if (isMenuOrInfoKey) {
+                closeTvOsd()
+                return@onPreviewKeyEvent true
               }
-              isMenuOrInfoKey ||
-                event.key == Key.DirectionCenter ||
-                event.key == Key.Enter ||
-                event.key == Key.NumPadEnter ||
-                event.key == Key.DirectionUp ||
-                event.key == Key.DirectionLeft ||
-                event.key == Key.DirectionRight ||
-                event.key == Key.MediaPlayPause ||
-                event.key == Key.MediaPlay ||
-                event.key == Key.MediaPause ||
-                event.key == Key.Spacebar
-              -> {
-                openTvControlsDock()
-                true
-              }
-              else -> false
+              return@onPreviewKeyEvent false
             }
+            TvOsdMode.Hidden -> Unit
+          }
+
+          if (error != null || streamerWentOffline) return@onPreviewKeyEvent false
+
+          when {
+            event.key == Key.DirectionDown -> {
+              openTvChannelDrawer()
+              true
+            }
+            isMenuOrInfoKey ||
+              event.key == Key.DirectionCenter ||
+              event.key == Key.Enter ||
+              event.key == Key.NumPadEnter ||
+              event.key == Key.DirectionUp ||
+              event.key == Key.DirectionLeft ||
+              event.key == Key.DirectionRight ||
+              event.key == Key.MediaPlayPause ||
+              event.key == Key.MediaPlay ||
+              event.key == Key.MediaPause ||
+              event.key == Key.Spacebar
+            -> {
+              openTvControlsDock()
+              true
+            }
+            else -> false
+          }
+        },
+    ) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .focusRequester(videoFocusRequester)
+          .focusProperties { canFocus = isVideoBackdropFocusable }
+          .focusable(enabled = isVideoBackdropFocusable)
+          .pointerInput(tvOsdMode) {
+            detectTapGestures(
+              onTap = {
+                if (tvOsdMode != TvOsdMode.Hidden) {
+                  closeTvOsd()
+                } else {
+                  openTvControlsDock()
+                }
+              },
+            )
           },
       ) {
-        Box(
-          modifier = Modifier
-            .fillMaxSize()
-            .focusRequester(videoFocusRequester)
-            .focusProperties { canFocus = isVideoBackdropFocusable }
-            .focusable(enabled = isVideoBackdropFocusable)
-            .pointerInput(tvOsdMode) {
-              detectTapGestures(
-                onTap = {
-                  if (tvOsdMode != TvOsdMode.Hidden) {
-                    closeTvOsd()
-                  } else {
-                    openTvControlsDock()
-                  }
-                },
-              )
+        val activeUrl = url
+        if (activeUrl != null) {
+          StreamPlayer(
+            url = activeUrl,
+            fullscreen = true,
+            liveMode = true,
+            scaleMode = videoScaleMode,
+            sharpenMode = appState.videoSharpenMode,
+            renderMode = appState.videoRenderMode,
+            forceSoftwareDecode = softwareFallbackActive,
+            reloadNonce = reloadNonce,
+            codecResetGeneration = codecResetGeneration,
+            proactiveRenewIntervalMs = proactiveRenewIntervalMs,
+            refreshStreamUrl = seamlessRefreshStreamUrl,
+            onBufferingChanged = { buffering ->
+              isBuffering = buffering
+              if (!buffering) autoHealHint = null
             },
-        ) {
-          val activeUrl = url
-          if (activeUrl != null) {
-            StreamPlayer(
-              url = activeUrl,
-              fullscreen = true,
-              liveMode = true,
-              scaleMode = videoScaleMode,
-              sharpenMode = appState.videoSharpenMode,
-              renderMode = appState.videoRenderMode,
-              forceSoftwareDecode = softwareFallbackActive,
-              reloadNonce = reloadNonce,
-              codecResetGeneration = codecResetGeneration,
-              proactiveRenewIntervalMs = proactiveRenewIntervalMs,
-              refreshStreamUrl = seamlessRefreshStreamUrl,
-              onBufferingChanged = { buffering ->
-                isBuffering = buffering
-                if (!buffering) autoHealHint = null
-              },
-              onVideoAspectRatioChanged = {
-                videoAspectRatio = it
-                if (it != null && it > 0f) videoReady = true
-              },
-              onPlaybackStatsChanged = { playbackStats = it },
-              onSharpenAutoDisabled = { appState.updateVideoSharpenMode(VideoSharpenMode.Off) },
-              onHardwareVideoDecoderFailed = {
-                hardwareHevcFailed = true
-                hevcFallbackActive = true
-              },
-              onStallDetected = { reason -> triggerStreamAutoHeal(reason = reason) },
-              onHealthyPlayback = ::onPlaybackHealthy,
-              onError = ::handlePlayerError,
-              modifier = Modifier.fillMaxSize(),
-            )
-          }
-        }
-
-        if (danmakuEnabled && url != null && error == null && !streamerWentOffline) {
-          CanvasDanmakuOverlay(
-            engineState = danmakuEngine,
-            showUser = false,
-            areaFraction = appState.danmakuAreaFraction,
-            textScale = appState.landscapeDanmakuFontScale,
-            opacity = appState.danmakuOpacity,
-            modifier = Modifier
-              .fillMaxSize()
-              .padding(horizontal = 16.dp, vertical = 12.dp),
+            onVideoAspectRatioChanged = {
+              videoAspectRatio = it
+              if (it != null && it > 0f) videoReady = true
+            },
+            onPlaybackStatsChanged = { playbackStatsState.value = it },
+            onSharpenAutoDisabled = { appState.updateVideoSharpenMode(VideoSharpenMode.Off) },
+            onHardwareVideoDecoderFailed = ::handleHardwareVideoDecoderFailed,
+            onStallDetected = { reason -> triggerStreamAutoHeal(reason = reason) },
+            onHealthyPlayback = ::onPlaybackHealthy,
+            onError = ::handlePlayerError,
+            modifier = Modifier.fillMaxSize(),
           )
         }
+      }
 
-        if (streamer == null || streamerWentOffline || error != null || loading || (isBuffering && url != null) || autoHealHint != null) {
-          Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center,
-          ) {
-            when {
-              streamer == null -> {
-                TvStatusBadge(title = "未选择直播间")
-              }
-              streamerWentOffline -> {
+      if (danmakuEnabled && url != null && error == null && !streamerWentOffline) {
+        CanvasDanmakuOverlay(
+          engineState = danmakuEngine,
+          showUser = false,
+          areaFraction = appState.danmakuAreaFraction,
+          textScale = appState.landscapeDanmakuFontScale,
+          opacity = appState.danmakuOpacity,
+          modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        )
+      }
+
+      val osdHidden = tvOsdMode == TvOsdMode.Hidden
+      val showTvStatusOverlay =
+        streamer == null || streamerWentOffline || error != null || loading || (isBuffering && url != null) || autoHealHint != null
+      if (showTvStatusOverlay) {
+        Box(
+          modifier = Modifier.fillMaxSize(),
+          contentAlignment = Alignment.Center,
+        ) {
+          when {
+            streamer == null -> {
+              TvStatusBadge(title = "未选择直播间")
+            }
+            streamerWentOffline -> {
+              if (osdHidden) {
                 TvStatusCard(
                   title = "主播当前未开播",
                   subtitle = "${streamer.name} 暂时不在直播中或刚刚下播",
@@ -1023,8 +1037,15 @@ fun PlayerScreen(
                   focusRequester = errorRetryFocusRequester,
                   onCardFocusChanged = { tvStatusCardHasFocus = it },
                 )
+              } else {
+                TvStatusBadge(
+                  title = "主播当前未开播",
+                  subtitle = "${streamer.name} 暂时不在直播中或刚刚下播",
+                )
               }
-              error != null -> {
+            }
+            error != null -> {
+              if (osdHidden) {
                 TvStatusCard(
                   title = "播放连接中断",
                   subtitle = error!!,
@@ -1035,115 +1056,137 @@ fun PlayerScreen(
                   focusRequester = errorRetryFocusRequester,
                   onCardFocusChanged = { tvStatusCardHasFocus = it },
                 )
-              }
-              autoHealHint != null -> {
-                CenteredLoadingIndicator(label = autoHealHint!!)
-              }
-              loading || isBuffering -> {
-                CenteredLoadingIndicator(
-                  label = if (loading) "正在解析直播源" else "正在缓冲画面",
+              } else {
+                TvStatusBadge(
+                  title = "播放连接中断",
+                  subtitle = error!!,
                 )
               }
             }
-          }
-        }
-
-        val qualityLimitHint: String? = when (streamer?.platform) {
-          Platform.Douyu -> if (!douyuLoggedIn && (url?.contains("_4000") == true || (playbackStats.bitrateKbps in 200..4400 && playbackStats.height >= 1080))) {
-            "未登录限4M"
-          } else {
-            null
-          }
-          Platform.Bilibili -> if (!bilibiliLoggedIn) "未登录限超清" else null
-          else -> null
-        }
-        val loginActionLabel: String? = when (streamer?.platform) {
-          Platform.Douyu -> if (!douyuLoggedIn) "斗鱼扫码解锁原画" else null
-          Platform.Bilibili -> if (!bilibiliLoggedIn) "B站扫码解锁原画" else null
-          else -> null
-        }
-        val loginAction: (() -> Unit)? = when (streamer?.platform) {
-          Platform.Douyu -> if (!douyuLoggedIn) onOpenDouyuLogin else null
-          Platform.Bilibili -> if (!bilibiliLoggedIn) onOpenBilibiliLogin else null
-          else -> null
-        }
-
-        val playlistTitle = remember(appState.playerPlaylist, appState.followedKeySet, streamer?.platform) {
-          val list = appState.playerPlaylist
-          val allFromFollow = list.isNotEmpty() && list.all { appState.followedKeySet.contains(appState.streamerKey(it)) }
-          when {
-            allFromFollow -> "关注频道 · 直播中"
-            streamer != null -> "${streamer.platform.title} · 同分区直播"
-            else -> "正在直播"
-          }
-        }
-
-        TvPlayerOsd(
-          osdMode = tvOsdMode,
-          bannerOnlyVisible = tvBannerOnlyVisible && error == null,
-          focusRequestSignal = tvOsdFocusSignal,
-          expandedSection = tvOsdExpandedSection,
-          onExpandedSectionChange = {
-            tvOsdExpandedSection = it
-            tvOsdInteractionTick += 1
-          },
-          onOpenChannelDrawer = { openTvChannelDrawer() },
-          onOpenControlsDock = { openTvControlsDock() },
-          streamer = streamer,
-          followed = streamer?.let(appState::isFollowed) == true,
-          onToggleFollow = { streamer?.let(appState::toggleFollow) },
-          playbackStats = playbackStats,
-          currentQualityLabel = currentQualityLabel,
-          qualityOptions = qualityOptions,
-          currentLineLabel = currentLineLabel,
-          lineOptions = lineOptions,
-          danmakuEnabled = danmakuEnabled,
-          onToggleDanmaku = { danmakuEnabled = !danmakuEnabled },
-          danmakuFontScale = appState.landscapeDanmakuFontScale,
-          onUpdateDanmakuFontScale = { appState.updateLandscapeDanmakuFontScale(it) },
-          danmakuOpacity = appState.danmakuOpacity,
-          onUpdateDanmakuOpacity = { appState.updateDanmakuOpacity(it) },
-          danmakuAreaFraction = appState.danmakuAreaFraction,
-          onUpdateDanmakuAreaFraction = { appState.updateDanmakuAreaFraction(it) },
-          scaleMode = videoScaleMode,
-          onSelectScaleMode = { videoScaleMode = it },
-          sharpenMode = appState.videoSharpenMode,
-          onSelectSharpenMode = { appState.updateVideoSharpenMode(it) },
-          renderMode = appState.videoRenderMode,
-          onSelectRenderMode = { mode ->
-            val prevSoft = appState.videoRenderMode == VideoRenderMode.SoftwareSafe
-            val nextSoft = mode == VideoRenderMode.SoftwareSafe
-            appState.updateVideoRenderMode(mode)
-            hardwareHevcFailed = false
-            hevcFallbackActive = false
-            softwareFallbackActive = false
-            if (prevSoft != nextSoft) {
-              manualReloadUrl()
+            autoHealHint != null -> {
+              CenteredLoadingIndicator(label = autoHealHint!!)
             }
-          },
-          overscanSafeArea = appState.tvOverscanSafeArea,
-          restoreDockSection = tvOsdRestoreSection,
-          restoreDockSectionSignal = tvOsdRestoreSignal,
-          qualityLimitHint = qualityLimitHint,
-          loginActionLabel = loginActionLabel,
-          onLoginAction = loginAction,
-          playlistTitle = playlistTitle,
-          playlist = appState.playerPlaylist,
-          onSelectChannel = { nextStreamer ->
-            appState.switchChannelInPlayer(nextStreamer)
-            closeTvOsd()
-          },
-          onReload = { manualReloadUrl() },
-          onExitPlayer = {
-            appState.playerFullscreen = false
-            appState.back()
-          },
-        )
+            loading || (isBuffering && url != null) -> {
+              CenteredLoadingIndicator(
+                label = if (loading) "正在解析直播源" else "正在缓冲画面",
+              )
+            }
+          }
+        }
       }
-      return@BoxWithConstraints
-    }
 
-    // ==================== Mobile & Tablet Touch Player Experience ====================
+      val loginActionLabel: String? = when (streamer?.platform) {
+        Platform.Douyu -> if (!douyuLoggedIn) "斗鱼扫码解锁原画" else null
+        Platform.Bilibili -> if (!bilibiliLoggedIn) "B站扫码解锁原画" else null
+        else -> null
+      }
+      val loginAction: (() -> Unit)? = when (streamer?.platform) {
+        Platform.Douyu -> if (!douyuLoggedIn) onOpenDouyuLogin else null
+        Platform.Bilibili -> if (!bilibiliLoggedIn) onOpenBilibiliLogin else null
+        else -> null
+      }
+
+      val playlistTitle = remember(appState.playerPlaylist, appState.followedKeySet, streamer?.platform) {
+        val list = appState.playerPlaylist
+        val allFromFollow = list.isNotEmpty() && list.all { appState.followedKeySet.contains(appState.streamerKey(it)) }
+        when {
+          allFromFollow -> "关注频道 · 直播中"
+          streamer != null -> "${streamer.platform.title} · 同分区直播"
+          else -> "正在直播"
+        }
+      }
+
+      TvPlayerOsd(
+        osdMode = tvOsdMode,
+        bannerOnlyVisible = tvBannerOnlyVisible && error == null,
+        focusRequestSignal = tvOsdFocusSignal,
+        expandedSection = tvOsdExpandedSection,
+        onExpandedSectionChange = {
+          tvOsdExpandedSection = it
+          tvOsdPingChannel.trySend(Unit)
+        },
+        onCloseSubSectionAndRestoreFocus = ::closeSubSectionWithRestore,
+        onOpenChannelDrawer = { openTvChannelDrawer() },
+        onOpenControlsDock = { openTvControlsDock() },
+        streamer = streamer,
+        activeUrl = url,
+        douyuLoggedIn = douyuLoggedIn,
+        bilibiliLoggedIn = bilibiliLoggedIn,
+        followed = streamer?.let(appState::isFollowed) == true,
+        onToggleFollow = { streamer?.let(appState::toggleFollow) },
+        playbackStatsState = playbackStatsState,
+        currentQualityLabel = currentQualityLabel,
+        qualityOptions = qualityOptions,
+        currentLineLabel = currentLineLabel,
+        lineOptions = lineOptions,
+        danmakuEnabled = danmakuEnabled,
+        onToggleDanmaku = { danmakuEnabled = !danmakuEnabled },
+        danmakuFontScale = appState.landscapeDanmakuFontScale,
+        onUpdateDanmakuFontScale = { appState.updateLandscapeDanmakuFontScale(it) },
+        danmakuOpacity = appState.danmakuOpacity,
+        onUpdateDanmakuOpacity = { appState.updateDanmakuOpacity(it) },
+        danmakuAreaFraction = appState.danmakuAreaFraction,
+        onUpdateDanmakuAreaFraction = { appState.updateDanmakuAreaFraction(it) },
+        scaleMode = videoScaleMode,
+        onSelectScaleMode = { videoScaleMode = it },
+        sharpenMode = appState.videoSharpenMode,
+        onSelectSharpenMode = { appState.updateVideoSharpenMode(it) },
+        renderMode = appState.videoRenderMode,
+        onSelectRenderMode = { mode ->
+          val prevSoft = appState.videoRenderMode == VideoRenderMode.SoftwareSafe
+          val nextSoft = mode == VideoRenderMode.SoftwareSafe
+          appState.updateVideoRenderMode(mode)
+          hardwareHevcFailed = false
+          hevcFallbackActive = false
+          softwareFallbackActive = false
+          if (prevSoft != nextSoft) {
+            manualReloadUrl()
+          }
+        },
+        overscanSafeArea = appState.tvOverscanSafeArea,
+        restoreDockSection = tvOsdRestoreSection,
+        restoreDockSectionSignal = tvOsdRestoreSignal,
+        loginActionLabel = loginActionLabel,
+        onLoginAction = loginAction,
+        playlistTitle = playlistTitle,
+        playlist = appState.playerPlaylist,
+        onSelectChannel = { nextStreamer ->
+          appState.switchChannelInPlayer(nextStreamer)
+          closeTvOsd()
+        },
+        onReload = { manualReloadUrl() },
+        onExitPlayer = {
+          appState.playerFullscreen = false
+          appState.back()
+        },
+      )
+    }
+    return
+  }
+
+  // ==================== Mobile & Tablet Touch Player Experience ====================
+  BoxWithConstraints(
+    modifier = Modifier
+      .fillMaxSize()
+      .then(modifier),
+  ) {
+    val isPortraitLayout = maxHeight >= maxWidth
+    val isLandscapeLayout = !isPortraitLayout
+
+    val effectiveAspect = videoAspectRatio?.takeIf { it > 0f }
+    val isVideoAspectKnown = effectiveAspect != null
+    val layoutAspect = effectiveAspect ?: (16f / 9f)
+    val isVerticalVideo = isVideoAspectKnown && (effectiveAspect!! < 1f)
+    val isHorizontalVideo = isVideoAspectKnown && !isVerticalVideo
+    val verticalFullBleed = !fullscreen && isVerticalVideo
+
+    val collectMobileChatHistory = !fullscreen && !verticalFullBleed
+    SideEffect {
+      danmakuEngine.updateRuntimeConfig(
+        keywordMatcher = blockKeywordMatcher,
+        collectChatHistory = collectMobileChatHistory,
+      )
+    }
     val sysCtrl = rememberPlayerSystemController()
     DisposableEffect(sysCtrl) {
       onDispose {
@@ -1199,13 +1242,7 @@ fun PlayerScreen(
             }
             Platform.Douyin -> {
               RowWrap(
-                items = listOf(
-                  "自动" to null,
-                  "原画" to "ORIGIN",
-                  "超清" to "FULL_HD1",
-                  "高清" to "HD1",
-                  "标清" to "SD1",
-                ),
+                items = DOUYIN_QUALITY_OPTIONS,
                 selected = selectedDouyinQuality,
                 onSelect = {
                   selectedDouyinQuality = it
@@ -1214,18 +1251,8 @@ fun PlayerScreen(
               )
             }
             Platform.Bilibili -> {
-              RowWrapInt(
-                items = listOf(
-                  "自动最高" to null,
-                  "杜比" to 30000,
-                  "4K" to 20000,
-                  "2K" to 15000,
-                  "原画" to 10000,
-                  "蓝光" to 400,
-                  "超清" to 250,
-                  "高清" to 150,
-                  "流畅" to 80,
-                ),
+              RowWrap(
+                items = BILIBILI_QUALITY_OPTIONS,
                 selected = selectedBilibiliQn,
                 onSelect = {
                   selectedBilibiliQn = it
@@ -1307,50 +1334,35 @@ fun PlayerScreen(
         )
 
         Text("弹幕字体大小", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-        RowWrapFloat(
-          items = listOf(
-            "小" to 0.90f,
-            "中" to 1.00f,
-            "大" to 1.15f,
-          ),
+        RowWrap(
+          items = MOBILE_DANMAKU_FONT_OPTIONS,
           selected = appState.danmakuFontScale,
+          equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.01f },
           onSelect = { appState.updateDanmakuFontScale(it) },
         )
 
         Text("弹幕透明度", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-        RowWrapFloat(
-          items = listOf(
-            "100%" to 1.00f,
-            "80%" to 0.85f,
-            "60%" to 0.70f,
-            "40%" to 0.55f,
-          ),
+        RowWrap(
+          items = MOBILE_DANMAKU_OPACITY_OPTIONS,
           selected = appState.danmakuOpacity,
+          equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.03f },
           onSelect = { appState.updateDanmakuOpacity(it) },
         )
 
         Text("弹幕显示区域", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-        RowWrapFloat(
-          items = listOf(
-            "上1/4" to 0.25f,
-            "上1/2" to 0.5f,
-            "上3/4" to 0.75f,
-            "全屏" to 1.0f,
-          ),
+        RowWrap(
+          items = MOBILE_DANMAKU_AREA_OPTIONS,
           selected = appState.danmakuAreaFraction,
+          equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.03f },
           onSelect = { appState.updateDanmakuAreaFraction(it) },
         )
 
         if (isLandscapeLayout) {
           Text("横屏弹幕字体", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-          RowWrapFloat(
-            items = listOf(
-              "小" to 1.0f,
-              "中" to 1.15f,
-              "大" to 1.30f,
-              "特大" to 1.45f,
-            ),
+          RowWrap(
+            items = LANDSCAPE_DANMAKU_FONT_OPTIONS,
             selected = appState.landscapeDanmakuFontScale,
+            equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.03f },
             onSelect = { appState.updateLandscapeDanmakuFontScale(it) },
           )
         }
@@ -1425,21 +1437,28 @@ fun PlayerScreen(
           !streamerWentOffline
 
         var mobileHudVisible by remember { mutableStateOf(true) }
-        var mobileHudTick by remember { mutableIntStateOf(0) }
-        var gestureHudText by remember { mutableStateOf<String?>(null) }
-        var gestureHudNonce by remember { mutableIntStateOf(0) }
+        val mobileHudPingChannel = remember { Channel<Unit>(Channel.CONFLATED) }
+        val gestureHudState = remember { mutableStateOf<String?>(null) }
+        val gestureHudPingChannel = remember { Channel<Unit>(Channel.CONFLATED) }
 
-        LaunchedEffect(fullscreen, verticalFullBleed, mobileHudVisible, mobileHudTick) {
+        LaunchedEffect(fullscreen, verticalFullBleed, mobileHudVisible) {
           if ((fullscreen || verticalFullBleed) && mobileHudVisible) {
-            delay(4_200L)
+            while (true) {
+              val pinged = withTimeoutOrNull(4_200L) { mobileHudPingChannel.receive() }
+              if (pinged == null) break
+            }
             mobileHudVisible = false
           }
         }
 
-        LaunchedEffect(gestureHudNonce) {
-          if (gestureHudNonce <= 0) return@LaunchedEffect
-          delay(1_100L)
-          gestureHudText = null
+        LaunchedEffect(Unit) {
+          for (_ping in gestureHudPingChannel) {
+            while (true) {
+              val renewed = withTimeoutOrNull(1_100L) { gestureHudPingChannel.receive() }
+              if (renewed == null) break
+            }
+            gestureHudState.value = null
+          }
         }
 
         Surface(
@@ -1454,12 +1473,12 @@ fun PlayerScreen(
                 detectTapGestures(
                   onTap = {
                     mobileHudVisible = !mobileHudVisible
-                    if (mobileHudVisible) mobileHudTick += 1
+                    if (mobileHudVisible) mobileHudPingChannel.trySend(Unit)
                   },
                   onDoubleTap = {
                     danmakuEnabled = !danmakuEnabled
-                    gestureHudText = if (danmakuEnabled) "弹幕：开启" else "弹幕：关闭"
-                    gestureHudNonce += 1
+                    gestureHudState.value = if (danmakuEnabled) "弹幕：开启" else "弹幕：关闭"
+                    gestureHudPingChannel.trySend(Unit)
                   },
                 )
               }
@@ -1484,12 +1503,12 @@ fun PlayerScreen(
                         val pct = (next * 100f).toInt().coerceIn(0, 100)
                         if (adjustBrightness) {
                           sysCtrl.setBrightness(next.coerceAtLeast(0.02f))
-                          gestureHudText = "亮度  $pct%"
+                          gestureHudState.value = "亮度  $pct%"
                         } else {
                           sysCtrl.setVolume(next)
-                          gestureHudText = "音量  $pct%"
+                          gestureHudState.value = "音量  $pct%"
                         }
-                        gestureHudNonce += 1
+                        gestureHudPingChannel.trySend(Unit)
                       },
                     )
                   }
@@ -1519,12 +1538,9 @@ fun PlayerScreen(
                   videoAspectRatio = it
                   if (it != null && it > 0f) videoReady = true
                 },
-                onPlaybackStatsChanged = { playbackStats = it },
+                onPlaybackStatsChanged = { playbackStatsState.value = it },
                 onSharpenAutoDisabled = { appState.updateVideoSharpenMode(VideoSharpenMode.Off) },
-                onHardwareVideoDecoderFailed = {
-                  hardwareHevcFailed = true
-                  hevcFallbackActive = true
-                },
+                onHardwareVideoDecoderFailed = ::handleHardwareVideoDecoderFailed,
                 onStallDetected = { reason -> triggerStreamAutoHeal(reason = reason) },
                 onHealthyPlayback = ::onPlaybackHealthy,
                 onError = ::handlePlayerError,
@@ -1619,25 +1635,10 @@ fun PlayerScreen(
               )
             }
 
-            androidx.compose.animation.AnimatedVisibility(
-              visible = gestureHudText != null,
-              enter = fadeIn(tween(100)),
-              exit = fadeOut(tween(180)),
+            GestureHudOverlay(
+              textState = gestureHudState,
               modifier = Modifier.align(Alignment.Center),
-            ) {
-              Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = Color.Black.copy(alpha = 0.76f),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
-              ) {
-                Text(
-                  text = gestureHudText.orEmpty(),
-                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                  color = Color.White,
-                  modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                )
-              }
-            }
+            )
 
             androidx.compose.animation.AnimatedVisibility(
               visible = mobileHudVisible || (!fullscreen && !verticalFullBleed),
@@ -1651,7 +1652,7 @@ fun PlayerScreen(
                 fullscreen = fullscreen,
                 showFullscreen = isVideoAspectKnown && !isVerticalVideo,
                 onToggleFullscreen = {
-                  mobileHudTick += 1
+                  mobileHudPingChannel.trySend(Unit)
                   if (fullscreen) {
                     fullscreen = false
                     fullscreenEntry = if (isLandscapeLayout) FullscreenEntry.ManualOff else FullscreenEntry.None
@@ -1661,11 +1662,11 @@ fun PlayerScreen(
                   }
                 },
                 onOpenSettings = {
-                  mobileHudTick += 1
+                  mobileHudPingChannel.trySend(Unit)
                   showSettings = true
                 },
                 onReload = {
-                  mobileHudTick += 1
+                  mobileHudPingChannel.trySend(Unit)
                   manualReloadUrl()
                 },
               )
@@ -1707,18 +1708,36 @@ private enum class FullscreenEntry {
 @Composable
 private fun TvStatusBadge(
   title: String,
+  subtitle: String? = null,
 ) {
   Surface(
     shape = RoundedCornerShape(18.dp),
     color = Color(0xFF101724).copy(alpha = 0.92f),
     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+    modifier = Modifier.widthIn(max = 460.dp),
   ) {
-    Text(
-      text = title,
-      style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-      color = Color.White,
+    Column(
       modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp),
-    )
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+        color = Color.White,
+        textAlign = TextAlign.Center,
+      )
+      if (!subtitle.isNullOrBlank()) {
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.bodySmall,
+          color = Color.White.copy(alpha = 0.72f),
+          textAlign = TextAlign.Center,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
   }
 }
 
@@ -1737,7 +1756,7 @@ private fun TvStatusCard(
     shape = RoundedCornerShape(22.dp),
     color = Color(0xFF101724).copy(alpha = 0.95f),
     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
-    shadowElevation = 18.dp,
+    shadowElevation = 0.dp,
     modifier = Modifier
       .widthIn(max = 460.dp)
       .onFocusChanged { onCardFocusChanged(it.hasFocus) },
@@ -1791,7 +1810,7 @@ private fun CenteredLoadingIndicator(
     color = Color(0xFF101724).copy(alpha = 0.86f),
     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
     tonalElevation = 0.dp,
-    shadowElevation = 8.dp,
+    shadowElevation = 0.dp,
   ) {
     Row(
       modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
@@ -2033,6 +2052,33 @@ private fun PlayerHeader(
 }
 
 @Composable
+private fun GestureHudOverlay(
+  textState: State<String?>,
+  modifier: Modifier = Modifier,
+) {
+  val text = textState.value
+  AnimatedVisibility(
+    visible = text != null,
+    enter = fadeIn(tween(100)),
+    exit = fadeOut(tween(180)),
+    modifier = modifier,
+  ) {
+    Surface(
+      shape = RoundedCornerShape(14.dp),
+      color = Color.Black.copy(alpha = 0.76f),
+      border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+    ) {
+      Text(
+        text = text.orEmpty(),
+        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+        color = Color.White,
+        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+      )
+    }
+  }
+}
+
+@Composable
 private fun PlayerSideControlsOverlay(
   fullscreen: Boolean,
   showFullscreen: Boolean,
@@ -2043,13 +2089,17 @@ private fun PlayerSideControlsOverlay(
 ) {
   Column(
     modifier = modifier,
-    verticalArrangement = Arrangement.spacedBy(14.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
   ) {
-    ControlFab(icon = Icons.Default.Settings, onClick = onOpenSettings)
-    ControlFab(icon = Icons.Default.Refresh, onClick = onReload)
+    ControlFab(icon = Icons.Default.Settings, contentDescription = "播放设置", onClick = onOpenSettings)
+    ControlFab(icon = Icons.Default.Refresh, contentDescription = "刷新直播", onClick = onReload)
     if (showFullscreen) {
-      ControlFab(icon = Icons.Default.FullscreenExit.takeIf { fullscreen } ?: Icons.Default.Fullscreen, onClick = onToggleFullscreen)
+      ControlFab(
+        icon = if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+        contentDescription = if (fullscreen) "退出全屏" else "全屏播放",
+        onClick = onToggleFullscreen,
+      )
     }
   }
 }
@@ -2057,26 +2107,27 @@ private fun PlayerSideControlsOverlay(
 @Composable
 private fun ControlFab(
   icon: androidx.compose.ui.graphics.vector.ImageVector,
+  contentDescription: String,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   Surface(
     modifier = modifier
-      .size(38.dp)
+      .size(44.dp)
       .tvFocusRing(CircleShape)
       .clip(CircleShape)
       .clickable(onClick = onClick),
     shape = CircleShape,
-    color = Color.White.copy(alpha = 0.10f),
-    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+    color = Color.White.copy(alpha = 0.12f),
+    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
     tonalElevation = 0.dp,
     shadowElevation = 0.dp,
   ) {
     Box(contentAlignment = Alignment.Center) {
       Icon(
-        modifier = Modifier.size(25.dp),
+        modifier = Modifier.size(24.dp),
         imageVector = icon,
-        contentDescription = null,
+        contentDescription = contentDescription,
         tint = Color.White.copy(alpha = 0.92f),
       )
     }
@@ -2096,7 +2147,10 @@ private fun HubDanmakuPanel(
   val display = entries.asReversed()
   val newestId = display.firstOrNull()?.id
   LaunchedEffect(newestId) {
-    if (newestId != null) listState.scrollToItem(index = 0)
+    // Only auto-scroll to newest chat when the user is already near the bottom; never hijack manual scroll-back.
+    if (newestId != null && listState.firstVisibleItemIndex <= 1) {
+      listState.scrollToItem(index = 0)
+    }
   }
 
   LazyColumn(
@@ -2199,50 +2253,15 @@ private fun scaleTextStyle(
 }
 
 @Composable
-private fun RowWrap(
-  items: List<Pair<String, String?>>,
-  selected: String?,
-  onSelect: (String?) -> Unit,
+private fun <T> RowWrap(
+  items: List<Pair<String, T>>,
+  selected: T,
+  onSelect: (T) -> Unit,
+  equalsPredicate: (T, T) -> Boolean = { a, b -> a == b },
 ) {
   LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
     items(items, key = { it.first }) { (label, value) ->
-      val isSelected = value == selected || (value == null && selected == null)
-      FilterChip(
-        selected = isSelected,
-        onClick = { onSelect(value) },
-        label = { Text(label) },
-      )
-    }
-  }
-}
-
-@Composable
-private fun RowWrapInt(
-  items: List<Pair<String, Int?>>,
-  selected: Int?,
-  onSelect: (Int?) -> Unit,
-) {
-  LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-    items(items, key = { it.first }) { (label, value) ->
-      val isSelected = value == selected || (value == null && selected == null)
-      FilterChip(
-        selected = isSelected,
-        onClick = { onSelect(value) },
-        label = { Text(label) },
-      )
-    }
-  }
-}
-
-@Composable
-private fun RowWrapFloat(
-  items: List<Pair<String, Float>>,
-  selected: Float,
-  onSelect: (Float) -> Unit,
-) {
-  LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-    items(items, key = { it.first }) { (label, value) ->
-      val isSelected = kotlin.math.abs(value - selected) < 0.0001f
+      val isSelected = equalsPredicate(value, selected)
       FilterChip(
         selected = isSelected,
         onClick = { onSelect(value) },

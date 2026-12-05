@@ -222,24 +222,22 @@ fun StreamerCard(
           .aspectRatio(16f / 9f)
           .background(p.surface),
       ) {
+        // Fallback initial sits behind the cover so broken/slow image loads never leave a blank card.
+        Text(
+          text = streamer.name.take(1),
+          modifier = Modifier.align(Alignment.Center),
+          color = p.textTertiary,
+          style = MaterialTheme.typography.headlineSmall,
+        )
         if (cover != null) {
           NetworkImage(
             url = cover,
             contentDescription = streamer.title,
-            modifier = Modifier
-              .fillMaxWidth()
-              .aspectRatio(16f / 9f),
+            modifier = Modifier.matchParentSize(),
           )
           if (offline) {
             Box(modifier = Modifier.matchParentSize().background(OFFLINE_COVER_OVERLAY))
           }
-        } else {
-          Text(
-            text = streamer.name.take(1),
-            modifier = Modifier.align(Alignment.Center),
-            color = p.textTertiary,
-            style = MaterialTheme.typography.headlineSmall,
-          )
         }
 
         Row(
@@ -301,10 +299,9 @@ fun StreamerCard(
             contentAlignment = Alignment.Center,
           ) {
             if (avatar != null) {
-              // Bitmap is circle-cropped at decode time → no per-card clip layer.
               NetworkImage(
                 url = avatar,
-                contentDescription = streamer.name,
+                contentDescription = null,
                 modifier = Modifier.matchParentSize(),
                 circleCrop = true,
               )
@@ -378,22 +375,21 @@ private fun StreamerSearchCard(
           .clip(RoundedCornerShape(11.dp))
           .background(p.placeholder),
       ) {
+        Text(
+          text = streamer.name.take(1),
+          modifier = Modifier.align(Alignment.Center),
+          color = p.textTertiary,
+          style = MaterialTheme.typography.titleLarge,
+        )
         if (cover != null) {
           NetworkImage(
             url = cover,
             contentDescription = streamer.title,
-            modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+            modifier = Modifier.matchParentSize(),
           )
           if (offline) {
             Box(modifier = Modifier.matchParentSize().background(OFFLINE_SEARCH_OVERLAY))
           }
-        } else {
-          Text(
-            text = streamer.name.take(1),
-            modifier = Modifier.align(Alignment.Center),
-            color = p.textTertiary,
-            style = MaterialTheme.typography.titleLarge,
-          )
         }
         Box(modifier = Modifier.align(Alignment.TopStart).padding(5.dp)) {
           if (streamer.isLive) LiveBadge() else GlassTag(text = "未开播")

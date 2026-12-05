@@ -11,12 +11,14 @@ import java.util.zip.Inflater
 internal class ReusableZlibInflater(
   private val nowrap: Boolean,
   initialCapacity: Int = 32 * 1024,
-  private val maxCapacity: Int = 512 * 1024,
+  maxCapacity: Int = 512 * 1024,
 ) : Closeable {
+  private val safeMaxCapacity = maxCapacity.coerceAtLeast(1024)
+  private val baseCapacity = initialCapacity.coerceIn(1024, safeMaxCapacity)
   private val lock = Any()
   private val inflater = Inflater(nowrap)
   private val overflowProbe = ByteArray(1)
-  private var outputBuffer: ByteArray = ByteArray(initialCapacity.coerceIn(1024, maxCapacity))
+  private var outputBuffer: ByteArray = ByteArray(baseCapacity)
   private var closed = false
 
   /**
@@ -33,9 +35,13 @@ internal class ReusableZlibInflater(
     if (offset < 0 || length <= 0 || length > input.size - offset) return null
     synchronized(lock) {
       if (closed) return null
-      val totalOut = inflateIntoBufferLocked(input, offset, length)
-      if (totalOut < 0) return null
-      return consumer(outputBuffer, totalOut)
+      return try {
+        val totalOut = inflateIntoBufferLocked(input, offset, length)
+        if (totalOut < 0) return null
+        consumer(outputBuffer, totalOut)
+      } finally {
+        maybeShrinkBufferLocked()
+      }
     }
   }
 
@@ -90,7 +96,22 @@ internal class ReusableZlibInflater(
     val deflateEnd = end - 8
     val deflateLen = deflateEnd - bodyStart
     if (deflateLen <= 0) return null
-    return inflateZlib(input, bodyStart, deflateLen, consumer)
+    val expectedIsize = (input[end - 4].toInt() and 0xFF) or
+      ((input[end - 3].toInt() and 0xFF) shl 8) or
+      ((input[end - 2].toInt() and 0xFF) shl 16) or
+      ((input[end - 1].toInt() and 0xFF) shl 24)
+    synchronized(lock) {
+      if (closed) return null
+      return try {
+        val totalOut = inflateIntoBufferLocked(input, bodyStart, deflateLen)
+        if (totalOut < 0) return null
+        // Verify RFC 1952 ISIZE (original size mod 2^32) in O(1) to catch truncated frames.
+        if (totalOut != expectedIsize) return null
+        consumer(outputBuffer, totalOut)
+      } finally {
+        maybeShrinkBufferLocked()
+      }
+    }
   }
 
   private fun inflateIntoBufferLocked(input: ByteArray, offset: Int, length: Int): Int {
@@ -100,16 +121,14 @@ internal class ReusableZlibInflater(
       var totalOut = 0
       while (!inflater.finished()) {
         if (totalOut == outputBuffer.size) {
-          if (outputBuffer.size >= maxCapacity) {
-            // Allow payloads whose decompressed length equals maxCapacity exactly:
-            // probe 1 extra byte to distinguish stream completion from true overflow.
+          if (outputBuffer.size >= safeMaxCapacity) {
             val probe = inflater.inflate(overflowProbe, 0, 1)
             if (probe > 0) return -1
             if (inflater.finished()) break
             if (inflater.needsInput() || inflater.needsDictionary()) break
             return -1
           }
-          val nextSize = (outputBuffer.size * 2).coerceAtMost(maxCapacity)
+          val nextSize = (outputBuffer.size * 2).coerceAtMost(safeMaxCapacity)
           outputBuffer = outputBuffer.copyOf(nextSize)
         }
         val n = inflater.inflate(outputBuffer, totalOut, outputBuffer.size - totalOut)
@@ -125,8 +144,18 @@ internal class ReusableZlibInflater(
       }
       if (!inflater.finished()) return -1
       totalOut
-    } catch (_: Throwable) {
+    } catch (_: Exception) {
       -1
+    } finally {
+      // Clear reference to caller's WebSocket ByteArray so idle periods never pin large input buffers.
+      runCatching { inflater.setInput(EMPTY_BYTES) }
+    }
+  }
+
+  private fun maybeShrinkBufferLocked() {
+    // Shrink oversized buffer after transient spikes to keep memory low on budget TV boxes.
+    if (!closed && outputBuffer.size.toLong() > baseCapacity.toLong() * 4L) {
+      outputBuffer = ByteArray(baseCapacity)
     }
   }
 
@@ -134,7 +163,12 @@ internal class ReusableZlibInflater(
     synchronized(lock) {
       if (closed) return
       closed = true
+      outputBuffer = EMPTY_BYTES
       runCatching { inflater.end() }
     }
+  }
+
+  private companion object {
+    val EMPTY_BYTES = ByteArray(0)
   }
 }

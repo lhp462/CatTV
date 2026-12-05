@@ -25,6 +25,7 @@ object AppLog {
   private const val SIZE_CHECK_INTERVAL_BYTES = 64 * 1024
   private const val MAX_APP_LOG_FILES = 6
   private const val MAX_CRASH_LOG_FILES = 8
+  private const val WRITER_RETRY_COOLDOWN_MS = 30_000L
 
   private val LINE_TS_FORMAT: DateTimeFormatter =
     DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
@@ -35,9 +36,14 @@ object AppLog {
   private val ringLock = Any()
   private val recentLines = ArrayDeque<String>(RING_BUFFER_CAPACITY)
 
+  @Volatile private var logDir: File? = null
   @Volatile private var file: File? = null
   @Volatile private var isDebuggable = false
   @Volatile private var writerStarted = false
+  @Volatile private var lastWriterFailureMs = 0L
+  private var rotationSeq = 0
+
+  fun isDebugBuild(): Boolean = isDebuggable
 
   private val logScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val logChannel = Channel<String>(
@@ -49,30 +55,37 @@ object AppLog {
     val appCtx = context.applicationContext ?: context
     isDebuggable = (appCtx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
-    if (file != null) return
+    if (file != null && writerStarted) return
     synchronized(lock) {
-      if (file != null) return
       val dir = File(appCtx.filesDir, "cattv-logs")
+      logDir = dir
+      val existingFile = file
+      if (existingFile != null) {
+        if (!writerStarted) {
+          startAsyncWriterLocked(dir, existingFile)
+        }
+        return
+      }
       val name = "cattv-${FILE_TS_FORMAT.format(LocalDateTime.now())}.log"
       val logFile = File(dir, name)
       file = logFile
-      startAsyncWriter(dir, logFile)
-      Log.i("CatTV-LOG", "log file: ${logFile.absolutePath}")
-      appendRaw("I", "CatTV-LOG", "log file: ${logFile.absolutePath}", null)
+      startAsyncWriterLocked(dir, logFile)
+      val initMsg = sanitizeLogText("log file: ${logFile.absolutePath}")
+      Log.i("CatTV-LOG", initMsg)
+      appendRaw("I", "CatTV-LOG", initMsg, null)
     }
   }
 
-  private fun startAsyncWriter(dir: File, initialFile: File) {
+  private fun startAsyncWriterLocked(dir: File, initialFile: File) {
     if (writerStarted) return
     writerStarted = true
     logScope.launch {
       var writer: BufferedWriter? = null
       var currentFile = initialFile
       var bytesSinceSizeCheck = 0
-      var rotationSeq = 0
       try {
         dir.mkdirs()
-        cleanupOldLogs(dir)
+        cleanupOldLogs(dir, activeFile = currentFile)
         var activeWriter = BufferedWriter(FileWriter(currentFile, true), 16 * 1024)
         writer = activeWriter
 
@@ -99,14 +112,19 @@ object AppLog {
               val rotatedName = "cattv-${FILE_TS_FORMAT.format(LocalDateTime.now())}-$rotationSeq.log"
               currentFile = File(dir, rotatedName)
               file = currentFile
-              cleanupOldLogs(dir)
               activeWriter = BufferedWriter(FileWriter(currentFile, true), 16 * 1024)
               writer = activeWriter
+              // Run cleanup after opening the rotated file, always excluding activeFile so it can never be unlinked.
+              cleanupOldLogs(dir, activeFile = currentFile)
             }
           }
         }
       } catch (_: Throwable) {
-        // Never crash app due to log writer failure.
+        // Never crash app due to log writer failure; allow future init/log calls to recover after cooldown.
+        synchronized(lock) {
+          writerStarted = false
+          lastWriterFailureMs = System.currentTimeMillis()
+        }
       } finally {
         runCatching { writer?.flush() }
         runCatching { writer?.close() }
@@ -142,32 +160,39 @@ object AppLog {
 
   fun d(tag: String, message: String) {
     if (!isDebuggable) return
-    Log.d(tag, message)
-    appendRaw("D", tag, message, null)
+    val safeMessage = sanitizeLogText(message)
+    Log.d(tag, safeMessage)
+    appendRaw("D", tag, safeMessage, null)
   }
 
   fun i(tag: String, message: String) {
-    Log.i(tag, message)
-    appendRaw("I", tag, message, null)
+    val safeMessage = sanitizeLogText(message)
+    Log.i(tag, safeMessage)
+    appendRaw("I", tag, safeMessage, null)
   }
 
   fun w(tag: String, message: String, t: Throwable? = null) {
-    if (t != null) Log.w(tag, message, t) else Log.w(tag, message)
-    appendRaw("W", tag, message, t)
+    val safeMessage = sanitizeLogText(message)
+    if (t != null) Log.w(tag, safeMessage, t) else Log.w(tag, safeMessage)
+    appendRaw("W", tag, safeMessage, t)
   }
 
   fun e(tag: String, message: String, t: Throwable? = null) {
-    if (t != null) Log.e(tag, message, t) else Log.e(tag, message)
-    appendRaw("E", tag, message, t)
+    val safeMessage = sanitizeLogText(message)
+    if (t != null) Log.e(tag, safeMessage, t) else Log.e(tag, safeMessage)
+    appendRaw("E", tag, safeMessage, t)
   }
 
-  private fun cleanupOldLogs(dir: File) {
+  private fun cleanupOldLogs(dir: File, activeFile: File?) {
     val allLogs = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".log") }.orEmpty()
-    // Maintain separate retention pools so routine launches never evict crash logs.
+    val activeName = activeFile?.name
+    val retainOlderAppLogs = if (activeName != null) (MAX_APP_LOG_FILES - 1).coerceAtLeast(0) else MAX_APP_LOG_FILES
+    // Maintain separate retention pools so routine launches never evict crash logs,
+    // and never unlink the active log file even if wall-clock jumps make its mtime appear older.
     allLogs
-      .filter { it.name.startsWith("cattv-") }
+      .filter { it.name.startsWith("cattv-") && it.name != activeName }
       .sortedByDescending { it.lastModified() }
-      .drop(MAX_APP_LOG_FILES)
+      .drop(retainOlderAppLogs)
       .forEach { runCatching { it.delete() } }
 
     allLogs
@@ -177,19 +202,26 @@ object AppLog {
       .forEach { runCatching { it.delete() } }
   }
 
-  private fun appendRaw(level: String, tag: String, message: String, t: Throwable?) {
+  private val INLINE_URL_QUERY_REGEX = Regex("((?:https?|wss?)://[^\\s?#\"'\\)]+)\\?[^\\s#\"'\\)]*")
+
+  private fun sanitizeLogText(text: String): String {
+    if (!text.contains('?')) return text
+    return text.replace(INLINE_URL_QUERY_REGEX, "$1?<redacted>")
+  }
+
+  private fun appendRaw(level: String, tag: String, safeMessage: String, t: Throwable?) {
     val ts = LINE_TS_FORMAT.format(LocalDateTime.now())
-    val entry = buildString(message.length + 64) {
+    val entry = buildString(safeMessage.length + 64) {
       append(ts)
       append(" [")
       append(level)
       append("] ")
       append(tag)
       append(": ")
-      append(message)
+      append(safeMessage)
       if (t != null) {
         append('\n')
-        append(t.stackTraceStringCompat())
+        append(sanitizeLogText(t.stackTraceStringCompat()))
       }
       if (!endsWith('\n')) append('\n')
     }
@@ -205,8 +237,23 @@ object AppLog {
       }
     }
 
-    if (file != null) {
-      logChannel.trySend(entry)
+    val currentFile = file
+    if (currentFile != null) {
+      if (!writerStarted) {
+        val dir = logDir
+        val now = System.currentTimeMillis()
+        if (dir != null && now - lastWriterFailureMs >= WRITER_RETRY_COOLDOWN_MS) {
+          synchronized(lock) {
+            val retryFile = file
+            if (!writerStarted && retryFile != null && System.currentTimeMillis() - lastWriterFailureMs >= WRITER_RETRY_COOLDOWN_MS) {
+              startAsyncWriterLocked(dir, retryFile)
+            }
+          }
+        }
+      }
+      if (writerStarted) {
+        logChannel.trySend(entry)
+      }
     }
   }
 }

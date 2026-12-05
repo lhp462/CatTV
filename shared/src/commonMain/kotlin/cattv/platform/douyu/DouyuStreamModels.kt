@@ -13,6 +13,7 @@ data class DouyuBetardResponse(
 data class DouyuBetardRoom(
   @SerialName("room_id") val roomId: JsonElement? = null,
   @SerialName("show_status") val showStatus: JsonElement? = null,
+  @SerialName("videoLoop") val videoLoop: JsonElement? = null,
 )
 
 @Serializable
@@ -34,6 +35,7 @@ data class DouyuH5PlayData(
   @SerialName("rtmp_url") val rtmpUrl: String? = null,
   @SerialName("rtmp_live") val rtmpLive: String? = null,
   @SerialName("rtmp_cdn") val rtmpCdn: String? = null,
+  @SerialName("rate") val rate: Int? = null,
   @SerialName("cdnsWithName") val cdnsWithName: List<DouyuCdnItem>? = null,
   @SerialName("multirates") val multirates: List<DouyuRateItem>? = null,
 )

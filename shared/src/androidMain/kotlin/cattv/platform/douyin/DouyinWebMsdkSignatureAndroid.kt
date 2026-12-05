@@ -52,6 +52,7 @@ internal class DouyinWebMsdkSignatureAndroid(
 
   // Strictly confined to `executor`'s single thread.
   private var warmEngine: QuickJs? = null
+  @Volatile private var engineReady: Boolean = false
 
   private fun loadWebMsSdkJs(): String {
     val cl = appContext.classLoader
@@ -60,33 +61,22 @@ internal class DouyinWebMsdkSignatureAndroid(
     return stream.use { it.readBytes().toString(Charsets.UTF_8) }
   }
 
-  private suspend fun ensureEngineLoaded() {
-    val alreadyReady = withContext(qjsDispatcher) {
-      check(!closed.get()) { "DouyinWebMsdkSignatureAndroid is closed" }
-      warmEngine != null
-    }
-    if (alreadyReady) return
-
-    // Load 636 KB script into a local variable on Dispatchers.IO; do NOT keep it pinned on heap.
-    val script = withContext(Dispatchers.IO) { loadWebMsSdkJs() }
-    withContext(qjsDispatcher) {
-      check(!closed.get()) { "DouyinWebMsdkSignatureAndroid is closed" }
-      if (warmEngine != null) return@withContext
-      val engine = QuickJs.create()
-      try {
-        engine.evaluate(script)
-        warmEngine = engine
-      } catch (t: Throwable) {
-        runCatching { engine.close() }
-        throw t
-      }
-    }
-  }
-
   private suspend fun resetEngineOnQjsThread() {
     withContext(qjsDispatcher) {
       runCatching { warmEngine?.close() }
       warmEngine = null
+      engineReady = false
+    }
+  }
+
+  fun trimMemory() {
+    if (closed.get()) return
+    runCatching {
+      executor.execute {
+        runCatching { warmEngine?.close() }
+        warmEngine = null
+        engineReady = false
+      }
     }
   }
 
@@ -123,10 +113,28 @@ internal class DouyinWebMsdkSignatureAndroid(
   }
 
   private suspend fun evalSignature(expr: String): String {
-    ensureEngineLoaded()
+    // Load 636 KB script on Dispatchers.IO only on cold start; single qjsDispatcher hop when already warm.
+    val scriptToLoad = if (!engineReady) {
+      withContext(Dispatchers.IO) { loadWebMsSdkJs() }
+    } else {
+      null
+    }
     return withContext(qjsDispatcher) {
       check(!closed.get()) { "DouyinWebMsdkSignatureAndroid is closed" }
-      val qjs = warmEngine ?: error("Douyin QuickJS engine unavailable")
+      var qjs = warmEngine
+      if (qjs == null) {
+        val script = scriptToLoad ?: loadWebMsSdkJs()
+        val created = QuickJs.create()
+        try {
+          created.evaluate(script)
+          warmEngine = created
+          engineReady = true
+          qjs = created
+        } catch (t: Throwable) {
+          runCatching { created.close() }
+          throw t
+        }
+      }
       var attempt = 0
       while (attempt < 12) {
         attempt += 1
@@ -146,8 +154,12 @@ internal class DouyinWebMsdkSignatureAndroid(
     val expr = "getMSSDKSignature(${stub.toJsStringLiteral()}, ${userAgent.toJsStringLiteral()})"
 
     return engineMutex.withLock {
-      val first = suspendRunCatching { evalSignature(expr) }.getOrDefault("")
+      check(!closed.get()) { "DouyinWebMsdkSignatureAndroid is closed" }
+      val first = suspendRunCatching { evalSignature(expr) }
+        .onFailure { err -> cattv.util.AppLog.w("CatTV-Douyin", "WebMsSDK signature first attempt failed: ${err.message}") }
+        .getOrDefault("")
       if (first.isNotBlank()) return@withLock first
+      if (closed.get()) error("DouyinWebMsdkSignatureAndroid is closed")
 
       resetEngineOnQjsThread()
       val retry = evalSignature(expr)
@@ -158,6 +170,7 @@ internal class DouyinWebMsdkSignatureAndroid(
 
   override fun close() {
     if (!closed.compareAndSet(false, true)) return
+    engineReady = false
     runCatching {
       executor.execute {
         runCatching { warmEngine?.close() }

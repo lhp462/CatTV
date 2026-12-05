@@ -69,7 +69,6 @@ fun App(
         hasTouchscreen = hwCaps.hasTouchscreen,
         hasCamera = hwCaps.hasCamera,
         isLowSpecDevice = hwCaps.isLowSpecDevice,
-        supportsIdleCardLayerCache = hwCaps.supportsIdleCardLayerCache,
         isLargeLandscape = isLargeLandscape,
         dpadDetected = dpadDetected,
         mode = appState.uiFormFactorMode,

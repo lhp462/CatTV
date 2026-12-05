@@ -7,21 +7,20 @@ import cattv.repo.DouyuQrCode
 import cattv.repo.DouyuQrPollResult
 import cattv.repo.DouyuQrStatus
 import cattv.util.AppLog
+import cattv.util.asIntOrNull
+import cattv.util.asJsonObjectOrNull
+import cattv.util.asStringOrNull
 import cattv.util.suspendRunCatching
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -106,8 +105,14 @@ class DouyuAuthApiAndroid(
     return SharedOkHttp.baseClient.newBuilder()
       .cookieJar(jar)
       .followRedirects(true)
-      .followSslRedirects(true)
+      // Never downgrade HTTPS auth callbacks carrying SessionCookieJar to cleartext HTTP.
+      .followSslRedirects(false)
       .build()
+  }
+
+  private fun isTrustedDouyuHost(host: String): Boolean {
+    val h = host.trim().lowercase()
+    return h == "douyu.com" || h.endsWith(".douyu.com")
   }
 
   private fun trimQrSessions(nowElapsedMs: Long) {
@@ -121,13 +126,7 @@ class DouyuAuthApiAndroid(
       .forEach { qrSessions.remove(it.key, it.value) }
   }
 
-  private fun JsonElement?.stringValueOrNull(): String? {
-    val p = this as? kotlinx.serialization.json.JsonPrimitive ?: return null
-    if (p is JsonNull) return null
-    return p.content
-  }
-
-  suspend fun generateQrCode(): DouyuQrCode {
+  suspend fun generateQrCode(): DouyuQrCode = withContext(Dispatchers.IO) {
     val jar = SessionCookieJar()
     val client = clientForJar(jar)
     val form = FormBody.Builder()
@@ -143,29 +142,31 @@ class DouyuAuthApiAndroid(
 
     val bodyText = client.newCall(req).awaitCancellable().use { resp ->
       if (!resp.isSuccessful) error("斗鱼二维码请求失败: HTTP ${resp.code}")
-      withContext(Dispatchers.IO) { resp.body?.string().orEmpty() }
+      resp.body?.string().orEmpty()
     }
-    val root = json.parseToJsonElement(bodyText).jsonObject
-    val err = root["error"]?.jsonPrimitive?.intOrNull ?: -1
+    val root = json.parseToJsonElement(bodyText).asJsonObjectOrNull() ?: error("斗鱼二维码返回格式错误")
+    val err = root["error"].asIntOrNull() ?: -1
     if (err != 0) {
-      val msg = root["msg"].stringValueOrNull() ?: "error=$err"
+      val msg = root["msg"].asStringOrNull() ?: "error=$err"
       error("斗鱼二维码生成失败: $msg")
     }
-    val data = root["data"]?.jsonObject ?: error("斗鱼二维码返回为空")
-    val qrUrl = data["url"].stringValueOrNull()?.trim().orEmpty()
-    val code = data["code"].stringValueOrNull()?.trim().orEmpty()
+    val data = root["data"].asJsonObjectOrNull() ?: error("斗鱼二维码返回为空")
+    val qrUrl = data["url"].asStringOrNull()?.trim().orEmpty()
+    val code = data["code"].asStringOrNull()?.trim().orEmpty()
     if (qrUrl.isBlank() || code.isBlank()) error("斗鱼二维码内容缺失")
 
     val now = SystemClock.elapsedRealtime()
     qrSessions[code] = QrSession(cookieJar = jar, createdAtElapsedMs = now)
     trimQrSessions(now)
-    return DouyuQrCode(url = qrUrl, code = code)
+    DouyuQrCode(url = qrUrl, code = code)
   }
 
-  suspend fun pollQrCode(code: String): DouyuQrPollResult {
-    val session = qrSessions[code] ?: QrSession(SessionCookieJar(), SystemClock.elapsedRealtime()).also {
-      qrSessions.putIfAbsent(code, it)
+  suspend fun pollQrCode(code: String): DouyuQrPollResult = withContext(Dispatchers.IO) {
+    val nowElapsed = SystemClock.elapsedRealtime()
+    val session = qrSessions.computeIfAbsent(code) {
+      QrSession(SessionCookieJar(), nowElapsed)
     }
+    trimQrSessions(nowElapsed)
     val jar = session.cookieJar
     val client = clientForJar(jar)
 
@@ -181,16 +182,22 @@ class DouyuAuthApiAndroid(
       .header("Referer", LOGIN_REFERER)
       .build()
 
-    val bodyText = client.newCall(req).awaitCancellable().use { resp ->
-      withContext(Dispatchers.IO) { resp.body?.string().orEmpty() }
+    val (httpOk, httpCode, bodyText) = client.newCall(req).awaitCancellable().use { resp ->
+      Triple(resp.isSuccessful, resp.code, resp.body?.string().orEmpty())
     }
-    val root = runCatching { json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
-      ?: return DouyuQrPollResult(status = DouyuQrStatus.Waiting)
+    if (!httpOk) {
+      return@withContext DouyuQrPollResult(
+        status = DouyuQrStatus.Failed,
+        message = "轮询状态异常 (HTTP $httpCode)",
+      )
+    }
+    val root = runCatching { json.parseToJsonElement(bodyText).asJsonObjectOrNull() }.getOrNull()
+      ?: return@withContext DouyuQrPollResult(status = DouyuQrStatus.Waiting)
 
-    val err = root["error"]?.jsonPrimitive?.intOrNull ?: -2
-    val msg = root["msg"].stringValueOrNull()
+    val err = root["error"].asIntOrNull() ?: -2
+    val msg = root["msg"].asStringOrNull()
 
-    return when (err) {
+    when (err) {
       -2 -> DouyuQrPollResult(status = DouyuQrStatus.Waiting, message = msg)
       1 -> DouyuQrPollResult(status = DouyuQrStatus.Scanned, message = msg)
       -1 -> {
@@ -198,33 +205,37 @@ class DouyuAuthApiAndroid(
         DouyuQrPollResult(status = DouyuQrStatus.Expired, message = msg ?: "二维码已过期")
       }
       0 -> {
-        val dataObj = root["data"] as? kotlinx.serialization.json.JsonObject
-        val callbackUrlRaw = dataObj?.get("url").stringValueOrNull()?.trim().orEmpty()
+        val dataObj = root["data"].asJsonObjectOrNull()
+        val callbackUrlRaw = dataObj?.get("url").asStringOrNull()?.trim().orEmpty()
         if (callbackUrlRaw.isNotBlank()) {
           val normalizedCallback = when {
-            callbackUrlRaw.startsWith("http://") || callbackUrlRaw.startsWith("https://") -> callbackUrlRaw
+            callbackUrlRaw.startsWith("https://", ignoreCase = true) -> callbackUrlRaw
+            callbackUrlRaw.startsWith("http://", ignoreCase = true) -> "https://" + callbackUrlRaw.substring(7)
             callbackUrlRaw.startsWith("//") -> "https:$callbackUrlRaw"
             else -> "https://passport.douyu.com/${callbackUrlRaw.trimStart('/')}"
           }
-          val finalCallback = if (normalizedCallback.contains("callback=")) {
-            normalizedCallback
+          val parsedCb = normalizedCallback.toHttpUrlOrNull()
+          if (parsedCb == null || !parsedCb.isHttps || !isTrustedDouyuHost(parsedCb.host)) {
+            AppLog.w("CatTV-DouyuAuth", "blocked untrusted callback host=${parsedCb?.host}")
           } else {
-            val sep = if (normalizedCallback.contains("?")) "&" else "?"
-            "${normalizedCallback}${sep}callback=appClient_json_callback"
-          }
-          suspendRunCatching {
-            val cbReq = Request.Builder()
-              .url(finalCallback)
-              .get()
-              .header("User-Agent", UA)
-              .header("Referer", LOGIN_REFERER)
-              .build()
-            client.newCall(cbReq).awaitCancellable().use { resp ->
-              // Drain body so connection returns cleanly to pool and all Set-Cookie headers are processed.
-              withContext(Dispatchers.IO) { resp.body?.string() }
+            val finalCallbackUrl = if (parsedCb.queryParameter("callback") != null) {
+              parsedCb
+            } else {
+              parsedCb.newBuilder().addQueryParameter("callback", "appClient_json_callback").build()
             }
-          }.onFailure { e ->
-            AppLog.w("CatTV-DouyuAuth", "callback exchange error: ${e.message}")
+            suspendRunCatching {
+              val cbReq = Request.Builder()
+                .url(finalCallbackUrl)
+                .get()
+                .header("User-Agent", UA)
+                .header("Referer", LOGIN_REFERER)
+                .build()
+              client.newCall(cbReq).awaitCancellable().use { resp ->
+                resp.body?.string()
+              }
+            }.onFailure { e ->
+              AppLog.w("CatTV-DouyuAuth", "callback exchange error: ${e.message}")
+            }
           }
         }
 

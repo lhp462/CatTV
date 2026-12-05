@@ -20,6 +20,7 @@ import androidx.annotation.OptIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -28,6 +29,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -75,7 +77,10 @@ import coil.Coil
 import cattv.net.CdnHealthTracker
 import cattv.net.SharedOkHttp
 import cattv.ui.system.DeviceMediaCapabilities
-import cattv.ui.system.isLowSpecAndroidDevice
+import cattv.ui.system.DeviceMemoryTier
+import cattv.ui.system.LocalDeviceProfile
+import cattv.ui.system.deviceMemoryTier
+import cattv.ui.system.isSystemAndroidTv
 import cattv.util.AppLog
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -161,6 +166,7 @@ private class CatTvVideoRenderer(
   maxDroppedFramesToNotify: Int,
   private val colorSafeActive: Boolean,
   private val sharpenPipelineActive: Boolean,
+  private val softwareDecodeActive: Boolean,
 ) : MediaCodecVideoRenderer(
   context,
   codecAdapterFactory,
@@ -183,7 +189,8 @@ private class CatTvVideoRenderer(
     val isHdr = ColorInfo.isTransferHdr(ci)
     val stripColorInfo = ci != null && (
       // MStar legacy OMX HALs mis-apply explicit SDR color-range/standard keys on live streams.
-      (!isHdr && DeviceMediaCapabilities.hasLegacyMstarOmx) ||
+      // Only apply when hardware decoding is active so software decoders keep accurate color metadata.
+      (!isHdr && !softwareDecodeActive && DeviceMediaCapabilities.hasLegacyMstarOmx) ||
         // On Android 8-11 in Color-Safe mode, uncalibrated live HDR streams lacking mastering metadata
         // trigger 500-2000 nit HDR panel spikes; strip HDR static/transfer hints so output stays SDR-safe.
         (isHdr && colorSafeActive && Build.VERSION.SDK_INT < Build.VERSION_CODES.S && ci.hdrStaticInfo == null)
@@ -219,6 +226,7 @@ private class CatTvRenderersFactory(
   context: Context,
   private val colorSafeActive: Boolean,
   private val sharpenPipelineActive: Boolean,
+  private val softwareDecodeActive: Boolean,
 ) : DefaultRenderersFactory(context) {
   override fun buildVideoRenderers(
     context: Context,
@@ -242,6 +250,7 @@ private class CatTvRenderersFactory(
         maxDroppedFramesToNotify = MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
         colorSafeActive = colorSafeActive,
         sharpenPipelineActive = sharpenPipelineActive,
+        softwareDecodeActive = softwareDecodeActive,
       ),
     )
   }
@@ -446,7 +455,13 @@ private class LeanVideoSurfaceContainer(
         }
       }
       VideoScaleMode.CropZoom -> {
-        if (deformation > 0f) {
+        if (!useTextureView) {
+          // SurfaceView's SurfaceFlinger layer is not clipped by ancestor clipChildren, so expanding beyond
+          // parentW/parentH bleeds over portrait chat panels. Keep SurfaceView bounded and rely on Media3's
+          // C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING instead.
+          targetW = parentW
+          targetH = parentH
+        } else if (deformation > 0f) {
           targetW = (parentH * aspect).roundToInt().coerceAtLeast(1)
         } else {
           targetH = (parentW / aspect).roundToInt().coerceAtLeast(1)
@@ -479,7 +494,7 @@ private fun buildStreamHeaders(url: String): Map<String, String> = buildMap {
 
 private fun isDouyinStreamUrl(url: String): Boolean {
   val u = url.lowercase()
-  return "douyin" in u || "amemv" in u || "bytefcdn" in u || "ttlivecdn" in u || "ecombdimg" in u || "bytedance" in u || "byteimg" in u
+  return "douyin" in u || "amemv" in u || "bytefcdn" in u || "ttlivecdn" in u || "ecombdimg" in u || "bytedance" in u || "byteimg" in u || "snssdk" in u
 }
 
 private fun isHlsManifestUrl(url: String): Boolean {
@@ -563,10 +578,18 @@ actual fun StreamPlayer(
   modifier: Modifier,
 ) {
   val context = LocalContext.current
-  val isLowSpec = remember(context) { isLowSpecAndroidDevice(context) }
+  val deviceProfile = LocalDeviceProfile.current
+  val memoryTier = remember(context) { deviceMemoryTier(context) }
+  val isLowSpec = memoryTier == DeviceMemoryTier.Low
+  val isSystemTv = remember(context, deviceProfile.isSystemTv) {
+    deviceProfile.isSystemTv || isSystemAndroidTv(context)
+  }
   var measuredAspect by remember { mutableFloatStateOf(16f / 9f) }
   var casFallbackDisabled by remember { mutableStateOf(false) }
-  var internalSoftwareFallback by remember(url, renderMode) { mutableStateOf(false) }
+  // Key on (renderMode, codecResetGeneration) rather than `url` so URL rotations / self-heal reloads
+  // preserve software fallback, while an explicit codec reset (e.g. HEVC -> AVC downgrade) gives the
+  // new hardware decoder a fresh chance before PlayerScreen latches `forceSoftwareDecode = true`.
+  var internalSoftwareFallback by remember(renderMode, codecResetGeneration) { mutableStateOf(false) }
 
   // Reset GPU fallback flag if user explicitly turns enhancement Off and back On later.
   LaunchedEffect(sharpenMode) {
@@ -584,12 +607,16 @@ actual fun StreamPlayer(
     softwareDecodeActive -> true
     renderMode == VideoRenderMode.ColorSafe -> true
     renderMode == VideoRenderMode.SurfaceDirect -> false
-    else -> DeviceMediaCapabilities.shouldUseColorSafeByDefault(isLowSpec)
+    else -> DeviceMediaCapabilities.shouldUseColorSafeByDefault(isLowSpec = isLowSpec, isSystemTv = isSystemTv)
   }
+  val useTextureView = colorSafeRenderActive ||
+    softwareDecodeActive ||
+    (sharpenPipelineActive && scaleMode == VideoScaleMode.CropZoom)
 
-  // Keep Window in standard SDR/default color mode so HDR-capable TVs never get stuck in boosted wide-gamut/HDR UI state,
-  // and restore the prior colorMode cleanly on dispose.
+  // Only force Window into standard SDR color mode when Color-Safe rendering is active, preserving native
+  // wide-color / HDR output in SurfaceDirect mode on OLED phones and calibrated HDR TVs.
   DisposableEffect(context, colorSafeRenderActive) {
+    if (!colorSafeRenderActive) return@DisposableEffect onDispose {}
     val win = context.findHostActivity()?.window
     val priorColorMode = runCatching { win?.colorMode }.getOrNull()
     runCatching {
@@ -609,8 +636,9 @@ actual fun StreamPlayer(
   val casEffect = remember {
     CasSharpenGlEffect(effectiveSharpenMode.shaderModeId, effectiveSharpenMode.sharpness)
   }
-  casEffect.modeId = effectiveSharpenMode.shaderModeId
-  casEffect.sharpness = effectiveSharpenMode.sharpness
+  SideEffect {
+    casEffect.updateConfig(effectiveSharpenMode.shaderModeId, effectiveSharpenMode.sharpness)
+  }
 
   val byteCounter = remember { ByteCounterTransferListener() }
   val statsHolder = remember { MutablePlaybackStatsHolder() }
@@ -621,6 +649,7 @@ actual fun StreamPlayer(
   val effectiveSharpenModeLatest by rememberUpdatedState(effectiveSharpenMode)
   val sharpenActiveLatest by rememberUpdatedState(sharpenPipelineActive)
   val softwareDecodeLatest by rememberUpdatedState(softwareDecodeActive)
+  val useTextureViewLatest by rememberUpdatedState(useTextureView)
   val refreshUrlLatest by rememberUpdatedState(refreshStreamUrl)
   val onBufferingUpdated by rememberUpdatedState(onBufferingChanged)
   val onAspectUpdated by rememberUpdatedState(onVideoAspectRatioChanged)
@@ -641,16 +670,26 @@ actual fun StreamPlayer(
   // Only recreate ExoPlayer when codecResetGeneration changes, OR when switching between SurfaceDirect / ColorSafe / SoftwareSafe / GPU enhance.
   // Toggling between `去色带` <-> `标准锐化` <-> `FSR超分` updates shader uniforms on the very next frame with zero reconnect!
   val playerInstance = remember(context, codecResetGeneration, sharpenPipelineActive, colorSafeRenderActive, softwareDecodeActive) {
-    val targetBufferBytes = if (isLowSpec) 12 * 1024 * 1024 else 28 * 1024 * 1024
-    val maxBufferMs = if (isLowSpec) 12_000 else 16_000
+    val targetBufferBytes = when (memoryTier) {
+      DeviceMemoryTier.Low -> 12 * 1024 * 1024
+      DeviceMemoryTier.Standard -> 24 * 1024 * 1024
+      DeviceMemoryTier.High -> 32 * 1024 * 1024
+    }
+    val maxBufferMs = when (memoryTier) {
+      DeviceMemoryTier.Low -> 12_000
+      DeviceMemoryTier.Standard -> 16_000
+      DeviceMemoryTier.High -> 18_000
+    }
 
     val loadControl = DefaultLoadControl.Builder()
       .setAllocator(DefaultAllocator(/* trimOnReset = */ true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
       .setBufferDurationsMs(
         /* minBufferMs = */ 4_000,
         /* maxBufferMs = */ maxBufferMs,
-        /* bufferForPlaybackMs = */ 1_000,
-        /* bufferForPlaybackAfterRebufferMs = */ 1_800,
+        // Keep initial playback threshold inside the 1.00x adaptive-speed deadband (0.8s..5.5s) so live
+        // streams start at native 1.00x without immediately tripping 0.97x Sonic audio resampling.
+        /* bufferForPlaybackMs = */ 1_500,
+        /* bufferForPlaybackAfterRebufferMs = */ 2_000,
       )
       .setTargetBufferBytes(targetBufferBytes)
       .setPrioritizeTimeOverSizeThresholds(true)
@@ -661,6 +700,7 @@ actual fun StreamPlayer(
       context = context,
       colorSafeActive = colorSafeRenderActive,
       sharpenPipelineActive = sharpenPipelineActive,
+      softwareDecodeActive = softwareDecodeActive,
     )
       .setEnableDecoderFallback(true)
       .setMediaCodecSelector(CatTvMediaCodecSelector(preferSoftwareVideo = softwareDecodeActive))
@@ -713,6 +753,17 @@ actual fun StreamPlayer(
     }
   }
 
+  LaunchedEffect(player, scaleMode, useTextureView) {
+    // When using SurfaceView in CropZoom mode, delegate center-crop to MediaCodec/SurfaceView video scaling
+    // so SurfaceFlinger never bleeds outside the container bounds.
+    val mode = if (!useTextureView && scaleMode == VideoScaleMode.CropZoom) {
+      C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+    } else {
+      C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+    }
+    runCatching { player.videoScalingMode = mode }
+  }
+
   LaunchedEffect(player, url, liveMode, reloadNonce) {
     onBufferingUpdated(true)
     byteCounter.reset()
@@ -727,11 +778,17 @@ actual fun StreamPlayer(
     val useSeamlessFlvRelay = liveMode && refreshUrlLatest != null && isLiveHttpFlvUrl(url)
 
     val mediaSource = if (useSeamlessFlvRelay) {
+      val standbyBufferLimitBytes = when (memoryTier) {
+        DeviceMemoryTier.Low -> 4 * 1024 * 1024
+        DeviceMemoryTier.Standard -> 8 * 1024 * 1024
+        DeviceMemoryTier.High -> 10 * 1024 * 1024
+      }
       val relayFactory = DataSource.Factory {
         SeamlessFlvRelayDataSource(
           initialUrl = url,
           requestHeaders = headers,
           proactiveRenewIntervalMs = proactiveRenewIntervalMs,
+          maxStandbyBufferBytes = standbyBufferLimitBytes,
           refreshStreamUrl = { rotateLine -> refreshUrlLatest?.invoke(rotateLine) },
         ).apply {
           addTransferListener(byteCounter)
@@ -790,8 +847,8 @@ actual fun StreamPlayer(
 
   // Smooth Micro-Speed Live Buffer Control for HTTP-FLV / progressive live streams:
   // (HLS streams already use ExoPlayer's LiveConfiguration DefaultLivePlaybackSpeedControl; avoiding double control prevents oscillation!)
-  // Keeps speed strictly 1.00x during healthy 1.8s-4.5s buffer (locking 1:1 60fps cadence),
-  // gently slows to 0.97x when buffer < 1.2s to prevent rebuffer stalls, and speeds to 1.04x when buffer > 4.8s to eliminate latency drift.
+  // Keeps speed strictly 1.00x during healthy 0.8s-5.5s buffer (with a 4.5s startup grace window after STATE_READY
+  // so 1.5s bufferForPlaybackMs never triggers immediate 0.97x Sonic audio resampling or breaks 60Hz frame pacing).
   LaunchedEffect(player, url, liveMode, reloadNonce) {
     // Always reset speed to 1.0f on channel switch / reload across ALL stream types so prior 0.97x/1.04x never sticks.
     runCatching {
@@ -804,6 +861,7 @@ actual fun StreamPlayer(
       return@LaunchedEffect
     }
     var currentSpeed = 1.0f
+    var firstReadyAtMs = 0L
     while (isActive) {
       delay(1_200L)
       val audioMime = player.audioFormat?.sampleMimeType
@@ -812,18 +870,29 @@ actual fun StreamPlayer(
           audioMime.equals(MimeTypes.AUDIO_E_AC3, ignoreCase = true) ||
           audioMime.equals(MimeTypes.AUDIO_E_AC3_JOC, ignoreCase = true)
       if (player.playbackState != Player.STATE_READY || !player.playWhenReady || isBitStreamPassthroughAudio) {
+        if (player.playbackState != Player.STATE_READY) {
+          firstReadyAtMs = 0L
+        }
         if (currentSpeed != 1.0f) {
           currentSpeed = 1.0f
           runCatching { player.playbackParameters = PlaybackParameters(1.0f) }
         }
         continue
       }
+      val nowMs = SystemClock.elapsedRealtime()
+      if (firstReadyAtMs == 0L) {
+        firstReadyAtMs = nowMs
+      }
+      // Allow initial live-edge buffer to settle before engaging micro-speed adjustments.
+      if (nowMs - firstReadyAtMs < 4_500L) {
+        continue
+      }
       val bufferedMs = player.totalBufferedDuration.coerceAtLeast(0L)
       val targetSpeed = when {
-        bufferedMs < 1_200L -> 0.97f
-        bufferedMs > 4_800L -> 1.04f
-        currentSpeed < 1.0f && bufferedMs < 2_200L -> 0.97f
-        currentSpeed > 1.0f && bufferedMs > 3_100L -> 1.04f
+        bufferedMs < 800L -> 0.97f
+        bufferedMs > 5_500L -> 1.04f
+        currentSpeed < 1.0f && bufferedMs < 1_600L -> 0.97f
+        currentSpeed > 1.0f && bufferedMs > 3_500L -> 1.04f
         else -> 1.0f
       }
       if (targetSpeed != currentSpeed) {
@@ -1133,9 +1202,11 @@ actual fun StreamPlayer(
         if (vFormat != null) {
           val fpsInt = if (vFormat.frameRate > 0f) vFormat.frameRate.roundToInt() else 0
           statsHolder.containerDeclaredFps = fpsInt
+          val nextW = if (vFormat.width > 0) vFormat.width else statsHolder.stats.width
+          val nextH = if (vFormat.height > 0) vFormat.height else statsHolder.stats.height
           val updated = statsHolder.stats.copy(
-            width = vFormat.width.coerceAtLeast(0),
-            height = vFormat.height.coerceAtLeast(0),
+            width = nextW,
+            height = nextH,
             fps = if (fpsInt > 0) fpsInt else statsHolder.stats.fps,
             codec = formatCodecShortName(vFormat.sampleMimeType, vFormat.codecs),
             colorSafeActive = colorSafeRenderActive,
@@ -1170,12 +1241,35 @@ actual fun StreamPlayer(
         syncKeepScreenOn()
         AppLog.i(
           "CatTV-Player",
-          "rendered first frame url=${redactStreamUrlForLog(currentUrl)} sharpen=$effectiveSharpenModeLatest swDecode=$softwareDecodeLatest render=${if (colorSafeRenderActive) "TextureView(ColorSafe)" else "SurfaceView(Direct)"}",
+          "rendered first frame url=${redactStreamUrlForLog(currentUrl)} sharpen=$effectiveSharpenModeLatest swDecode=$softwareDecodeLatest render=${
+            when {
+              colorSafeRenderActive -> "TextureView(ColorSafe)"
+              useTextureViewLatest -> "TextureView(SharpenCrop)"
+              else -> "SurfaceView(Direct)"
+            }
+          }",
         )
       }
     }
 
-    val lifecycleOwner = context.findLifecycleOwner()
+    player.addListener(listener)
+    syncKeepScreenOn()
+    onDispose {
+      player.removeListener(listener)
+      surfaceHolder.container?.let { c ->
+        if (c.boundPlayer === player) {
+          c.detachFromPlayer()
+        }
+      }
+      player.release()
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  val composeLifecycleOwner = LocalLifecycleOwner.current
+
+  DisposableEffect(player, composeLifecycleOwner) {
+    val lifecycleOwner = composeLifecycleOwner ?: context.findLifecycleOwner()
     var pausedByLifecycle = false
     val lifecycleObserver = LifecycleEventObserver { _, event ->
       when (event) {
@@ -1206,30 +1300,21 @@ actual fun StreamPlayer(
       }
     }
 
-    player.addListener(listener)
     lifecycleOwner?.lifecycle?.addObserver(lifecycleObserver)
-    syncKeepScreenOn()
     onDispose {
       lifecycleOwner?.lifecycle?.removeObserver(lifecycleObserver)
-      player.removeListener(listener)
-      surfaceHolder.container?.let { c ->
-        if (c.boundPlayer === player) {
-          c.detachFromPlayer()
-        }
-      }
-      player.release()
     }
   }
 
   AndroidView(
     modifier = modifier,
     factory = { ctx ->
-      LeanVideoSurfaceContainer(ctx, initialUseTextureView = colorSafeRenderActive).apply {
+      LeanVideoSurfaceContainer(ctx, initialUseTextureView = useTextureView).apply {
         surfaceHolder.container = this
         this.scaleMode = scaleMode
         this.videoAspectRatio = measuredAspect
         this.keepScreenOn = keepScreenOnActive
-        this.bind(player = player, wantTextureView = colorSafeRenderActive)
+        this.bind(player = player, wantTextureView = useTextureView)
       }
     },
     update = { container ->
@@ -1237,7 +1322,7 @@ actual fun StreamPlayer(
       container.scaleMode = scaleMode
       container.videoAspectRatio = measuredAspect
       container.keepScreenOn = keepScreenOnActive
-      container.bind(player = player, wantTextureView = colorSafeRenderActive)
+      container.bind(player = player, wantTextureView = useTextureView)
     },
     onRelease = { container ->
       container.detachFromPlayer()

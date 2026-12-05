@@ -44,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -105,21 +106,36 @@ fun PlatformCatalogView(
   var showSecondaryPickerDialog by remember { mutableStateOf(false) }
   var quickFollowTarget by remember { mutableStateOf<Streamer?>(null) }
   val restoreFocusRequester = remember { FocusRequester() }
+  val firstRoomFocusRequester = remember { FocusRequester() }
   val targetRestoreKey = appState.lastFocusedStreamerKey
 
   val restoreIndex = remember(rooms, targetRestoreKey) {
     if (targetRestoreKey == null) -1
     else rooms.indexOfFirst { appState.streamerKey(it) == targetRestoreKey }
   }
+  val firstVisibleIndex by remember(gridState, isTv) {
+    derivedStateOf { if (isTv) gridState.firstVisibleItemIndex else 0 }
+  }
+  val fallbackVisibleIndex = if (rooms.isEmpty()) -1 else firstVisibleIndex.coerceIn(0, rooms.lastIndex)
 
   LaunchedEffect(isTv, loading, restoreIndex, targetRestoreKey) {
     if (!isTv || loading || targetRestoreKey == null) return@LaunchedEffect
     if (restoreIndex >= 0) {
       withFrameNanos { }
       delay(35)
-      runCatching { restoreFocusRequester.requestFocus() }
+      val focused = runCatching {
+        restoreFocusRequester.requestFocus()
+        true
+      }.getOrDefault(false)
+      if (!focused && fallbackVisibleIndex >= 0) {
+        runCatching { firstRoomFocusRequester.requestFocus() }
+      }
       appState.consumeLastFocusedStreamerKey(targetRestoreKey)
-    } else if (rooms.isNotEmpty()) {
+    } else if (fallbackVisibleIndex >= 0) {
+      // Watched room went offline or left the current page: route focus cleanly to the first visible card.
+      withFrameNanos { }
+      delay(35)
+      runCatching { firstRoomFocusRequester.requestFocus() }
       appState.consumeLastFocusedStreamerKey(targetRestoreKey)
     }
   }
@@ -127,16 +143,11 @@ fun PlatformCatalogView(
   if (showSecondaryPickerDialog && secondaryCategories.isNotEmpty()) {
     TvCategoryPickerDialog(
       title = "选择 $platformTitle 分类",
-      items = secondaryCategories.map { item ->
-        TvCategoryPickerItem(
-          key = item.key,
-          label = item.label,
-          selected = item.key == selectedSecondaryKey,
-          onClick = {
-            onSelectSecondary(item.key)
-            showSecondaryPickerDialog = false
-          },
-        )
+      items = secondaryCategories,
+      selectedKey = selectedSecondaryKey,
+      onSelect = { key ->
+        onSelectSecondary(key)
+        showSecondaryPickerDialog = false
       },
       onDismissRequest = { showSecondaryPickerDialog = false },
     )
@@ -290,6 +301,7 @@ fun PlatformCatalogView(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Row(
+            modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
@@ -304,9 +316,11 @@ fun PlatformCatalogView(
               color = MaterialTheme.colorScheme.primary,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
-              modifier = Modifier.clickable(enabled = secondaryCategories.isNotEmpty()) {
-                showSecondaryPickerDialog = true
-              },
+              modifier = Modifier
+                .weight(1f, fill = false)
+                .clickable(enabled = secondaryCategories.isNotEmpty()) {
+                  showSecondaryPickerDialog = true
+                },
             )
             if (secondaryCategories.isNotEmpty()) {
               IconButton(onClick = { showSecondaryPickerDialog = true }) {
@@ -397,8 +411,13 @@ fun PlatformCatalogView(
             }
           }
         } else {
-          items(rooms.size, key = { rooms[it].roomId }, span = { GridItemSpan(1) }) { index ->
+          items(rooms.size, key = { "${rooms[it].platform.name}:${rooms[it].roomId}" }, span = { GridItemSpan(1) }) { index ->
             val streamer = rooms[index]
+            val focusMod = when {
+              index == restoreIndex -> Modifier.focusRequester(restoreFocusRequester)
+              index == fallbackVisibleIndex -> Modifier.focusRequester(firstRoomFocusRequester)
+              else -> Modifier
+            }
             StreamerCard(
               streamer = streamer,
               followed = appState.isFollowed(streamer),
@@ -409,9 +428,8 @@ fun PlatformCatalogView(
                   playlist = rooms,
                 )
               },
-              onToggleFollow = { appState.toggleFollow(streamer) },
               onMenuAction = if (isTv) ({ quickFollowTarget = streamer }) else null,
-              modifier = if (index == restoreIndex) Modifier.focusRequester(restoreFocusRequester) else Modifier,
+              modifier = focusMod,
             )
           }
 
@@ -468,16 +486,10 @@ fun CatalogStreamerQuickFollowDialog(
   val firstFocusRequester = remember { FocusRequester() }
   var dialogHasFocus by remember { mutableStateOf(false) }
 
-  LaunchedEffect(Unit) {
-    repeat(12) { attempt ->
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      runCatching { firstFocusRequester.requestFocus() }
-      withFrameNanos { }
-      if (dialogHasFocus) return@LaunchedEffect
-      delay(if (attempt < 5) 20L else 35L)
-    }
-  }
+  TvDialogFocusEffect(
+    primary = firstFocusRequester,
+    hasFocus = { dialogHasFocus },
+  )
 
   Dialog(onDismissRequest = onDismiss) {
     CatTvDialogCard(

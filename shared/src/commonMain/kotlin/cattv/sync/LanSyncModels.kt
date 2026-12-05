@@ -9,7 +9,9 @@ const val LAN_SYNC_HTTP_PATH: String = "/cattv-sync"
 const val LAN_SYNC_PAYLOAD_PATH: String = "/cattv-sync/payload"
 const val LAN_SYNC_DEFAULT_TOKEN: String = "cattv"
 const val LAN_SYNC_MAX_BODY_BYTES: Int = 2 * 1024 * 1024
-const val LAN_SYNC_IDLE_TIMEOUT_MS: Long = 15 * 60_000L
+const val LAN_SYNC_IDLE_TIMEOUT_MS: Long = 10 * 60_000L
+const val LAN_SYNC_MAX_LIFETIME_MS: Long = 15 * 60_000L
+const val LAN_SYNC_MAX_FAILED_AUTH: Int = 5
 
 @Serializable
 data class LanSyncSource(

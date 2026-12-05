@@ -2,38 +2,34 @@ package cattv.platform.huya
 
 import cattv.model.Platform
 import cattv.model.Streamer
+import cattv.util.asJsonArrayOrNull
+import cattv.util.asJsonObjectOrNull
+import cattv.util.asJsonPrimitiveOrNull
+import cattv.util.asLongOrNull
+import cattv.util.asStringOrNull
 import cattv.util.normalizeHttpUrl
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
 import io.ktor.client.request.parameter
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.isSuccess
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
 
 class HuyaSearchApiAndroid(
   private val client: HttpClient,
 ) {
   private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-  private fun JsonElement?.stringValueOrNull(): String? {
-    val p = this as? kotlinx.serialization.json.JsonPrimitive ?: return null
-    if (p is JsonNull) return null
-    return p.content
-  }
-
-  suspend fun searchAnchors(keyword: String, page: Int = 1): List<Streamer> {
+  suspend fun searchAnchors(keyword: String, page: Int = 1): List<Streamer> = withContext(Dispatchers.IO) {
     val trimmed = keyword.trim()
-    if (trimmed.isEmpty()) return emptyList()
+    if (trimmed.isEmpty()) return@withContext emptyList()
 
     val start = ((page - 1).coerceAtLeast(0) * 20).toString()
-    val text = client.get("https://search.cdn.huya.com/") {
+    val resp = client.get("https://search.cdn.huya.com/") {
       parameter("m", "Search")
       parameter("do", "getSearchContent")
       parameter("q", trimmed)
@@ -44,26 +40,31 @@ class HuyaSearchApiAndroid(
       parameter("rows", "20")
       parameter("start", start)
       headers {
-        append("User-Agent", "Mozilla/5.0")
+        set("User-Agent", "Mozilla/5.0")
         append("Referer", "https://www.huya.com/search/")
         append("Origin", "https://www.huya.com")
         append("Accept", "*/*")
       }
-    }.bodyAsText()
+    }
+    if (!resp.status.isSuccess()) return@withContext emptyList()
+    val text = resp.bodyAsText()
 
-    val root = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return emptyList()
-    val docs = root["response"]?.jsonObject?.get("1")?.jsonObject?.get("docs")?.jsonArray ?: return emptyList()
+    val root = runCatching { json.parseToJsonElement(text).asJsonObjectOrNull() }.getOrNull()
+      ?: return@withContext emptyList()
+    val docs = root["response"].asJsonObjectOrNull()
+      ?.get("1").asJsonObjectOrNull()
+      ?.get("docs").asJsonArrayOrNull()
+      ?: return@withContext emptyList()
 
-    return docs.mapNotNull { el ->
-      val obj = el.jsonObject
-      val roomId = (obj["room_id"]?.jsonPrimitive?.longOrNull ?: obj["room_id"].stringValueOrNull()?.toLongOrNull())?.toString().orEmpty()
+    docs.mapNotNull { el ->
+      val obj = el.asJsonObjectOrNull() ?: return@mapNotNull null
+      val roomId = (obj["room_id"].asLongOrNull() ?: obj["room_id"].asStringOrNull()?.toLongOrNull())?.toString().orEmpty()
       if (roomId.isBlank() || roomId == "0") return@mapNotNull null
-      val avatar = normalizeHttpUrl(obj["game_avatarUrl180"].stringValueOrNull())
-      val name = obj["game_nick"].stringValueOrNull().orEmpty()
-      val title = obj["live_intro"].stringValueOrNull().orEmpty()
-      val live = obj["gameLiveOn"]?.jsonPrimitive?.content?.toBooleanStrictOrNull()
-        ?: obj["gameLiveOn"]?.jsonPrimitive?.booleanOrNull
-        ?: false
+      val avatar = normalizeHttpUrl(obj["game_avatarUrl180"].asStringOrNull())
+      val name = obj["game_nick"].asStringOrNull().orEmpty()
+      val title = obj["live_intro"].asStringOrNull().orEmpty()
+      val livePrim = obj["gameLiveOn"].asJsonPrimitiveOrNull()
+      val live = livePrim?.content?.toBooleanStrictOrNull() ?: livePrim?.booleanOrNull ?: false
 
       Streamer(
         platform = Platform.Huya,

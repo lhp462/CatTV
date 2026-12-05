@@ -2,49 +2,50 @@ package cattv.platform.huya
 
 import cattv.model.Platform
 import cattv.model.Streamer
+import cattv.util.asJsonArrayOrNull
+import cattv.util.asJsonObjectOrNull
+import cattv.util.asLongOrNull
+import cattv.util.asStringOrNull
 import cattv.util.formatViewerCountWanIfNeeded
 import cattv.util.normalizeHttpUrl
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
+import io.ktor.client.request.parameter
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.isSuccess
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
 
 class HuyaLiveListApiAndroid(
   private val client: HttpClient,
 ) {
   private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-  private fun JsonElement?.stringValueOrNull(): String? {
-    val p = this as? kotlinx.serialization.json.JsonPrimitive ?: return null
-    if (p is JsonNull) return null
-    return p.content
-  }
+  suspend fun fetchLiveList(gid: String, page: Int, pageSize: Int): List<Streamer> = withContext(Dispatchers.IO) {
+    val resp = client.get("https://live.huya.com/liveHttpUI/getLiveList") {
+      parameter("iGid", gid)
+      parameter("iPageNo", page)
+      parameter("iPageSize", pageSize)
+      headers { set("User-Agent", "Mozilla/5.0") }
+    }
+    if (!resp.status.isSuccess()) error("虎牙列表请求失败: HTTP ${resp.status.value}")
+    val text = resp.bodyAsText()
 
-  suspend fun fetchLiveList(gid: String, page: Int, pageSize: Int): List<Streamer> {
-    val url = "https://live.huya.com/liveHttpUI/getLiveList?iGid=$gid&iPageNo=$page&iPageSize=$pageSize"
-    val text = client.get(url) {
-      headers { append("User-Agent", "Mozilla/5.0") }
-    }.bodyAsText()
+    val root = json.parseToJsonElement(text).asJsonObjectOrNull() ?: return@withContext emptyList()
+    val vList = (root["vList"] ?: root["data"].asJsonObjectOrNull()?.get("vList")).asJsonArrayOrNull()
+      ?: return@withContext emptyList()
 
-    val root = json.parseToJsonElement(text).jsonObject
-    val vList = (root["vList"] ?: root["data"]?.jsonObject?.get("vList"))?.jsonArray ?: return emptyList()
-
-    return vList.mapNotNull { el ->
-      val obj = el.jsonObject
-      val roomId = obj["lProfileRoom"]?.jsonPrimitive?.longOrNull?.toString().orEmpty()
+    vList.mapNotNull { el ->
+      val obj = el.asJsonObjectOrNull() ?: return@mapNotNull null
+      val roomId = obj["lProfileRoom"].asLongOrNull()?.toString().orEmpty()
       if (roomId.isBlank()) return@mapNotNull null
-      val nickname = obj["sNick"].stringValueOrNull().orEmpty()
-      val title = obj["sIntroduction"].stringValueOrNull().orEmpty()
-      val avatar = normalizeHttpUrl(obj["sAvatar180"].stringValueOrNull())
-      val cover = normalizeHttpUrl(obj["sScreenshot"].stringValueOrNull())
-      val userCount = obj["lUserCount"]?.jsonPrimitive?.longOrNull ?: 0L
+      val nickname = obj["sNick"].asStringOrNull().orEmpty()
+      val title = obj["sIntroduction"].asStringOrNull().orEmpty()
+      val avatar = normalizeHttpUrl(obj["sAvatar180"].asStringOrNull())
+      val cover = normalizeHttpUrl(obj["sScreenshot"].asStringOrNull())
+      val userCount = obj["lUserCount"].asLongOrNull() ?: 0L
       val viewerStr = formatViewerCountWanIfNeeded(userCount.toString())
 
       Streamer(

@@ -501,7 +501,10 @@ private fun UpdateSectionCard(
           label = "重新检查",
           selected = false,
           leadingIcon = Icons.Default.Refresh,
-          onClick = { updateSession.checkForUpdate(manual = true) },
+          onClick = {
+            if (isTv) runCatching { primaryFocusRequester.requestFocus() }
+            updateSession.checkForUpdate(manual = true)
+          },
           modifier = Modifier.onFocusChanged { secondaryFocused = it.isFocused || it.hasFocus },
         )
       }

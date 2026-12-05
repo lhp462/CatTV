@@ -1,28 +1,40 @@
 package cattv.platform.bilibili
 
+import android.os.SystemClock
 import cattv.net.CdnHealthTracker
 import cattv.ui.system.DeviceMediaCapabilities
 import cattv.util.AppLog
+import cattv.util.asIntOrNull
+import cattv.util.asJsonArrayOrNull
+import cattv.util.asJsonObjectOrNull
+import cattv.util.asLongOrNull
+import cattv.util.asStringOrNull
+import cattv.util.sanitizeRoomIdSegment
 import cattv.util.suspendRunCatching
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.headers
+import io.ktor.client.request.parameter
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.isSuccess
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
 
 class BilibiliStreamUrlResolverAndroid(
   private val client: HttpClient,
   private val cookieProvider: () -> String?,
 ) {
   private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+  private data class CachedMaxQn(
+    val qn: Int,
+    val cachedAtElapsedMs: Long,
+  )
+
+  private val maxSdrQnCache = ConcurrentHashMap<String, CachedMaxQn>()
 
   private data class Candidate(
     val protocolName: String,
@@ -35,62 +47,58 @@ class BilibiliStreamUrlResolverAndroid(
     val extra: String,
   )
 
-  private fun JsonElement?.stringValueOrNull(): String? {
-    val p = this as? kotlinx.serialization.json.JsonPrimitive ?: return null
-    if (p is JsonNull) return null
-    return p.content
-  }
-
-  private fun JsonElement?.longValueOrNull(): Long? {
-    return (this as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull
-  }
-
   private suspend fun fetchCandidates(
     roomId: String,
     quality: Int,
     cookie: String,
     codecParam: String,
   ): List<Candidate> {
-    val url =
-      "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=$roomId&protocol=0,1&format=0,1,2&codec=$codecParam&qn=$quality&platform=web"
-    val text = client.get(url) {
+    val resp = client.get("https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo") {
+      parameter("room_id", roomId)
+      parameter("protocol", "0,1")
+      parameter("format", "0,1,2")
+      parameter("codec", codecParam)
+      parameter("qn", quality)
+      parameter("platform", "web")
       headers {
-        append("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
-        append("Referer", "https://live.bilibili.com/")
-        if (cookie.isNotEmpty()) append("Cookie", cookie)
+        set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+        set("Referer", "https://live.bilibili.com/")
+        if (cookie.isNotEmpty()) set("Cookie", cookie)
       }
-    }.bodyAsText()
+    }
+    if (!resp.status.isSuccess()) error("B站播放地址请求失败: HTTP ${resp.status.value}")
+    val text = resp.bodyAsText()
 
-    val root = json.parseToJsonElement(text).jsonObject
-    val code = root["code"].longValueOrNull() ?: -1L
+    val root = json.parseToJsonElement(text).asJsonObjectOrNull() ?: error("B站播放响应格式错误")
+    val code = root["code"].asLongOrNull() ?: -1L
     if (code != 0L) error("B站播放地址获取失败: code=$code")
 
     val streams =
-      root["data"]?.jsonObject
-        ?.get("playurl_info")?.jsonObject
-        ?.get("playurl")?.jsonObject
-        ?.get("stream")?.jsonArray
-        ?: error("B站播放数据为空")
+      root["data"].asJsonObjectOrNull()
+        ?.get("playurl_info").asJsonObjectOrNull()
+        ?.get("playurl").asJsonObjectOrNull()
+        ?.get("stream").asJsonArrayOrNull()
+        ?: error("B站播放数据为空（主播可能未开播）")
 
     fun candidatesOfStream(stream: JsonObject): List<Candidate> {
-      val protocolName = stream["protocol_name"].stringValueOrNull()?.lowercase().orEmpty()
-      val formats = stream["format"]?.jsonArray ?: return emptyList()
+      val protocolName = stream["protocol_name"].asStringOrNull()?.lowercase().orEmpty()
+      val formats = stream["format"].asJsonArrayOrNull() ?: return emptyList()
       return formats.flatMap { f ->
-        val formatObj = f.jsonObject
-        val formatName = formatObj["format_name"].stringValueOrNull()?.lowercase().orEmpty()
-        val codecs = formatObj["codec"]?.jsonArray ?: return@flatMap emptyList()
+        val formatObj = f.asJsonObjectOrNull() ?: return@flatMap emptyList()
+        val formatName = formatObj["format_name"].asStringOrNull()?.lowercase().orEmpty()
+        val codecs = formatObj["codec"].asJsonArrayOrNull() ?: return@flatMap emptyList()
         codecs.flatMap { c ->
-          val codecObj = c.jsonObject
-          val codecName = codecObj["codec_name"].stringValueOrNull()?.lowercase().orEmpty()
-          val currentQn = codecObj["current_qn"]?.jsonPrimitive?.intOrNull ?: 0
-          val acceptQn = codecObj["accept_qn"]?.jsonArray?.mapNotNull { it.jsonPrimitive.intOrNull }.orEmpty()
-          val baseUrl = codecObj["base_url"].stringValueOrNull()?.trim().orEmpty()
+          val codecObj = c.asJsonObjectOrNull() ?: return@flatMap emptyList()
+          val codecName = codecObj["codec_name"].asStringOrNull()?.lowercase().orEmpty()
+          val currentQn = codecObj["current_qn"].asIntOrNull() ?: 0
+          val acceptQn = codecObj["accept_qn"].asJsonArrayOrNull()?.mapNotNull { it.asIntOrNull() }.orEmpty()
+          val baseUrl = codecObj["base_url"].asStringOrNull()?.trim().orEmpty()
           if (baseUrl.isBlank()) return@flatMap emptyList()
-          val urlInfos = codecObj["url_info"]?.jsonArray ?: return@flatMap emptyList()
+          val urlInfos = codecObj["url_info"].asJsonArrayOrNull() ?: return@flatMap emptyList()
           urlInfos.mapNotNull { infoEl ->
-            val infoObj = infoEl.jsonObject
-            val host = infoObj["host"].stringValueOrNull()?.trim().orEmpty()
-            val extra = infoObj["extra"].stringValueOrNull()?.trim().orEmpty()
+            val infoObj = infoEl.asJsonObjectOrNull() ?: return@mapNotNull null
+            val host = infoObj["host"].asStringOrNull()?.trim().orEmpty()
+            val extra = infoObj["extra"].asStringOrNull()?.trim().orEmpty()
             if (host.isBlank()) return@mapNotNull null
             Candidate(
               protocolName = protocolName,
@@ -107,10 +115,12 @@ class BilibiliStreamUrlResolverAndroid(
       }
     }
 
-    return streams.flatMap { candidatesOfStream(it.jsonObject) }
+    return streams.flatMap { el -> el.asJsonObjectOrNull()?.let(::candidatesOfStream).orEmpty() }
   }
 
-  suspend fun resolve(roomId: String, qn: Int? = null, preferHevc: Boolean = true): String {
+  suspend fun resolve(roomId: String, qn: Int? = null, preferHevc: Boolean = true): String = withContext(Dispatchers.IO) {
+    val safeRoomId = sanitizeRoomIdSegment(roomId)
+    if (safeRoomId.isEmpty()) error("无效的 B 站房间号")
     val cookie = cookieProvider()?.trim().orEmpty()
     val useHardwareHevc = preferHevc && DeviceMediaCapabilities.supportsHardwareHevc
     val useHardwareAv1 = preferHevc && DeviceMediaCapabilities.supportsHardwareAv1
@@ -128,8 +138,15 @@ class BilibiliStreamUrlResolverAndroid(
       else -> false
     }
 
-    val initialQuality = qn ?: 10000
-    var all = fetchCandidates(roomId = roomId, quality = initialQuality, cookie = cookie, codecParam = codecParam)
+    // Use cached max SDR qn on reconnects/renewals so logged-in 2K/4K streams resolve in 1 RTT instead of 2.
+    val now = SystemClock.elapsedRealtime()
+    val cachedQn = if (qn == null && cookie.isNotEmpty()) {
+      maxSdrQnCache[safeRoomId]?.takeIf { now - it.cachedAtElapsedMs <= MAX_QN_CACHE_TTL_MS }?.qn
+    } else {
+      null
+    }
+    val initialQuality = qn ?: cachedQn ?: 10000
+    var all = fetchCandidates(roomId = safeRoomId, quality = initialQuality, cookie = cookie, codecParam = codecParam)
     if (all.isEmpty()) error("B站未解析到播放地址")
 
     // When auto-selecting quality and logged in, automatically upgrade up to 4K SDR (20000) / 2K (15000).
@@ -141,10 +158,16 @@ class BilibiliStreamUrlResolverAndroid(
         .flatMap { it.acceptQn.asSequence() }
         .filter { it <= 20000 }
         .maxOrNull() ?: 0
+      if (maxSdrAccept > 0) {
+        if (maxSdrQnCache.size >= 64 && !maxSdrQnCache.containsKey(safeRoomId)) {
+          maxSdrQnCache.entries.minByOrNull { it.value.cachedAtElapsedMs }?.key?.let { maxSdrQnCache.remove(it) }
+        }
+        maxSdrQnCache[safeRoomId] = CachedMaxQn(qn = maxSdrAccept, cachedAtElapsedMs = now)
+      }
       val curBest = allowedForUpgrade.maxOfOrNull { it.currentQn } ?: 0
       if (maxSdrAccept > curBest && maxSdrAccept > initialQuality) {
         val upgraded = suspendRunCatching {
-          fetchCandidates(roomId = roomId, quality = maxSdrAccept, cookie = cookie, codecParam = codecParam)
+          fetchCandidates(roomId = safeRoomId, quality = maxSdrAccept, cookie = cookie, codecParam = codecParam)
         }.getOrNull()
         if (!upgraded.isNullOrEmpty()) {
           all = upgraded
@@ -158,18 +181,13 @@ class BilibiliStreamUrlResolverAndroid(
     fun score(c: Candidate): Int {
       val b = c.baseUrl.lowercase()
       val h = c.host.lowercase()
-      // Always prefer the highest actual returned quality tier among allowed/hardware-supported codecs.
       val qnPenalty = if (maxQnReturned > 0 && c.currentQn < maxQnReturned) 200 else 0
-      // Deprioritize Bilibili P2P mcdn / ov-gotcha nodes which frequently throttle and stutter on Android TV.
       val cdnPenalty = when {
         h.contains("mcdn.bilivideo") -> 100
         h.contains("ov-gotcha") -> 40
         else -> 0
       }
-      // Factor live CDN node health (recent TTFB / stall history) so congested edge servers are avoided automatically.
       val healthPenalty = CdnHealthTracker.scoreAdjustmentForUrl(c.host)
-      // Unsupported codec penalty (500) strictly outweighs qnPenalty (200) so devices without hardware HEVC/AV1
-      // never fall back to software decoding just because an unsupported codec returned a higher qn.
       val codecPenalty = when (c.codecName) {
         "av1" -> if (useHardwareAv1) 0 else 500
         "hevc" -> when {
@@ -180,7 +198,6 @@ class BilibiliStreamUrlResolverAndroid(
         "avc" -> if (useHardwareHevc || useHardwareAv1) 8 else 0
         else -> 500
       }
-      // fmp4 HLS supports AV1 & HEVC natively in Media3 and avoids MPEG-TS 188B overhead; FLV uses HevcFlvExtractor.
       val formatScore = when {
         c.formatName == "fmp4" -> 0
         c.formatName == "flv" || b.contains(".flv") -> 1
@@ -209,8 +226,12 @@ class BilibiliStreamUrlResolverAndroid(
     }
     AppLog.i(
       "CatTV-Bilibili",
-      "selected roomId=$roomId loggedIn=${cookie.isNotEmpty()} qn=${best.currentQn} accept=${best.acceptQn} codec=${best.codecName} fmt=${best.formatName} host=${best.host}",
+      "selected roomId=$safeRoomId loggedIn=${cookie.isNotEmpty()} qn=${best.currentQn} accept=${best.acceptQn} codec=${best.codecName} fmt=${best.formatName} host=${best.host}",
     )
-    return finalUrl
+    finalUrl
+  }
+
+  private companion object {
+    const val MAX_QN_CACHE_TTL_MS = 5 * 60_000L
   }
 }

@@ -1,6 +1,9 @@
 package cattv.platform.douyin
 
+import cattv.sync.currentEpochMillis
+import kotlin.concurrent.Volatile
 import kotlin.math.ceil
+import kotlin.random.Random
 
 private val ENCODING_TABLE_S0 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=".toCharArray()
 private val ENCODING_TABLE_S1 = "Dkdpgh4ZKsQB80/Mfvw36XI1R25+WUAlEi7NLboqYTOPuzmFjJnryx9HVGcaStCe=".toCharArray()
@@ -14,7 +17,35 @@ private val UA_RC4_KEY = charArrayOf(0.toChar(), 1.toChar(), 14.toChar())
 private val BB_RC4_KEY = charArrayOf(121.toChar())
 private const val WINDOW_ENV_STR = "1920|1080|1920|1040|0|30|0|0|1872|92|1920|1040|1857|92|1|24|Win32"
 
-private val FIXED_RANDOM_PREFIX: String by lazy {
+private val BB_INDICES = intArrayOf(
+  18, 20, 52, 26, 30, 34, 58, 38, 40, 53, 42, 21,
+  27, 54, 55, 31, 35, 57, 39, 41, 43, 22, 28, 32,
+  60, 36, 23, 29, 33, 37, 44, 45, 59, 46, 47, 48,
+  49, 50, 24, 25, 65, 66, 70, 71,
+)
+
+private val CUS_HASH: ByteArray by lazy {
+  val sm3 = Sm3()
+  sm3.sumBytes(sm3.sumBytes("cus".encodeToByteArray()))
+}
+
+private data class CachedUaHash(
+  val userAgent: String,
+  val hash: ByteArray,
+)
+
+@Volatile
+private var cachedUaHash: CachedUaHash? = null
+
+private fun resolveUaHash(sm3: Sm3, userAgent: String): ByteArray {
+  val prev = cachedUaHash
+  if (prev != null && prev.userAgent == userAgent) return prev.hash
+  val computed = sm3.sumBytes(resultEncrypt(rc4Encrypt(userAgent, UA_RC4_KEY), "s3").encodeToByteArray())
+  cachedUaHash = CachedUaHash(userAgent, computed)
+  return computed
+}
+
+private fun generateRandomPrefix(random: Random = Random.Default): String {
   val out = CharArray(12)
   fun fillQuad(offset: Int, randomNum: Int, opt0: Int, opt1: Int) {
     val byte1 = randomNum and 0xFF
@@ -24,10 +55,10 @@ private val FIXED_RANDOM_PREFIX: String by lazy {
     out[offset + 2] = ((byte2 and 170) or (opt1 and 85)).toChar()
     out[offset + 3] = ((byte2 and 85) or (opt1 and 170)).toChar()
   }
-  fillQuad(0, (0.123456789 * 10000.0).toInt(), 3, 45)
-  fillQuad(4, (0.987654321 * 10000.0).toInt(), 1, 0)
-  fillQuad(8, (0.555555555 * 10000.0).toInt(), 1, 5)
-  out.concatToString()
+  fillQuad(0, random.nextInt(10_000), 3, 45)
+  fillQuad(4, random.nextInt(10_000), 1, 0)
+  fillQuad(8, random.nextInt(10_000), 1, 5)
+  return out.concatToString()
 }
 
 private fun rc4Encrypt(plaintext: CharSequence, key: CharArray): String {
@@ -244,11 +275,11 @@ private fun generateRc4BbStr(
   arg1: Int,
   arg2: Int,
 ): String {
-  val startTime = System.currentTimeMillis()
+  val startTime = currentEpochMillis()
   val urlList = sm3.sumBytes(sm3.sumBytes((urlSearchParams + suffix).encodeToByteArray()))
-  val cus = sm3.sumBytes(sm3.sumBytes(suffix.encodeToByteArray()))
-  val ua = sm3.sumBytes(resultEncrypt(rc4Encrypt(userAgent, UA_RC4_KEY), "s3").encodeToByteArray())
-  val endTime = startTime + 100L
+  val cus = if (suffix == "cus") CUS_HASH else sm3.sumBytes(sm3.sumBytes(suffix.encodeToByteArray()))
+  val ua = resolveUaHash(sm3, userAgent)
+  val endTime = startTime + Random.nextLong(50L, 180L)
 
   val b = LongArray(80)
   b[8] = 3L
@@ -326,16 +357,10 @@ private fun generateRc4BbStr(
       b[54] xor b[55] xor b[57] xor b[58] xor b[59] xor b[60] xor b[65] xor b[66] xor b[70] xor b[71]
   b[72] = checksum
 
-  val bbIndices = intArrayOf(
-    18, 20, 52, 26, 30, 34, 58, 38, 40, 53, 42, 21,
-    27, 54, 55, 31, 35, 57, 39, 41, 43, 22, 28, 32,
-    60, 36, 23, 29, 33, 37, 44, 45, 59, 46, 47, 48,
-    49, 50, 24, 25, 65, 66, 70, 71,
-  )
-  val totalPlainLen = bbIndices.size + windowEnvStr.length + 1
+  val totalPlainLen = BB_INDICES.size + windowEnvStr.length + 1
   val plainChars = CharArray(totalPlainLen)
   var pos = 0
-  for (idx in bbIndices) {
+  for (idx in BB_INDICES) {
     plainChars[pos++] = (b[idx].toInt() and 0xFF).toChar()
   }
   for (i in 0 until windowEnvStr.length) {
@@ -358,5 +383,5 @@ fun generateABogus(query: String, userAgent: String): String {
     arg1 = 1,
     arg2 = 14,
   )
-  return resultEncrypt(FIXED_RANDOM_PREFIX + bb, "s4") + "="
+  return resultEncrypt(generateRandomPrefix() + bb, "s4") + "="
 }

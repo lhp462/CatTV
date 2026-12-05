@@ -39,7 +39,9 @@ import androidx.compose.ui.unit.sp
 import cattv.repo.DanmakuMessage
 import cattv.ui.system.LocalDeviceProfile
 import cattv.util.AhoCorasickMatcher
+import kotlin.concurrent.Volatile
 import kotlin.math.roundToInt
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,6 +69,19 @@ class DanmakuEngineState {
   val recentChatEntries = mutableStateListOf<IndexedDanmakuMessage>()
   private var nextChatId = 1L
 
+  // Updated from Main thread (via SideEffect / Composition) and read lock-free from Dispatchers.Default,
+  // avoiding background Compose Snapshot lock contention on every incoming danmaku message.
+  @Volatile var activeKeywordMatcher: AhoCorasickMatcher = AhoCorasickMatcher.EMPTY
+  @Volatile var collectChatHistoryEnabled: Boolean = false
+
+  fun updateRuntimeConfig(
+    keywordMatcher: AhoCorasickMatcher,
+    collectChatHistory: Boolean,
+  ) {
+    activeKeywordMatcher = keywordMatcher
+    collectChatHistoryEnabled = collectChatHistory
+  }
+
   fun clear() {
     while (incomingChannel.tryReceive().isSuccess) {
       // drain
@@ -76,8 +91,8 @@ class DanmakuEngineState {
 
   suspend fun collectFrom(
     flow: Flow<DanmakuMessage>,
-    keywordMatcherProvider: () -> AhoCorasickMatcher,
-    collectChatHistoryProvider: () -> Boolean,
+    keywordMatcherProvider: (() -> AhoCorasickMatcher)? = null,
+    collectChatHistoryProvider: (() -> Boolean)? = null,
     enableChatHistoryFlusher: Boolean = true,
     maxPerQuarterSecond: Int = 6,
     maxChatHistory: Int = 80,
@@ -85,6 +100,7 @@ class DanmakuEngineState {
     clear()
     val pendingChatBatch = ArrayList<DanmakuMessage>(16)
     val batchLock = Any()
+    val chatWakeup = Channel<Unit>(capacity = Channel.CONFLATED)
 
     try {
       coroutineScope {
@@ -92,6 +108,7 @@ class DanmakuEngineState {
           launchChatFlusher(
             pendingBatch = pendingChatBatch,
             lock = batchLock,
+            wakeup = chatWakeup,
             maxHistory = maxChatHistory,
           )
         } else {
@@ -99,31 +116,41 @@ class DanmakuEngineState {
         }
 
         withContext(Dispatchers.Default) {
-          var windowStartMs = 0L
+          val clock = TimeSource.Monotonic
+          var windowStartMark = clock.markNow()
           var emittedInWindow = 0
 
           flow.collect { msg ->
             val contentTrimmed = msg.content.trim()
             if (contentTrimmed.isEmpty()) return@collect
 
-            val matcher = keywordMatcherProvider()
+            val matcher = keywordMatcherProvider?.invoke() ?: activeKeywordMatcher
             if (!matcher.isEmpty && matcher.containsAnyIgnoreCase(contentTrimmed)) return@collect
 
-            val nowMs = System.nanoTime() / 1_000_000L
-            if (nowMs - windowStartMs >= 250L) {
-              windowStartMs = nowMs
+            val trimmedMsg = if (contentTrimmed === msg.content) msg else msg.copy(content = contentTrimmed)
+
+            if (windowStartMark.elapsedNow().inWholeMilliseconds >= 250L) {
+              windowStartMark = clock.markNow()
               emittedInWindow = 0
             }
             if (emittedInWindow < maxPerQuarterSecond) {
               emittedInWindow += 1
-              incomingChannel.trySend(msg)
+              incomingChannel.trySend(trimmedMsg)
             }
 
-            if (enableChatHistoryFlusher && collectChatHistoryProvider()) {
+            val shouldCollectChat = enableChatHistoryFlusher &&
+              (collectChatHistoryProvider?.invoke() ?: collectChatHistoryEnabled)
+            if (shouldCollectChat) {
+              val shouldWake: Boolean
               synchronized(batchLock) {
+                val wasEmpty = pendingChatBatch.isEmpty()
                 if (pendingChatBatch.size < 32) {
-                  pendingChatBatch.add(msg)
+                  pendingChatBatch.add(trimmedMsg)
                 }
+                shouldWake = wasEmpty && pendingChatBatch.isNotEmpty()
+              }
+              if (shouldWake) {
+                chatWakeup.trySend(Unit)
               }
             }
           }
@@ -133,15 +160,20 @@ class DanmakuEngineState {
     } catch (t: Throwable) {
       if (t is CancellationException) throw t
       println("CatTV-Danmaku: collectFrom failed: ${t::class.simpleName}: ${t.message}")
+    } finally {
+      chatWakeup.close()
     }
   }
 
   private fun CoroutineScope.launchChatFlusher(
     pendingBatch: ArrayList<DanmakuMessage>,
     lock: Any,
+    wakeup: Channel<Unit>,
     maxHistory: Int,
   ) = launch(Dispatchers.Main) {
-    while (isActive) {
+    // Event-driven coalescing flusher: sleeps completely when no chat messages arrive instead of waking
+    // Dispatchers.Main every 180ms while idle or fullscreen.
+    for (signal in wakeup) {
       delay(180L)
       val drained: List<DanmakuMessage> = synchronized(lock) {
         if (pendingBatch.isEmpty()) emptyList()
@@ -173,6 +205,19 @@ private class FlyingDanmaku(
   val track: Int,
   val layout: TextLayoutResult,
 )
+
+private class PendingMeasuredDanmaku(
+  val layout: TextLayoutResult,
+  val widthPx: Float,
+  val style: TextStyle,
+  val showUser: Boolean,
+  var staleFrames: Int = 0,
+)
+
+private class CanvasSizeHolder {
+  var widthPx: Int = 0
+  var heightPx: Int = 0
+}
 
 /**
  * High-performance 60fps single-Canvas scrolling danmaku overlay tuned for Android TV & mobile:
@@ -217,8 +262,19 @@ fun CanvasDanmakuOverlay(
   val fgColor = remember(effectiveOpacity) { Color.White.copy(alpha = 0.96f * effectiveOpacity) }
   val crispShadowColor = remember(effectiveOpacity) { Color.Black.copy(alpha = 0.88f * effectiveOpacity) }
   val shadowOffsetPx = remember(density) { with(density) { (1.5f * this.density).coerceIn(1.5f, 3.0f) } }
+  val mobileShadowOffsetPx = remember(density) { with(density) { (1.2f * this.density).coerceIn(1.5f, 4.0f) } }
+  val mobileShadowBlurPx = remember(density) { with(density) { (2.0f * this.density).coerceIn(2.0f, 6.0f) } }
 
-  val textStyle = remember(scaledFontSize, fgColor, crispShadowColor, isLowSpec, isTv, useFastAtlasShadow) {
+  val textStyle = remember(
+    scaledFontSize,
+    fgColor,
+    crispShadowColor,
+    isLowSpec,
+    isTv,
+    useFastAtlasShadow,
+    mobileShadowOffsetPx,
+    mobileShadowBlurPx,
+  ) {
     TextStyle(
       fontSize = scaledFontSize,
       fontWeight = FontWeight.Bold,
@@ -229,8 +285,8 @@ fun CanvasDanmakuOverlay(
       } else {
         Shadow(
           color = crispShadowColor,
-          offset = Offset(1.6f, 1.6f),
-          blurRadius = if (isLowSpec || isTv) 0f else 2.4f,
+          offset = Offset(mobileShadowOffsetPx, mobileShadowOffsetPx),
+          blurRadius = if (isLowSpec || isTv) 0f else mobileShadowBlurPx,
         )
       },
     )
@@ -244,49 +300,46 @@ fun CanvasDanmakuOverlay(
   val maxSpawnsLatest by rememberUpdatedState(maxSpawnsPerFrame)
 
   val flyingItems = remember(engineState) { ArrayList<FlyingDanmaku>(effectiveMaxItems) }
-  var canvasWidthPx by remember { mutableIntStateOf(0) }
-  var canvasHeightPx by remember { mutableIntStateOf(0) }
+  val canvasSize = remember { CanvasSizeHolder() }
   var frameTick by remember { mutableIntStateOf(0) }
 
   LaunchedEffect(engineState, density) {
-    var pendingMessage: DanmakuMessage? = null
-    var pendingStaleFrames = 0
+    var pendingRaw: DanmakuMessage? = null
+    var pendingMeasured: PendingMeasuredDanmaku? = null
     var lastFrameNanos = 0L
+    // Reusable scratch arrays for O(flyingItems.size) single-pass track clearance checks.
+    val trackRightEdge = FloatArray(22)
+    val trackMaxLeadExitSec = FloatArray(22)
 
-    fun trySpawnMessage(
-      msg: DanmakuMessage,
-      widthF: Float,
-      heightF: Float,
-    ): Boolean {
-      val cleanContent = msg.content.trim()
-      if (cleanContent.isEmpty()) return false
-
-      val topPaddingPx = with(density) { 8f * this.density }
-      val lineStepPx = with(density) { (styleLatest.fontSize.toPx() * 1.38f).coerceAtLeast(22f) }
-      val usableHeightPx = (heightF - topPaddingPx).coerceAtLeast(lineStepPx)
-      val trackCount = (usableHeightPx / lineStepPx).toInt().coerceIn(1, 22)
-      val minGapPx = with(density) { 28f * this.density }
-
-      // Fast pre-check: avoid measuring text if every track is already blocked at the right edge.
-      var anyRightEdgeFree = false
-      for (trackIdx in 0 until trackCount) {
-        var rightmostEdge = -Float.MAX_VALUE
-        for (k in 0 until flyingItems.size) {
-          val active = flyingItems[k]
-          if (active.track == trackIdx) {
-            val edge = active.x + active.widthPx
-            if (edge > rightmostEdge) rightmostEdge = edge
+    fun refreshTrackOccupancy(trackCount: Int) {
+      for (t in 0 until trackCount) {
+        trackRightEdge[t] = -Float.MAX_VALUE
+        trackMaxLeadExitSec[t] = 0f
+      }
+      for (k in 0 until flyingItems.size) {
+        val active = flyingItems[k]
+        val t = active.track
+        if (t !in 0 until trackCount) continue
+        val right = active.x + active.widthPx
+        if (right > trackRightEdge[t]) {
+          trackRightEdge[t] = right
+        }
+        if (right > 0f) {
+          val exitSec = right / active.speedPxPerSec
+          if (exitSec > trackMaxLeadExitSec[t]) {
+            trackMaxLeadExitSec[t] = exitSec
           }
         }
-        if (rightmostEdge <= widthF - minGapPx) {
-          anyRightEdgeFree = true
-          break
-        }
       }
-      if (!anyRightEdgeFree) return false
+    }
 
-      val annotated = buildAnnotatedString {
-        if (showUserLatest) {
+    fun measureDanmaku(msg: DanmakuMessage): PendingMeasuredDanmaku? {
+      val cleanContent = msg.content.trim()
+      if (cleanContent.isEmpty()) return null
+      val style = styleLatest
+      val includeUser = showUserLatest
+      val measured = if (includeUser) {
+        val annotated = buildAnnotatedString {
           val cleanUser = msg.user.trim().ifBlank { "匿名" }
           withStyle(
             SpanStyle(
@@ -297,70 +350,77 @@ fun CanvasDanmakuOverlay(
             append(cleanUser)
           }
           append("  ")
+          append(cleanContent)
         }
-        append(cleanContent)
+        textMeasurer.measure(
+          text = annotated,
+          style = style,
+          maxLines = 1,
+          softWrap = false,
+          overflow = TextOverflow.Clip,
+        )
+      } else {
+        // Fast path: skip buildAnnotatedString allocation when username prefix is disabled.
+        textMeasurer.measure(
+          text = cleanContent,
+          style = style,
+          maxLines = 1,
+          softWrap = false,
+          overflow = TextOverflow.Clip,
+        )
       }
-
-      val measured = textMeasurer.measure(
-        text = annotated,
-        style = styleLatest,
-        maxLines = 1,
-        softWrap = false,
-        overflow = TextOverflow.Clip,
-      )
       val textW = measured.size.width.toFloat().coerceAtLeast(1f)
-      val newSpeed = (widthF + textW * 0.85f) / durationLatest
+      return PendingMeasuredDanmaku(
+        layout = measured,
+        widthPx = textW,
+        style = style,
+        showUser = includeUser,
+      )
+    }
 
-      // Finalize track selection with BOTH spawn-edge clearance and catch-up clearance so faster long
-      // danmaku never overtakes and overlaps a shorter lead danmaku mid-screen.
+    fun tryPlaceMeasured(
+      measured: PendingMeasuredDanmaku,
+      widthF: Float,
+      topPaddingPx: Float,
+      lineStepPx: Float,
+      trackCount: Int,
+      minGapPx: Float,
+    ): Boolean {
+      val newSpeed = (widthF + measured.widthPx * 0.85f) / durationLatest
       val newReachLeftSec = widthF / newSpeed
+      val spawnLimit = widthF - minGapPx
       var chosenTrack = -1
-      for (trackIdx in 0 until trackCount) {
-        var trackFree = true
-        for (k in 0 until flyingItems.size) {
-          val active = flyingItems[k]
-          if (active.track != trackIdx) continue
-          val activeRight = active.x + active.widthPx
-          if (activeRight > widthF - minGapPx) {
-            trackFree = false
-            break
-          }
-          if (activeRight > 0f) {
-            val leadExitSec = activeRight / active.speedPxPerSec
-            if (newReachLeftSec < leadExitSec) {
-              trackFree = false
-              break
-            }
-          }
-        }
-        if (trackFree) {
-          chosenTrack = trackIdx
+      for (t in 0 until trackCount) {
+        if (trackRightEdge[t] <= spawnLimit && newReachLeftSec >= trackMaxLeadExitSec[t]) {
+          chosenTrack = t
           break
         }
       }
       if (chosenTrack < 0) return false
 
       val yPos = (topPaddingPx + chosenTrack * lineStepPx).roundToInt().toFloat()
-
+      val newX = widthF + 6f
       flyingItems.add(
         FlyingDanmaku(
-          x = widthF + 6f,
+          x = newX,
           y = yPos,
-          widthPx = textW,
+          widthPx = measured.widthPx,
           speedPxPerSec = newSpeed,
           track = chosenTrack,
-          layout = measured,
+          layout = measured.layout,
         ),
       )
+      val newRight = newX + measured.widthPx
+      trackRightEdge[chosenTrack] = newRight
+      trackMaxLeadExitSec[chosenTrack] = newRight / newSpeed
       return true
     }
 
     while (isActive) {
       // Zero-CPU idle sleep: when no danmakus are flying, suspend until a message arrives instead of waking Choreographer at 60Hz!
-      if (flyingItems.isEmpty() && pendingMessage == null) {
+      if (flyingItems.isEmpty() && pendingRaw == null && pendingMeasured == null) {
         lastFrameNanos = 0L
-        pendingMessage = engineState.incomingChannel.receive()
-        pendingStaleFrames = 0
+        pendingRaw = engineState.incomingChannel.receive()
       }
 
       withFrameNanos { nowNanos ->
@@ -371,8 +431,8 @@ fun CanvasDanmakuOverlay(
         }
         lastFrameNanos = nowNanos
 
-        val widthF = canvasWidthPx.toFloat()
-        val heightF = canvasHeightPx.toFloat()
+        val widthF = canvasSize.widthPx.toFloat()
+        val heightF = canvasSize.heightPx.toFloat()
         if (widthF <= 32f || heightF <= 32f) return@withFrameNanos
 
         val hadItemsBefore = flyingItems.isNotEmpty()
@@ -381,51 +441,92 @@ fun CanvasDanmakuOverlay(
           val item = flyingItems[i]
           item.x -= item.speedPxPerSec * dtSec
           if (item.x + item.widthPx < -16f) {
-            flyingItems.removeAt(i)
+            // O(1) swap-with-last removal avoids ArrayList shift overhead.
+            val lastIdx = flyingItems.lastIndex
+            if (i != lastIdx) {
+              flyingItems[i] = flyingItems[lastIdx]
+            }
+            flyingItems.removeAt(lastIdx)
           }
           i -= 1
         }
 
+        val topPaddingPx = with(density) { 8f * this.density }
+        val lineStepPx = with(density) { (styleLatest.fontSize.toPx() * 1.38f).coerceAtLeast(22f) }
+        val usableHeightPx = (heightF - topPaddingPx).coerceAtLeast(lineStepPx)
+        val trackCount = (usableHeightPx / lineStepPx).toInt().coerceIn(1, 22)
+        val minGapPx = with(density) { 28f * this.density }
+        refreshTrackOccupancy(trackCount)
+
+        var anyRightEdgeFree = false
+        val spawnLimit = widthF - minGapPx
+        for (t in 0 until trackCount) {
+          if (trackRightEdge[t] <= spawnLimit) {
+            anyRightEdgeFree = true
+            break
+          }
+        }
+
         var spawnedCount = 0
-        var attempts = 0
+        var measureCount = 0
         val spawnCap = maxSpawnsLatest
 
-        pendingMessage?.let { queued ->
-          if (queued.content.isBlank()) {
-            pendingMessage = null
-            pendingStaleFrames = 0
-          } else if (flyingItems.size < maxItemsLatest) {
-            attempts += 1
-            if (trySpawnMessage(queued, widthF, heightF)) {
-              pendingMessage = null
-              pendingStaleFrames = 0
+        // Retry already-measured pending item without re-invoking TextMeasurer on every frame.
+        pendingMeasured?.let { cached ->
+          if (cached.style != styleLatest || cached.showUser != showUserLatest) {
+            pendingMeasured = null
+          } else if (flyingItems.size < maxItemsLatest && anyRightEdgeFree) {
+            if (tryPlaceMeasured(cached, widthF, topPaddingPx, lineStepPx, trackCount, minGapPx)) {
+              pendingMeasured = null
               spawnedCount += 1
             } else {
-              pendingStaleFrames += 1
-              if (pendingStaleFrames >= 90) {
-                pendingMessage = null
-                pendingStaleFrames = 0
+              cached.staleFrames += 1
+              // Cap head-of-line retry window to ~400ms (24 frames) so one long message never stalls the stream.
+              if (cached.staleFrames >= 24) {
+                pendingMeasured = null
               }
+            }
+          } else {
+            cached.staleFrames += 1
+            if (cached.staleFrames >= 24) {
+              pendingMeasured = null
             }
           }
         }
 
-        // Cap total dequeue attempts per frame and hold at most 1 unspawnable message for next frame
-        // instead of draining & discarding the entire channel when tracks are momentarily full.
+        // Convert pendingRaw (from idle wake) if no cached measurement is pending.
+        if (pendingMeasured == null && pendingRaw != null && flyingItems.size < maxItemsLatest && anyRightEdgeFree) {
+          val raw = pendingRaw!!
+          pendingRaw = null
+          val measured = measureDanmaku(raw)
+          if (measured != null) {
+            measureCount += 1
+            if (tryPlaceMeasured(measured, widthF, topPaddingPx, lineStepPx, trackCount, minGapPx)) {
+              spawnedCount += 1
+            } else {
+              pendingMeasured = measured
+            }
+          }
+        }
+
+        // Dequeue new messages when tracks have space (even if a long message is waiting, allow shorter
+        // messages to flow unless spawn/measure cap is reached).
         var blankSkips = 0
-        while (pendingMessage == null && spawnedCount < spawnCap && attempts < spawnCap && flyingItems.size < maxItemsLatest) {
+        while (anyRightEdgeFree && spawnedCount < spawnCap && measureCount < spawnCap && flyingItems.size < maxItemsLatest) {
           val msg = engineState.incomingChannel.tryReceive().getOrNull() ?: break
           if (msg.content.isBlank()) {
             blankSkips += 1
             if (blankSkips >= 8) break
             continue
           }
-          attempts += 1
-          if (trySpawnMessage(msg, widthF, heightF)) {
+          val measured = measureDanmaku(msg) ?: continue
+          measureCount += 1
+          if (tryPlaceMeasured(measured, widthF, topPaddingPx, lineStepPx, trackCount, minGapPx)) {
             spawnedCount += 1
           } else {
-            pendingMessage = msg
-            pendingStaleFrames = 0
+            if (pendingMeasured == null) {
+              pendingMeasured = measured
+            }
             break
           }
         }
@@ -446,8 +547,8 @@ fun CanvasDanmakuOverlay(
         .fillMaxWidth()
         .fillMaxHeight(clampedArea)
         .onSizeChanged { sz ->
-          canvasWidthPx = sz.width
-          canvasHeightPx = sz.height
+          canvasSize.widthPx = sz.width
+          canvasSize.heightPx = sz.height
         }
         .clipToBounds(),
     ) {

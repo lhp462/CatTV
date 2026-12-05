@@ -20,6 +20,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -30,9 +32,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 
@@ -45,8 +49,29 @@ private const val KEY_CACHED_RELEASE_SHA256 = "cached_release_sha256"
 private const val AUTO_CHECK_COOLDOWN_MS = 6L * 60L * 60L * 1000L
 private const val STALE_APK_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L
 private const val MAX_SHA256_ASSET_BYTES = 4096
+private const val MAX_APK_BYTES = 200L * 1024L * 1024L
+private const val MAX_REDIRECT_HOPS = 5
 
 private val HEX_SHA256_REGEX = Regex("\\b([0-9a-fA-F]{64})\\b")
+
+private val TRUSTED_GITHUB_INITIAL_HOSTS = setOf(
+  "github.com",
+  "api.github.com",
+)
+
+private val TRUSTED_GITHUB_HOSTS = setOf(
+  "github.com",
+  "api.github.com",
+  "objects.githubusercontent.com",
+  "objects-origin.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "github-releases.githubusercontent.com",
+)
+
+private val DENIED_GITHUB_REDIRECT_HOSTS = setOf(
+  "raw.githubusercontent.com",
+  "user-images.githubusercontent.com",
+)
 
 @Serializable
 private data class GitHubReleaseDto(
@@ -76,8 +101,8 @@ private val githubApiClient by lazy {
   SharedOkHttp.baseClient.newBuilder()
     .connectTimeout(12, TimeUnit.SECONDS)
     .readTimeout(20, TimeUnit.SECONDS)
-    .followRedirects(true)
-    // Never allow HTTPS -> HTTP downgrade on update API / asset redirects.
+    // Follow redirects manually so every intermediate hop is strictly host-verified over HTTPS.
+    .followRedirects(false)
     .followSslRedirects(false)
     .build()
 }
@@ -86,21 +111,87 @@ private val githubDownloadClient by lazy {
   SharedOkHttp.baseClient.newBuilder()
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(45, TimeUnit.SECONDS)
-    .followRedirects(true)
-    // Never allow HTTPS -> HTTP downgrade during APK downloads.
+    .followRedirects(false)
     .followSslRedirects(false)
     .build()
 }
 
-private fun isTrustedGitHubHttpsUrl(rawUrl: String): Boolean {
+private fun isTrustedGitHubUrl(rawUrl: String): Boolean {
   val parsed = rawUrl.toHttpUrlOrNull() ?: return false
   if (!parsed.isHttps) return false
   val host = parsed.host.lowercase(Locale.US)
-  return host == "github.com" ||
-    host == "api.github.com" ||
-    host == "objects.githubusercontent.com" ||
-    host == "release-assets.githubusercontent.com" ||
-    host.endsWith(".githubusercontent.com")
+  return host in TRUSTED_GITHUB_INITIAL_HOSTS
+}
+
+private fun isTrustedDownloadRedirectUrl(rawUrl: String): Boolean {
+  val parsed = rawUrl.toHttpUrlOrNull() ?: return false
+  if (!parsed.isHttps) return false
+  val host = parsed.host.lowercase(Locale.US)
+  if (host in DENIED_GITHUB_REDIRECT_HOSTS) return false
+  if (host in TRUSTED_GITHUB_HOSTS) return true
+  return host.endsWith(".githubusercontent.com") && host.length > ".githubusercontent.com".length
+}
+
+private suspend fun <T> executeWithTrustedRedirects(
+  client: OkHttpClient,
+  initialRequest: Request,
+  allowAssetRedirectHosts: Boolean = false,
+  maxHops: Int = MAX_REDIRECT_HOPS,
+  block: suspend (Response) -> T,
+): T {
+  var currentRequest = initialRequest
+  for (hop in 0..maxHops) {
+    currentCoroutineContext().ensureActive()
+    val allowedCurrent = if (hop == 0 || !allowAssetRedirectHosts) {
+      isTrustedGitHubUrl(currentRequest.url.toString())
+    } else {
+      isTrustedDownloadRedirectUrl(currentRequest.url.toString())
+    }
+    if (!allowedCurrent) {
+      AppLog.w(TAG, "rejected untrusted redirect hop=$hop url=${AppLog.redactUrl(currentRequest.url.toString())}")
+      throw IOException("更新地址不受信任，已中止操作")
+    }
+    val call = client.newCall(currentRequest)
+    var nextRequest: Request? = null
+    val result = call.useCancellable { response ->
+      if (response.code in intArrayOf(301, 302, 303, 307, 308)) {
+        val location = response.header("Location")?.trim()
+        if (location.isNullOrEmpty()) {
+          throw IOException("重定向响应缺少目标地址（HTTP ${response.code}）")
+        }
+        val resolved = currentRequest.url.resolve(location)
+          ?: throw IOException("重定向目标地址无效")
+        val allowedTarget = if (allowAssetRedirectHosts) {
+          isTrustedDownloadRedirectUrl(resolved.toString())
+        } else {
+          isTrustedGitHubUrl(resolved.toString())
+        }
+        if (!allowedTarget) {
+          AppLog.w(TAG, "rejected untrusted redirect target=${AppLog.redactUrl(resolved.toString())}")
+          throw IOException("更新重定向地址不受信任，已中止操作")
+        }
+        val nextBuilder = Request.Builder()
+          .url(resolved)
+          .header("User-Agent", currentRequest.header("User-Agent") ?: "CatTV")
+          .get()
+        if (resolved.host.equals("api.github.com", ignoreCase = true)) {
+          currentRequest.header("Accept")?.let { nextBuilder.header("Accept", it) }
+          currentRequest.header("X-GitHub-Api-Version")?.let { nextBuilder.header("X-GitHub-Api-Version", it) }
+          currentRequest.header("If-None-Match")?.let { nextBuilder.header("If-None-Match", it) }
+        }
+        nextRequest = nextBuilder.build()
+        null
+      } else {
+        block(response)
+      }
+    }
+    if (nextRequest == null) {
+      @Suppress("UNCHECKED_CAST")
+      return result as T
+    }
+    currentRequest = nextRequest!!
+  }
+  throw IOException("更新请求重定向次数过多")
 }
 
 private class AndroidAppUpdateController(
@@ -133,7 +224,8 @@ private class AndroidAppUpdateController(
         val cachedInfo = suspendRunCatching {
           parseReleaseInfo(cachedBody, cachedSha256Override = cachedSha256, allowNetworkShaFetch = false)
         }.getOrNull()
-        if (cachedInfo != null) {
+        // Never serve a cached release that is missing its expected SHA-256 digest.
+        if (cachedInfo != null && (cachedInfo.expectedSha256 != null || !releaseHasSha256Asset(cachedBody))) {
           AppLog.i(TAG, "using cached release=${cachedInfo.tagName} within 6h auto-check cooldown")
           return@withContext cachedInfo
         }
@@ -151,28 +243,33 @@ private class AndroidAppUpdateController(
       requestBuilder.header("If-None-Match", savedEtag)
     }
 
-    val call = githubApiClient.newCall(requestBuilder.build())
-    call.useCancellable { response ->
+    executeWithTrustedRedirects(githubApiClient, requestBuilder.build()) { response ->
       if (response.code == 304 && cachedBody != null) {
-        prefs.edit().putLong(KEY_LAST_CHECK_AT_MS, now).apply()
-        val cachedInfo = suspendRunCatching {
+        val cachedInfo = try {
           parseReleaseInfo(cachedBody, cachedSha256Override = cachedSha256, allowNetworkShaFetch = true)
-        }.getOrNull()
-        if (cachedInfo != null) {
-          if (cachedInfo.expectedSha256 != null && cachedInfo.expectedSha256 != cachedSha256) {
-            prefs.edit().putString(KEY_CACHED_RELEASE_SHA256, cachedInfo.expectedSha256).apply()
-          }
-          AppLog.i(TAG, "release unchanged (304 Not Modified) tag=${cachedInfo.tagName}")
-          return@useCancellable cachedInfo
+        } catch (ioe: IOException) {
+          // Transient network failure while fetching .sha256 sidecar; preserve valid ETag and cached body.
+          throw ioe
+        } catch (se: SerializationException) {
+          AppLog.w(TAG, "cached release JSON failed to parse on 304; clearing cache", se)
+          null
         }
-        // Cached payload could not be parsed; clear stale ETag so next attempt fetches fresh body.
+        if (cachedInfo != null) {
+          val editor = prefs.edit().putLong(KEY_LAST_CHECK_AT_MS, now)
+          if (cachedInfo.expectedSha256 != null && cachedInfo.expectedSha256 != cachedSha256) {
+            editor.putString(KEY_CACHED_RELEASE_SHA256, cachedInfo.expectedSha256)
+          }
+          editor.apply()
+          AppLog.i(TAG, "release unchanged (304 Not Modified) tag=${cachedInfo.tagName}")
+          return@executeWithTrustedRedirects cachedInfo
+        }
         prefs.edit().remove(KEY_ETAG).remove(KEY_CACHED_RELEASE_BODY).remove(KEY_CACHED_RELEASE_SHA256).apply()
         throw IOException("缓存的更新信息已失效，请重新检查")
       }
       if (response.code == 404) {
         prefs.edit().putLong(KEY_LAST_CHECK_AT_MS, now).apply()
         AppLog.i(TAG, "no published GitHub release found (404)")
-        return@useCancellable null
+        return@executeWithTrustedRedirects null
       }
       if (response.code == 429 || (response.code == 403 && response.header("X-RateLimit-Remaining") == "0")) {
         throw IOException("GitHub 接口访问过于频繁，请稍后再试")
@@ -210,6 +307,12 @@ private class AndroidAppUpdateController(
     }
   }
 
+  private fun releaseHasSha256Asset(bodyText: String): Boolean {
+    val dto = runCatching { updateJson.decodeFromString(GitHubReleaseDto.serializer(), bodyText) }.getOrNull()
+      ?: return false
+    return dto.assets.any { it.name.endsWith(".sha256", ignoreCase = true) }
+  }
+
   private suspend fun parseReleaseInfo(
     bodyText: String,
     cachedSha256Override: String?,
@@ -225,25 +328,31 @@ private class AndroidAppUpdateController(
       ?: apkAssets.firstOrNull()
       ?: return null
 
-    if (!isTrustedGitHubHttpsUrl(apkAsset.browserDownloadUrl)) {
+    if (!isTrustedGitHubUrl(apkAsset.browserDownloadUrl)) {
       AppLog.w(TAG, "rejected untrusted apk download url=${AppLog.redactUrl(apkAsset.browserDownloadUrl)}")
       throw IOException("安装包下载地址不受信任")
     }
 
     val notes = dto.body.orEmpty()
     var expectedSha256 = extractSha256FromNotes(notes) ?: cachedSha256Override
-    if (expectedSha256 == null && allowNetworkShaFetch) {
-      val shaAsset = dto.assets.firstOrNull {
-        it.name.equals("${apkAsset.name}.sha256", ignoreCase = true)
-      } ?: dto.assets.firstOrNull {
-        it.name.endsWith(".sha256", ignoreCase = true) &&
-          it.name.startsWith(apkAsset.name.removeSuffix(".apk"), ignoreCase = true)
-      } ?: dto.assets.firstOrNull {
-        it.name.endsWith(".sha256", ignoreCase = true)
+    val shaAsset = dto.assets.firstOrNull {
+      it.name.equals("${apkAsset.name}.sha256", ignoreCase = true)
+    } ?: dto.assets.firstOrNull {
+      it.name.endsWith(".sha256", ignoreCase = true) &&
+        it.name.startsWith(apkAsset.name.removeSuffix(".apk"), ignoreCase = true)
+    } ?: dto.assets.firstOrNull {
+      it.name.endsWith(".sha256", ignoreCase = true)
+    }
+
+    if (expectedSha256 == null && shaAsset != null) {
+      if (!allowNetworkShaFetch) {
+        return null
       }
-      if (shaAsset != null && isTrustedGitHubHttpsUrl(shaAsset.browserDownloadUrl)) {
-        expectedSha256 = fetchSha256FromAsset(shaAsset.browserDownloadUrl)
+      if (!isTrustedGitHubUrl(shaAsset.browserDownloadUrl)) {
+        throw IOException("校验摘要下载地址不受信任")
       }
+      expectedSha256 = fetchSha256FromAsset(shaAsset.browserDownloadUrl)
+        ?: throw IOException("无法获取安装包 SHA-256 校验文件，请稍后重试")
     }
 
     return AppReleaseInfo(
@@ -261,20 +370,15 @@ private class AndroidAppUpdateController(
   }
 
   private suspend fun fetchSha256FromAsset(assetUrl: String): String? {
-    if (!isTrustedGitHubHttpsUrl(assetUrl)) return null
+    if (!isTrustedGitHubUrl(assetUrl)) return null
     val request = Request.Builder()
       .url(assetUrl)
       .header("User-Agent", "CatTV/$currentVersionName")
       .get()
       .build()
-    val call = githubApiClient.newCall(request)
     return try {
-      call.useCancellable { response ->
-        if (!response.isSuccessful) return@useCancellable null
-        if (!isTrustedGitHubHttpsUrl(response.request.url.toString())) {
-          AppLog.w(TAG, "rejected untrusted sha256 redirect url=${AppLog.redactUrl(response.request.url.toString())}")
-          return@useCancellable null
-        }
+      executeWithTrustedRedirects(githubApiClient, request, allowAssetRedirectHosts = true) { response ->
+        if (!response.isSuccessful) return@executeWithTrustedRedirects null
         val bytes = response.body?.byteStream()?.use { stream ->
           val buf = ByteArray(MAX_SHA256_ASSET_BYTES)
           var total = 0
@@ -285,7 +389,7 @@ private class AndroidAppUpdateController(
             total += n
           }
           buf.copyOf(total)
-        } ?: return@useCancellable null
+        } ?: return@executeWithTrustedRedirects null
         val text = String(bytes, Charsets.UTF_8)
         HEX_SHA256_REGEX.find(text)?.groupValues?.getOrNull(1)?.lowercase(Locale.US)
       }
@@ -324,14 +428,11 @@ private class AndroidAppUpdateController(
     release: AppReleaseInfo,
     onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
   ): String = withContext(Dispatchers.IO) {
-    if (!isTrustedGitHubHttpsUrl(release.apkDownloadUrl)) {
+    if (!isTrustedGitHubUrl(release.apkDownloadUrl)) {
       throw IOException("安装包下载地址不受信任，已中止下载")
     }
-
-    findCachedApk(release)?.let { cached ->
-      val len = File(cached).length()
-      withContext(Dispatchers.Main) { onProgress(len, len) }
-      return@withContext cached
+    if (release.apkSizeBytes > MAX_APK_BYTES) {
+      throw IOException("安装包大小超出安全上限")
     }
 
     val dir = updatesDir()
@@ -344,20 +445,23 @@ private class AndroidAppUpdateController(
       .get()
       .build()
 
-    val call = githubDownloadClient.newCall(request)
     try {
-      call.useCancellable { response ->
+      executeWithTrustedRedirects(githubDownloadClient, request, allowAssetRedirectHosts = true) { response ->
         if (!response.isSuccessful) {
           throw IOException("下载失败（HTTP ${response.code}）")
-        }
-        val finalUrl = response.request.url.toString()
-        if (!isTrustedGitHubHttpsUrl(finalUrl)) {
-          AppLog.w(TAG, "rejected untrusted redirect target=${AppLog.redactUrl(finalUrl)}")
-          throw IOException("安装包重定向地址不受信任，已中止下载")
         }
 
         val body = response.body ?: throw IOException("安装包响应为空")
         val contentLength = body.contentLength().takeIf { it > 0L } ?: release.apkSizeBytes
+        val maxAllowedBytes = when {
+          release.apkSizeBytes > 0L -> release.apkSizeBytes
+          contentLength > 0L -> contentLength.coerceAtMost(MAX_APK_BYTES)
+          else -> MAX_APK_BYTES
+        }
+        if (contentLength > MAX_APK_BYTES) {
+          throw IOException("安装包体积超出上限，已中止下载")
+        }
+
         val digest = MessageDigest.getInstance("SHA-256")
         var downloaded = 0L
         var lastEmitNs = 0L
@@ -370,6 +474,9 @@ private class AndroidAppUpdateController(
               val read = input.read(buffer)
               if (read < 0) break
               if (read == 0) continue
+              if (downloaded + read > maxAllowedBytes) {
+                throw IOException("安装包大小超出预期，已中止下载")
+              }
               output.write(buffer, 0, read)
               digest.update(buffer, 0, read)
               downloaded += read
@@ -397,10 +504,7 @@ private class AndroidAppUpdateController(
 
         verifyApkPackageAndSignature(partFile)
 
-        if (finalFile.exists()) finalFile.delete()
-        if (!partFile.renameTo(finalFile)) {
-          partFile.copyTo(finalFile, overwrite = true)
-        }
+        moveReplacingAtomically(partFile, finalFile)
 
         // Remove older cached APKs once the new one is verified (leave any unrelated temp .part untouched).
         dir.listFiles()?.forEach { f ->
@@ -420,71 +524,89 @@ private class AndroidAppUpdateController(
     }
   }
 
-  override fun installApk(apkPath: String): InstallLaunchResult {
-    val file = File(apkPath)
-    if (!file.isFile || file.length() <= 0L) {
-      AppLog.w(TAG, "installApk missing file=$apkPath")
-      return InstallLaunchResult.Failed
-    }
-    val inUpdatesDir = runCatching {
-      file.canonicalFile.parentFile == updatesDir().canonicalFile
-    }.getOrDefault(false)
-    if (!inUpdatesDir) {
-      AppLog.w(TAG, "installApk rejected path outside updates cache")
-      return InstallLaunchResult.Failed
-    }
-
-    if (!appContext.packageManager.canRequestPackageInstalls()) {
-      val settingsIntent = Intent(
-        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-        Uri.parse("package:${appContext.packageName}"),
-      ).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      }
-      val openedSettings = try {
-        appContext.startActivity(settingsIntent)
-        true
-      } catch (e: ActivityNotFoundException) {
-        AppLog.i(TAG, "unknown-sources settings activity missing on this TV ROM; trying direct install intent")
-        false
-      } catch (t: Throwable) {
-        AppLog.w(TAG, "unknown-sources settings unavailable, trying direct install intent", t)
-        false
-      }
-      if (openedSettings) return InstallLaunchResult.PermissionRequested
-    }
-
-    return try {
-      val contentUri = FileProvider.getUriForFile(
-        appContext,
-        "${appContext.packageName}.fileprovider",
-        file,
+  private fun moveReplacingAtomically(src: File, dst: File) {
+    try {
+      Files.move(
+        src.toPath(),
+        dst.toPath(),
+        StandardCopyOption.REPLACE_EXISTING,
+        StandardCopyOption.ATOMIC_MOVE,
       )
-      val clip = ClipData.newRawUri("apk", contentUri)
-      val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(contentUri, "application/vnd.android.package-archive")
-        clipData = clip
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (_: Exception) {
+      Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+  }
+
+  override suspend fun installApk(apkPath: String): InstallLaunchResult {
+    val prepared = withContext(Dispatchers.IO) {
+      val file = File(apkPath)
+      if (!file.isFile || file.length() <= 0L) {
+        AppLog.w(TAG, "installApk missing file=$apkPath")
+        return@withContext null
       }
+      val inUpdatesDir = runCatching {
+        file.canonicalFile.parentFile == updatesDir().canonicalFile
+      }.getOrDefault(false)
+      if (!inUpdatesDir) {
+        AppLog.w(TAG, "installApk rejected path outside updates cache")
+        return@withContext null
+      }
+      val uri = runCatching {
+        FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", file)
+      }.getOrNull() ?: return@withContext null
+      file to uri
+    } ?: return InstallLaunchResult.Failed
+
+    val (file, contentUri) = prepared
+
+    return withContext(Dispatchers.Main) {
+      if (!appContext.packageManager.canRequestPackageInstalls()) {
+        val settingsIntent = Intent(
+          Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+          Uri.parse("package:${appContext.packageName}"),
+        ).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val openedSettings = try {
+          appContext.startActivity(settingsIntent)
+          true
+        } catch (_: ActivityNotFoundException) {
+          AppLog.i(TAG, "unknown-sources settings activity missing on this TV ROM; trying direct install intent")
+          false
+        } catch (t: Throwable) {
+          AppLog.w(TAG, "unknown-sources settings unavailable, trying direct install intent", t)
+          false
+        }
+        if (openedSettings) return@withContext InstallLaunchResult.PermissionRequested
+      }
+
       try {
-        appContext.startActivity(viewIntent)
-        AppLog.i(TAG, "launched system installer for ${file.name}")
-      } catch (_: ActivityNotFoundException) {
-        @Suppress("DEPRECATION")
-        val legacyInstallIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
-          data = contentUri
+        val clip = ClipData.newRawUri("apk", contentUri)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+          setDataAndType(contentUri, "application/vnd.android.package-archive")
           clipData = clip
-          putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-          putExtra(Intent.EXTRA_RETURN_RESULT, false)
           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        appContext.startActivity(legacyInstallIntent)
-        AppLog.i(TAG, "launched fallback ACTION_INSTALL_PACKAGE for ${file.name}")
+        try {
+          appContext.startActivity(viewIntent)
+          AppLog.i(TAG, "launched system installer for ${file.name}")
+        } catch (_: ActivityNotFoundException) {
+          @Suppress("DEPRECATION")
+          val legacyInstallIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+            data = contentUri
+            clipData = clip
+            putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+            putExtra(Intent.EXTRA_RETURN_RESULT, false)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          }
+          appContext.startActivity(legacyInstallIntent)
+          AppLog.i(TAG, "launched fallback ACTION_INSTALL_PACKAGE for ${file.name}")
+        }
+        InstallLaunchResult.Launched
+      } catch (err: Throwable) {
+        AppLog.e(TAG, "failed to launch installer for $apkPath", err)
+        InstallLaunchResult.Failed
       }
-      InstallLaunchResult.Launched
-    } catch (err: Throwable) {
-      AppLog.e(TAG, "failed to launch installer for $apkPath", err)
-      InstallLaunchResult.Failed
     }
   }
 
@@ -536,6 +658,13 @@ private class AndroidAppUpdateController(
       throw IOException("安装包应用 ID 不匹配，已拒绝安装")
     }
 
+    val installedVersionCode = extractVersionCode(installedInfo)
+    val archiveVersionCode = extractVersionCode(archiveInfo)
+    if (archiveVersionCode < installedVersionCode) {
+      AppLog.w(TAG, "rejected downgrade apk versionCode=$archiveVersionCode < installed=$installedVersionCode")
+      throw IOException("安装包版本号低于当前版本，已拒绝降级安装")
+    }
+
     var archiveSigners = extractSignerDigests(archiveInfo)
     if (archiveSigners.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
       @Suppress("DEPRECATION")
@@ -558,6 +687,15 @@ private class AndroidAppUpdateController(
     if (!matched) {
       AppLog.w(TAG, "apk signing certificate mismatch for ${apkFile.name}")
       throw IOException("安装包签名与当前版本不一致，已拒绝安装")
+    }
+  }
+
+  private fun extractVersionCode(info: PackageInfo): Long {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      info.longVersionCode
+    } else {
+      @Suppress("DEPRECATION")
+      info.versionCode.toLong()
     }
   }
 
@@ -611,7 +749,16 @@ private suspend fun <T> Call.useCancellable(
 ): T {
   val job = currentCoroutineContext()[Job]
   val handle = job?.invokeOnCompletion { cause ->
-    if (cause != null) cancel()
+    if (cause != null) {
+      // Dispatch socket close off whatever thread cancelled the job (often Main) to avoid NetworkOnMainThreadException.
+      runCatching {
+        SharedOkHttp.baseClient.dispatcher.executorService.execute {
+          runCatching { cancel() }
+        }
+      }.onFailure {
+        runCatching { cancel() }
+      }
+    }
   }
   return try {
     currentCoroutineContext().ensureActive()
@@ -639,8 +786,21 @@ private fun computeFileSha256(file: File): String {
   return digest.digest().joinToString("") { "%02x".format(it) }
 }
 
+private object AndroidUpdateControllerHolder {
+  @Volatile private var instance: AppUpdateController? = null
+
+  fun get(context: Context): AppUpdateController {
+    val existing = instance
+    if (existing != null) return existing
+    return synchronized(this) {
+      instance ?: AndroidAppUpdateController(context.applicationContext ?: context).also { instance = it }
+    }
+  }
+}
+
 @Composable
 actual fun rememberAppUpdateController(): AppUpdateController {
   val context = LocalContext.current
-  return remember(context) { AndroidAppUpdateController(context) }
+  val appContext = context.applicationContext ?: context
+  return remember(appContext) { AndroidUpdateControllerHolder.get(appContext) }
 }

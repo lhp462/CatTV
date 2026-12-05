@@ -29,11 +29,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,6 +48,8 @@ import cattv.state.Screen
 import cattv.theme.catTv
 import cattv.ui.components.tvFocusRing
 
+private val BOTTOM_BAR_PLATFORMS: List<Platform> = Platform.entries.filter { it != Platform.Custom }
+
 /** Mobile glass bottom navigation: hairline top edge, soft accent pill for the active destination. */
 @Composable
 fun PlatformBottomBar(
@@ -49,7 +57,6 @@ fun PlatformBottomBar(
   selectedPlatform: Platform,
   onHomeClick: () -> Unit,
   onPlatformClick: (Platform) -> Unit,
-  switchingLoading: Boolean = false,
   requestHomeFocusSignal: Int = 0,
   onDockFocusChanged: (Boolean) -> Unit = {},
 ) {
@@ -90,12 +97,12 @@ fun PlatformBottomBar(
       ) {
         Icon(
           imageVector = Icons.Default.Favorite,
-          contentDescription = "关注",
+          contentDescription = null,
           tint = if (homeSelected) p.accent else p.textTertiary,
         )
       }
 
-      Platform.entries.filter { it != Platform.Custom }.forEach { platform ->
+      BOTTOM_BAR_PLATFORMS.forEach { platform ->
         val isSelected = selectedScreen == Screen.Platform && platform == selectedPlatform
         DockItem(
           selected = isSelected,
@@ -112,7 +119,7 @@ fun PlatformBottomBar(
           }
           Icon(
             imageVector = icon,
-            contentDescription = platform.title,
+            contentDescription = null,
             tint = if (isSelected) p.accent else p.textTertiary,
           )
         }
@@ -131,12 +138,17 @@ private fun RowScope.DockItem(
   icon: @Composable () -> Unit,
 ) {
   val p = MaterialTheme.catTv
-  val scale = animateFloatAsState(targetValue = if (selected) 1.06f else 1.0f, label = "dockScale").value
-  val bgAlpha = animateFloatAsState(targetValue = if (selected) 1.0f else 0.0f, label = "dockBgAlpha").value
+  val scaleState = animateFloatAsState(targetValue = if (selected) 1.06f else 1.0f, label = "dockScale")
+  val bgAlphaState = animateFloatAsState(targetValue = if (selected) 1.0f else 0.0f, label = "dockBgAlpha")
+  val accentSoft = p.accentSoft
 
   Column(
     modifier = Modifier
       .weight(1f)
+      .semantics {
+        this.role = Role.Tab
+        this.selected = selected
+      }
       .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
       .onFocusChanged { onFocusChanged(it.isFocused || it.hasFocus) }
       .tvFocusRing(RoundedCornerShape(16.dp))
@@ -146,16 +158,29 @@ private fun RowScope.DockItem(
     horizontalAlignment = Alignment.CenterHorizontally,
     verticalArrangement = Arrangement.spacedBy(3.dp),
   ) {
-    Surface(
-      shape = RoundedCornerShape(14.dp),
-      color = p.accentSoft.copy(alpha = p.accentSoft.alpha * bgAlpha),
-      tonalElevation = 0.dp,
-      shadowElevation = 0.dp,
-    ) {
-      Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
-        Box(modifier = Modifier.graphicsLayer(scaleX = scale, scaleY = scale)) {
-          icon()
+    // Defer animation reads to draw/layer phases so switching tabs produces zero per-frame recompositions.
+    Box(
+      modifier = Modifier
+        .drawBehind {
+          val a = bgAlphaState.value
+          if (a > 0.005f) {
+            val radius = 14.dp.toPx()
+            drawRoundRect(
+              color = accentSoft.copy(alpha = accentSoft.alpha * a),
+              cornerRadius = CornerRadius(radius, radius),
+            )
+          }
         }
+        .padding(horizontal = 14.dp, vertical = 4.dp),
+    ) {
+      Box(
+        modifier = Modifier.graphicsLayer {
+          val s = scaleState.value
+          scaleX = s
+          scaleY = s
+        },
+      ) {
+        icon()
       }
     }
 

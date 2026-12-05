@@ -6,6 +6,7 @@ package cattv.util
  */
 class AhoCorasickMatcher private constructor(
   private val nodes: Array<Node>,
+  private val rootAscii: IntArray,
   val isEmpty: Boolean,
 ) {
   private class Node {
@@ -16,10 +17,13 @@ class AhoCorasickMatcher private constructor(
     var isMatch: Boolean = false
 
     fun findChild(ch: Char): Int {
+      val s = size
+      if (s == 0) return -1
+      val k = keys
+      if (s == 1) return if (k[0] == ch) children[0] else -1
       // Sorted binary search over compact primitive CharArray (tiny cache footprint for CJK + ASCII).
       var low = 0
-      var high = size - 1
-      val k = keys
+      var high = s - 1
       while (low <= high) {
         val mid = (low + high) ushr 1
         val midVal = k[mid]
@@ -30,6 +34,16 @@ class AhoCorasickMatcher private constructor(
         }
       }
       return -1
+    }
+
+    fun trim() {
+      if (size == 0) {
+        keys = EMPTY_CHARS
+        children = EMPTY_INTS
+      } else if (keys.size != size) {
+        keys = keys.copyOf(size)
+        children = children.copyOf(size)
+      }
     }
 
     fun insertChild(ch: Char, childIndex: Int) {
@@ -57,12 +71,13 @@ class AhoCorasickMatcher private constructor(
     if (isEmpty) return false
     var state = 0
     val tree = nodes
+    val ascii = rootAscii
     for (i in 0 until text.length) {
       val ch = text[i].lowercaseChar()
-      var next = tree[state].findChild(ch)
+      var next = if (state == 0 && ch.code < 128) ascii[ch.code] else tree[state].findChild(ch)
       while (next < 0 && state != 0) {
         state = tree[state].fail
-        next = tree[state].findChild(ch)
+        next = if (state == 0 && ch.code < 128) ascii[ch.code] else tree[state].findChild(ch)
       }
       if (next >= 0) {
         state = next
@@ -75,7 +90,7 @@ class AhoCorasickMatcher private constructor(
   companion object {
     private val EMPTY_CHARS = CharArray(0)
     private val EMPTY_INTS = IntArray(0)
-    val EMPTY = AhoCorasickMatcher(emptyArray(), isEmpty = true)
+    val EMPTY = AhoCorasickMatcher(emptyArray(), EMPTY_INTS, isEmpty = true)
 
     fun compile(keywords: Collection<String>): AhoCorasickMatcher {
       val cleaned = keywords.asSequence()
@@ -134,8 +149,18 @@ class AhoCorasickMatcher private constructor(
         }
       }
 
+      val asciiRoot = IntArray(128) { -1 }
+      for (i in 0 until root.size) {
+        val c = root.keys[i].code
+        if (c < 128) asciiRoot[c] = root.children[i]
+      }
+      for (i in 0 until nodeList.size) {
+        nodeList[i].trim()
+      }
+
       return AhoCorasickMatcher(
         nodes = nodeList.toTypedArray(),
+        rootAscii = asciiRoot,
         isEmpty = false,
       )
     }

@@ -1,5 +1,6 @@
 package cattv.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,13 +13,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -36,16 +38,20 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import cattv.state.AppState
 import cattv.sync.LAN_SYNC_DEFAULT_TOKEN
 import cattv.sync.LanSyncClient
 import cattv.sync.LanSyncDiscoveredPeer
+import cattv.sync.LanSyncManifest
 import cattv.sync.LanSyncServerInfo
 import cattv.sync.applyIncrementalLanSyncImport
 import cattv.sync.buildMobileLanSyncPayload
 import cattv.sync.normalizeImportTarget
 import cattv.sync.rememberLanSyncController
+import cattv.theme.catTv
 import cattv.ui.components.CategoryPill
 import cattv.ui.components.QrCodeImage
 import cattv.ui.components.ScreenHeader
@@ -56,6 +62,13 @@ import cattv.util.suspendRunCatching
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private data class PendingSyncConfirmation(
+  val peerLabel: String,
+  val baseUrl: String,
+  val token: String,
+  val manifest: LanSyncManifest,
+)
+
 @Composable
 fun SyncScreen(
   appState: AppState,
@@ -64,6 +77,7 @@ fun SyncScreen(
   val deviceProfile = LocalDeviceProfile.current
   val isTv = deviceProfile.isTv
   val canScanQr = deviceProfile.hasCamera && !isTv
+  val p = MaterialTheme.catTv
 
   val controller = rememberLanSyncController()
   val scope = rememberCoroutineScope()
@@ -81,11 +95,52 @@ fun SyncScreen(
   var discoverError by remember { mutableStateOf<String?>(null) }
 
   var manualTarget by remember { mutableStateOf("") }
+  var manualPin by remember { mutableStateOf("") }
   var importBusy by remember { mutableStateOf(false) }
   var importError by remember { mutableStateOf<String?>(null) }
   var importResult by remember { mutableStateOf<String?>(null) }
 
-  fun startImport(target: String, tokenInput: String) {
+  var pinPromptPeer by remember { mutableStateOf<LanSyncDiscoveredPeer?>(null) }
+  var pinPromptInput by remember { mutableStateOf("") }
+  var pinPromptError by remember { mutableStateOf<String?>(null) }
+
+  var pendingConfirm by remember { mutableStateOf<PendingSyncConfirmation?>(null) }
+
+  fun previewImport(target: String, tokenInput: String, peerLabel: String? = null) {
+    if (importBusy) return
+    importBusy = true
+    importError = null
+    importResult = null
+    pinPromptError = null
+    scope.launch {
+      try {
+        suspendRunCatching {
+          val (baseUrl, token) = normalizeImportTarget(target, tokenInput.ifBlank { LAN_SYNC_DEFAULT_TOKEN })
+          val manifest = LanSyncClient.fetchManifest(baseUrl, token)
+          PendingSyncConfirmation(
+            peerLabel = peerLabel ?: baseUrl.removePrefix("http://").removePrefix("https://"),
+            baseUrl = baseUrl,
+            token = token,
+            manifest = manifest,
+          )
+        }.onSuccess { confirm ->
+          pinPromptPeer = null
+          pendingConfirm = confirm
+        }.onFailure { err ->
+          val msg = err.message ?: err.toString()
+          if (pinPromptPeer != null) {
+            pinPromptError = msg
+          } else {
+            importError = msg
+          }
+        }
+      } finally {
+        importBusy = false
+      }
+    }
+  }
+
+  fun confirmImport(confirm: PendingSyncConfirmation) {
     if (importBusy) return
     importBusy = true
     importError = null
@@ -93,13 +148,17 @@ fun SyncScreen(
     scope.launch {
       try {
         suspendRunCatching {
-          val (baseUrl, token) = normalizeImportTarget(target, tokenInput.ifBlank { LAN_SYNC_DEFAULT_TOKEN })
-          val payload = LanSyncClient.fetchPayload(baseUrl, token)
+          val payload = LanSyncClient.fetchPayload(confirm.baseUrl, confirm.token)
           val result = applyIncrementalLanSyncImport(appState, payload)
           "导入成功：新增关注 ${result.addedFollowedStreamers}，新增订阅分区 ${result.addedSubscribedPartitions}，新增屏蔽词 ${result.addedDanmuBlockKeywords}" +
             (if (result.skippedPartitions > 0) "（${result.skippedPartitions} 个分区未匹配已跳过）" else "")
-        }.onSuccess { importResult = it }
-          .onFailure { importError = it.message ?: it.toString() }
+        }.onSuccess {
+          pendingConfirm = null
+          importResult = it
+        }.onFailure {
+          pendingConfirm = null
+          importError = it.message ?: it.toString()
+        }
       } finally {
         importBusy = false
       }
@@ -110,19 +169,148 @@ fun SyncScreen(
     val scanned = text?.trim().orEmpty()
     if (scanned.isBlank()) return@rememberQrCodeScanLauncher
     manualTarget = scanned
-    startImport(target = scanned, tokenInput = LAN_SYNC_DEFAULT_TOKEN)
+    previewImport(target = scanned, tokenInput = manualPin)
   }
 
   LaunchedEffect(Unit) {
     serverInfo = suspendRunCatching { controller.serverStatus() }.getOrNull()
   }
 
-  // On TV, move focus cleanly to the primary action button when opening SyncScreen (avoiding bottom-left rail -> bottom empty jump).
   LaunchedEffect(isTv) {
     if (!isTv) return@LaunchedEffect
     withFrameNanos { }
     delay(45)
     runCatching { primaryActionFocusRequester.requestFocus() }
+  }
+
+  val activePinPeer = pinPromptPeer
+  if (activePinPeer != null) {
+    val pinFieldFocus = remember { FocusRequester() }
+    LaunchedEffect(activePinPeer) {
+      withFrameNanos { }
+      delay(40)
+      runCatching { pinFieldFocus.requestFocus() }
+    }
+    Dialog(onDismissRequest = { if (!importBusy) pinPromptPeer = null }) {
+      Surface(
+        modifier = Modifier
+          .widthIn(max = 420.dp)
+          .fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = p.surface,
+        border = BorderStroke(1.dp, p.hairline),
+      ) {
+        Column(
+          modifier = Modifier.padding(20.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Text(
+            text = "输入 6 位配对码",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            color = p.textPrimary,
+          )
+          Text(
+            text = "目标设备：${activePinPeer.name}（${activePinPeer.host}:${activePinPeer.port}）",
+            style = MaterialTheme.typography.bodySmall,
+            color = p.textSecondary,
+          )
+          OutlinedTextField(
+            value = pinPromptInput,
+            onValueChange = {
+              pinPromptInput = it.trim().take(16)
+              pinPromptError = null
+            },
+            modifier = Modifier
+              .fillMaxWidth()
+              .focusRequester(pinFieldFocus)
+              .tvFocusRing(RoundedCornerShape(12.dp), focusedScale = 1.0f, matchChildFocus = true),
+            shape = RoundedCornerShape(12.dp),
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            label = { Text("共享端屏幕上显示的 6 位配对码") },
+          )
+          if (pinPromptError != null) {
+            Text(pinPromptError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+          }
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            CategoryPill(
+              label = if (importBusy) "验证中…" else "连接并预览",
+              selected = true,
+              onClick = {
+                if (pinPromptInput.isBlank()) {
+                  pinPromptError = "请输入共享端显示的 6 位配对码"
+                  return@CategoryPill
+                }
+                previewImport(
+                  target = activePinPeer.baseUrl,
+                  tokenInput = pinPromptInput,
+                  peerLabel = activePinPeer.name,
+                )
+              },
+            )
+            CategoryPill(
+              label = "取消",
+              selected = false,
+              onClick = { if (!importBusy) pinPromptPeer = null },
+            )
+          }
+        }
+      }
+    }
+  }
+
+  val activeConfirm = pendingConfirm
+  if (activeConfirm != null) {
+    val confirmBtnFocus = remember { FocusRequester() }
+    LaunchedEffect(activeConfirm) {
+      withFrameNanos { }
+      delay(40)
+      runCatching { confirmBtnFocus.requestFocus() }
+    }
+    Dialog(onDismissRequest = { if (!importBusy) pendingConfirm = null }) {
+      Surface(
+        modifier = Modifier
+          .widthIn(max = 440.dp)
+          .fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = p.surface,
+        border = BorderStroke(1.dp, p.hairline),
+      ) {
+        Column(
+          modifier = Modifier.padding(20.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Text(
+            text = "确认增量导入数据",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            color = p.textPrimary,
+          )
+          val summary = activeConfirm.manifest.summary
+          val sourceLabel = activeConfirm.manifest.source.client
+          Text(
+            text = "来源：${activeConfirm.peerLabel}（$sourceLabel）\n" +
+              "包含关注主播：${summary.followedStreamers} 位\n" +
+              "包含自定义分区：${summary.customCategories} 个\n" +
+              "说明：本次导入为增量合并，不会覆盖或删除本机已有关注。",
+            style = MaterialTheme.typography.bodySmall,
+            color = p.textSecondary,
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            CategoryPill(
+              label = if (importBusy) "正在导入…" else "确认导入",
+              selected = true,
+              onClick = { confirmImport(activeConfirm) },
+              modifier = Modifier.focusRequester(confirmBtnFocus),
+            )
+            CategoryPill(
+              label = "取消",
+              selected = false,
+              onClick = { if (!importBusy) pendingConfirm = null },
+            )
+          }
+        }
+      }
+    }
   }
 
   Column(
@@ -139,7 +327,7 @@ fun SyncScreen(
       ScreenHeader(
         title = "多端同步",
         subtitle = "在手机 / 电脑 / 电视之间同步关注列表、收藏分区与弹幕屏蔽词",
-        brandColor = MaterialTheme.colorScheme.primary,
+        brandColor = p.accent,
       )
     }
     Row(
@@ -160,17 +348,18 @@ fun SyncScreen(
     }
 
     if (tabIndex == 0) {
-      ElevatedCard(
+      Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = cardShape,
-        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface),
+        color = p.surface,
+        border = BorderStroke(1.dp, p.hairline),
       ) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-          Text("一键导出（局域网共享）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+          Text("一键导出（局域网共享）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = p.textPrimary)
           Text(
-            "开启后，手机、电视或桌面端可通过同一局域网扫描或扫码导入关注列表、收藏分区与弹幕屏蔽词（增量合并）。",
+            "开启后，手机、电视或桌面端可通过同一局域网扫码或输入 6 位配对码增量合并关注列表、收藏分区与弹幕屏蔽词。",
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+            color = p.textSecondary,
           )
 
           if (serverInfo != null) {
@@ -198,28 +387,27 @@ fun SyncScreen(
               }
               Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                  "端口：${info.port}    Token：${info.token}",
-                  style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                  color = MaterialTheme.colorScheme.primary,
+                  "6 位配对码：${info.token}    端口：${info.port}",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                  color = p.accent,
                 )
                 Text(
                   "本机局域网 IP：${if (ips.isEmpty()) "未获取到" else ips.joinToString(" / ")}",
                   style = MaterialTheme.typography.bodyMedium,
+                  color = p.textPrimary,
                 )
-                if (qrPayload != null) {
-                  Text(
-                    "手机端 CatTV 可直接使用「扫码导入」扫描左侧二维码",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
-                  )
-                }
+                Text(
+                  "配对码不会在网络中广播；闲置 10 分钟、满 15 分钟或连续输错 5 次后自动关闭共享。",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = p.textTertiary,
+                )
               }
             }
           } else {
             Text(
               "当前状态：未开启局域网共享",
               style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+              color = p.textSecondary,
             )
           }
 
@@ -227,49 +415,39 @@ fun SyncScreen(
             Text(exportError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
           }
 
+          // Single stable CategoryPill callsite preserves TV D-pad focus across Start <-> Stop state changes.
           Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (serverInfo == null) {
-              CategoryPill(
-                label = if (exportBusy) "正在启动…" else "开始局域网共享",
-                selected = true,
-                onClick = {
-                  if (exportBusy) return@CategoryPill
-                  exportBusy = true
-                  exportError = null
-                  scope.launch {
-                    try {
+            val isSharing = serverInfo != null
+            CategoryPill(
+              label = when {
+                exportBusy -> if (isSharing) "正在停止…" else "正在启动…"
+                isSharing -> "停止共享"
+                else -> "开始局域网共享"
+              },
+              selected = true,
+              onClick = {
+                if (exportBusy) return@CategoryPill
+                exportBusy = true
+                exportError = null
+                scope.launch {
+                  try {
+                    if (isSharing) {
+                      suspendRunCatching { controller.stopServer() }
+                        .onFailure { exportError = it.message ?: it.toString() }
+                      serverInfo = suspendRunCatching { controller.serverStatus() }.getOrNull()
+                    } else {
                       suspendRunCatching {
                         val payload = buildMobileLanSyncPayload(appState)
                         serverInfo = controller.startServer(payload)
                       }.onFailure { exportError = it.message ?: it.toString() }
-                    } finally {
-                      exportBusy = false
                     }
+                  } finally {
+                    exportBusy = false
                   }
-                },
-                modifier = Modifier.focusRequester(primaryActionFocusRequester),
-              )
-            } else {
-              CategoryPill(
-                label = "停止共享",
-                selected = true,
-                onClick = {
-                  if (exportBusy) return@CategoryPill
-                  exportBusy = true
-                  exportError = null
-                  scope.launch {
-                    try {
-                      suspendRunCatching { controller.stopServer() }
-                        .onFailure { exportError = it.message ?: it.toString() }
-                      serverInfo = suspendRunCatching { controller.serverStatus() }.getOrNull()
-                    } finally {
-                      exportBusy = false
-                    }
-                  }
-                },
-                modifier = Modifier.focusRequester(primaryActionFocusRequester),
-              )
-            }
+                }
+              },
+              modifier = Modifier.focusRequester(primaryActionFocusRequester),
+            )
 
             CategoryPill(
               label = "刷新状态",
@@ -283,17 +461,18 @@ fun SyncScreen(
         }
       }
     } else {
-      ElevatedCard(
+      Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = cardShape,
-        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface),
+        color = p.surface,
+        border = BorderStroke(1.dp, p.hairline),
       ) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-          Text("一键导入（局域网自动发现）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+          Text("局域网设备发现", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = p.textPrimary)
           Text(
-            "在手机或桌面端开启「导出共享」后，点击下方「搜索局域网设备」即可免输入一键同步到电视端。",
+            "在手机或桌面端开启「导出共享」后，点击下方「搜索局域网设备」并核对 6 位配对码即可同步。",
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+            color = p.textSecondary,
           )
 
           if (discoverError != null) {
@@ -332,14 +511,15 @@ fun SyncScreen(
             Text(
               "暂未发现局域网共享端（若路由器隔离了 mDNS 广播，可使用下方手动输入 IP 导入）。",
               style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+              color = p.textTertiary,
             )
           } else {
             peers.forEach { peer ->
-              ElevatedCard(
+              Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
+                color = p.surfaceMuted,
+                border = BorderStroke(1.dp, p.hairline),
               ) {
                 Row(
                   modifier = Modifier
@@ -349,18 +529,26 @@ fun SyncScreen(
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
                   Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(peer.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                    Text(peer.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = p.textPrimary)
                     Text(
                       "${peer.host}:${peer.port}",
                       style = MaterialTheme.typography.bodySmall,
-                      color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                      color = p.textSecondary,
                     )
                   }
                   Spacer(modifier = Modifier.width(12.dp))
                   CategoryPill(
-                    label = if (importBusy) "导入中…" else "一键导入",
+                    label = if (importBusy) "连接中…" else if (peer.token != null) "预览导入" else "输入配对码",
                     selected = true,
-                    onClick = { startImport(target = peer.baseUrl, tokenInput = peer.token ?: LAN_SYNC_DEFAULT_TOKEN) },
+                    onClick = {
+                      if (peer.token != null) {
+                        previewImport(target = peer.baseUrl, tokenInput = peer.token, peerLabel = peer.name)
+                      } else {
+                        pinPromptInput = ""
+                        pinPromptError = null
+                        pinPromptPeer = peer
+                      }
+                    },
                   )
                 }
               }
@@ -369,13 +557,14 @@ fun SyncScreen(
         }
       }
 
-      ElevatedCard(
+      Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = cardShape,
-        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface),
+        color = p.surface,
+        border = BorderStroke(1.dp, p.hairline),
       ) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-          Text("手动输入地址导入", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+          Text("手动输入地址导入", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = p.textPrimary)
 
           OutlinedTextField(
             value = manualTarget,
@@ -385,14 +574,26 @@ fun SyncScreen(
               .tvFocusRing(RoundedCornerShape(12.dp), focusedScale = 1.0f, matchChildFocus = true),
             shape = RoundedCornerShape(12.dp),
             singleLine = true,
-            label = { Text("共享端 IP 或完整地址（如 192.168.1.8:8765）") },
+            label = { Text("共享端局域网 IP 或完整地址（如 192.168.1.8:38999）") },
+          )
+
+          OutlinedTextField(
+            value = manualPin,
+            onValueChange = { manualPin = it.trim().take(16) },
+            modifier = Modifier
+              .fillMaxWidth()
+              .tvFocusRing(RoundedCornerShape(12.dp), focusedScale = 1.0f, matchChildFocus = true),
+            shape = RoundedCornerShape(12.dp),
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            label = { Text("6 位配对码（若上方地址已含 token 参数可留空）") },
           )
 
           if (importError != null) {
             Text(importError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
           }
           if (importResult != null) {
-            Text(importResult!!, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
+            Text(importResult!!, color = p.accent, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
           }
 
           Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -404,11 +605,11 @@ fun SyncScreen(
               )
             }
             CategoryPill(
-              label = if (importBusy) "正在导入…" else "开始导入",
+              label = if (importBusy) "正在连接…" else "预览并导入",
               selected = manualTarget.trim().isNotEmpty(),
               onClick = {
                 if (manualTarget.trim().isNotEmpty() && !importBusy) {
-                  startImport(target = manualTarget, tokenInput = LAN_SYNC_DEFAULT_TOKEN)
+                  previewImport(target = manualTarget, tokenInput = manualPin)
                 }
               },
             )

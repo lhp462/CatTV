@@ -122,11 +122,13 @@ internal class HevcFlvExtractor : Extractor {
   private var state = STATE_READING_FLV_HEADER
   private var hasLatchedTimestampOffset = false
   private var mediaTagTimestampOffsetUs = 0L
-  private var hasLastRawMediaTs = false
-  private var lastRawMediaTsMs = 0L
-  private var timestampEpochOffsetMs = 0L
-  private var maxUnwrappedMediaTsMs = 0L
+  private val timestampUnwrapper = FlvTimestampUnwrapper(
+    backwardsResetThresholdMs = TIMESTAMP_BACKWARDS_RESET_THRESHOLD_MS,
+    onLog = { msg -> AppLog.w(TAG, msg) },
+  )
   private var lastEmittedMediaUs = 0L
+  private var reanchoredVideoRawMs = Long.MIN_VALUE
+  private var reanchoredVideoEpochOffsetMs = 0L
 
   private var bytesToNextTagHeader = 0
   private var tagType = 0
@@ -181,19 +183,23 @@ internal class HevcFlvExtractor : Extractor {
       state = STATE_READING_FLV_HEADER
       hasLatchedTimestampOffset = false
       mediaTagTimestampOffsetUs = 0L
-      hasLastRawMediaTs = false
-      lastRawMediaTsMs = 0L
-      timestampEpochOffsetMs = 0L
-      maxUnwrappedMediaTsMs = 0L
+      timestampUnwrapper.reset()
       lastEmittedMediaUs = 0L
+      reanchoredVideoRawMs = Long.MIN_VALUE
+      reanchoredVideoEpochOffsetMs = 0L
       mediaTagsSinceFirstFormat = 0
       firstFormatTimestampUs = C.TIME_UNSET
+      videoNalLengthFieldLength = 4
+      videoIsRawPassthrough = false
+      hasOutputVideoFormat = false
       lastVideoSeqHeaderBytes = null
       lastVideoSeqCodecKey = 0
+      audioFormat = -1
+      hasParsedAudioHeader = false
+      hasOutputAudioFormat = false
+      exAudioFourCc = 0
       lastAudioSeqHeaderBytes = null
       lastAudioSeqCodecKey = 0
-      hasParsedAudioHeader = false
-      exAudioFourCc = 0
     } else {
       state = STATE_READING_TAG_HEADER
     }
@@ -201,7 +207,11 @@ internal class HevcFlvExtractor : Extractor {
     hasOutputVideoKeyframe = false
   }
 
-  override fun release() = Unit
+  override fun release() {
+    if (tagData.capacity() > 256 * 1024) {
+      tagData.reset(ByteArray(0), 0)
+    }
+  }
 
   override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
     while (true) {
@@ -401,33 +411,8 @@ internal class HevcFlvExtractor : Extractor {
       return 0L
     }
 
-    val unwrappedMs: Long
-    if (hasLastRawMediaTs) {
-      if (timestampEpochOffsetMs >= 0x1_0000_0000L && lastRawMediaTsMs <= 0x0FFFFFFFL && rawMs >= 0xF0000000L) {
-        // Slightly-late interleaved tag from the other track just before a 32-bit rollover.
-        unwrappedMs = rawMs + (timestampEpochOffsetMs - 0x1_0000_0000L)
-      } else {
-        if (lastRawMediaTsMs >= 0xF0000000L && rawMs <= 0x0FFFFFFFL) {
-          timestampEpochOffsetMs += 0x1_0000_0000L
-          AppLog.i(TAG, "unwrapped 32-bit FLV timestamp rollover: lastRaw=$lastRawMediaTsMs raw=$rawMs")
-        } else if (rawMs < lastRawMediaTsMs - TIMESTAMP_BACKWARDS_RESET_THRESHOLD_MS) {
-          val newAnchorMs = maxUnwrappedMediaTsMs + 20L
-          timestampEpochOffsetMs = newAnchorMs - rawMs
-          AppLog.w(TAG, "adjusted FLV backwards timestamp reset: lastRaw=$lastRawMediaTsMs raw=$rawMs anchorMs=$newAnchorMs")
-        }
-        lastRawMediaTsMs = rawMs
-        unwrappedMs = rawMs + timestampEpochOffsetMs
-      }
-    } else {
-      lastRawMediaTsMs = rawMs
-      hasLastRawMediaTs = true
-      unwrappedMs = rawMs + timestampEpochOffsetMs
-    }
-
-    if (unwrappedMs > maxUnwrappedMediaTsMs) {
-      maxUnwrappedMediaTsMs = unwrappedMs
-    }
-    val unwrappedUs = unwrappedMs * 1_000L
+    var unwrappedMs = timestampUnwrapper.unwrap(rawMs = rawMs, isVideo = isVideo)
+    var unwrappedUs = unwrappedMs * 1_000L
 
     if (!hasLatchedTimestampOffset) {
       hasLatchedTimestampOffset = true
@@ -435,11 +420,40 @@ internal class HevcFlvExtractor : Extractor {
     } else if (isFirstVideoKeyframe) {
       val candidateUs = unwrappedUs + mediaTagTimestampOffsetUs
       if (candidateUs - lastEmittedMediaUs > INITIAL_EPOCH_JUMP_THRESHOLD_US) {
+        val targetEmittedUs = lastEmittedMediaUs + 20_000L
+        val desiredUnwrappedMs = ((targetEmittedUs - mediaTagTimestampOffsetUs) / 1_000L).coerceAtLeast(0L)
         AppLog.w(
           TAG,
-          "re-anchoring FLV initial epoch jump on first video keyframe: jumpMs=${(candidateUs - lastEmittedMediaUs) / 1000L}",
+          "re-anchoring FLV initial video epoch jump on first keyframe: jumpMs=${(candidateUs - lastEmittedMediaUs) / 1000L}",
         )
-        mediaTagTimestampOffsetUs = (lastEmittedMediaUs + 20_000L) - unwrappedUs
+        // Re-anchor only the video track's raw epoch so audio (which started at 0ms) is never dragged negative.
+        timestampUnwrapper.reanchorTrack(isVideo = true, rawMs = rawMs, desiredUnwrappedMs = desiredUnwrappedMs)
+        reanchoredVideoRawMs = rawMs
+        reanchoredVideoEpochOffsetMs = timestampUnwrapper.currentEpochOffsetMs(isVideo = true)
+        unwrappedMs = desiredUnwrappedMs
+        unwrappedUs = unwrappedMs * 1_000L
+      }
+    } else if (!isVideo && reanchoredVideoRawMs != Long.MIN_VALUE) {
+      val candidateUs = unwrappedUs + mediaTagTimestampOffsetUs
+      if (candidateUs - lastEmittedMediaUs > INITIAL_EPOCH_JUMP_THRESHOLD_US) {
+        val videoEpochOffsetMs = timestampUnwrapper.currentEpochOffsetMs(isVideo = true)
+        if (videoEpochOffsetMs == reanchoredVideoEpochOffsetMs) {
+          val alignedUnwrappedMs = rawMs + videoEpochOffsetMs
+          val alignedMappedUs = alignedUnwrappedMs * 1_000L + mediaTagTimestampOffsetUs
+          val nearReanchoredVideoClock =
+            kotlin.math.abs(rawMs - reanchoredVideoRawMs) <= 5_000L ||
+              kotlin.math.abs(alignedMappedUs - lastEmittedMediaUs) <= 5_000_000L
+          if (nearReanchoredVideoClock) {
+            AppLog.w(
+              TAG,
+              "aligning primed FLV audio jump to re-anchored video clock: jumpMs=${(candidateUs - lastEmittedMediaUs) / 1000L}",
+            )
+            timestampUnwrapper.reanchorTrack(isVideo = false, rawMs = rawMs, desiredUnwrappedMs = alignedUnwrappedMs)
+            reanchoredVideoRawMs = Long.MIN_VALUE
+            unwrappedMs = alignedUnwrappedMs
+            unwrappedUs = unwrappedMs * 1_000L
+          }
+        }
       }
     }
 
@@ -563,12 +577,14 @@ internal class HevcFlvExtractor : Extractor {
   }
 
   private fun parseAv1SequenceHeader(data: ParsableByteArray) {
-    if (data.bytesLeft() < 4) return
-    val configBytes = ByteArray(data.bytesLeft())
-    data.readBytes(configBytes, 0, configBytes.size)
-    if (hasOutputVideoFormat && lastVideoSeqCodecKey == FOURCC_AV01 && lastVideoSeqHeaderBytes?.contentEquals(configBytes) == true) {
+    val len = data.bytesLeft()
+    if (len < 4) return
+    if (hasOutputVideoFormat && lastVideoSeqCodecKey == FOURCC_AV01 && byteSliceEquals(lastVideoSeqHeaderBytes, data.data, data.position, len)) {
+      data.skipBytes(len)
       return
     }
+    val configBytes = ByteArray(len)
+    data.readBytes(configBytes, 0, len)
     val output = getOrCreateVideoOutput() ?: return
     val isUpdate = hasOutputVideoFormat
     videoIsRawPassthrough = true
@@ -595,13 +611,15 @@ internal class HevcFlvExtractor : Extractor {
   }
 
   private fun parseVideoSequenceHeader(data: ParsableByteArray, isHevc: Boolean) {
-    if (data.bytesLeft() < 5) return
-    val configBytes = ByteArray(data.bytesLeft())
-    data.readBytes(configBytes, 0, configBytes.size)
+    val len = data.bytesLeft()
+    if (len < 5) return
     val codecKey = if (isHevc) VIDEO_CODEC_HEVC else VIDEO_CODEC_AVC
-    if (hasOutputVideoFormat && lastVideoSeqCodecKey == codecKey && lastVideoSeqHeaderBytes?.contentEquals(configBytes) == true) {
+    if (hasOutputVideoFormat && lastVideoSeqCodecKey == codecKey && byteSliceEquals(lastVideoSeqHeaderBytes, data.data, data.position, len)) {
+      data.skipBytes(len)
       return
     }
+    val configBytes = ByteArray(len)
+    data.readBytes(configBytes, 0, len)
     val isUpdate = hasOutputVideoFormat
 
     if (isHevc) {
@@ -833,7 +851,11 @@ internal class HevcFlvExtractor : Extractor {
       data.readBytes(nalLengthData, nalLengthBytesToFill, videoNalLengthFieldLength)
       nalLength.position = 0
       val bytesToWrite = nalLength.readInt()
-      if (bytesToWrite <= 0 || bytesToWrite > data.bytesLeft()) {
+      if (bytesToWrite == 0) {
+        // Skip zero-length filler NALs rather than truncating the rest of the video frame.
+        continue
+      }
+      if (bytesToWrite < 0 || bytesToWrite > data.bytesLeft()) {
         break
       }
       nalStartCode.position = 0
@@ -857,22 +879,7 @@ internal class HevcFlvExtractor : Extractor {
     startPos: Int,
     limit: Int,
     nalLenFieldLength: Int,
-  ): Boolean {
-    var pos = startPos
-    var nalCount = 0
-    while (pos + nalLenFieldLength <= limit) {
-      var nalLen = 0
-      for (i in 0 until nalLenFieldLength) {
-        nalLen = (nalLen shl 8) or (buf[pos + i].toInt() and 0xFF)
-      }
-      if (nalLen <= 0 || nalLen > limit - pos - nalLenFieldLength) {
-        return false
-      }
-      pos += nalLenFieldLength + nalLen
-      nalCount += 1
-    }
-    return nalCount > 0 && pos == limit
-  }
+  ): Boolean = isValidLengthPrefixedNalStream(buf, startPos, limit, nalLenFieldLength)
 
   private fun looksLikeAnnexB(buf: ByteArray, offset: Int, limit: Int): Boolean {
     if (limit - offset >= 4 &&
@@ -1081,10 +1088,14 @@ internal class HevcFlvExtractor : Extractor {
         when (fourCc) {
           FOURCC_MP4A -> {
             exAudioFourCc = fourCc
+            audioFormat = AUDIO_FORMAT_EX_HEADER
+            hasParsedAudioHeader = true
             configureAacAudioFormat(cfgBytes, header, isEnhancedFlv = true)
           }
           FOURCC_OPUS -> {
             exAudioFourCc = fourCc
+            audioFormat = AUDIO_FORMAT_EX_HEADER
+            hasParsedAudioHeader = true
             if (hasOutputAudioFormat && lastAudioSeqCodecKey == FOURCC_OPUS && lastAudioSeqHeaderBytes?.contentEquals(cfgBytes) == true) {
               return false
             }
@@ -1116,6 +1127,8 @@ internal class HevcFlvExtractor : Extractor {
           }
           FOURCC_MP3, FOURCC_AC3, FOURCC_EC3 -> {
             exAudioFourCc = fourCc
+            audioFormat = AUDIO_FORMAT_EX_HEADER
+            hasParsedAudioHeader = true
             // Defer format configuration until the first coded frame so real sample rate & channel count
             // can be parsed from the bitstream sync header rather than hardcoded.
             if (hasOutputAudioFormat && lastAudioSeqCodecKey != fourCc) {
@@ -1128,16 +1141,20 @@ internal class HevcFlvExtractor : Extractor {
         if (exAudioFourCc != 0 && fourCc != exAudioFourCc) {
           return false
         }
-        if (!hasOutputAudioFormat) {
+        if (!hasOutputAudioFormat || lastAudioSeqCodecKey != fourCc) {
           when (fourCc) {
             FOURCC_MP3 -> {
               exAudioFourCc = fourCc
+              audioFormat = AUDIO_FORMAT_EX_HEADER
+              hasParsedAudioHeader = true
               if (!configureMp3AudioFormatFromFrame(data, fallbackHeaderByte = null, codecKey = FOURCC_MP3)) {
                 return false
               }
             }
             FOURCC_AC3, FOURCC_EC3 -> {
               exAudioFourCc = fourCc
+              audioFormat = AUDIO_FORMAT_EX_HEADER
+              hasParsedAudioHeader = true
               if (!configureAc3OrEc3FormatFromFrame(data, fourCc)) {
                 return false
               }
@@ -1156,8 +1173,9 @@ internal class HevcFlvExtractor : Extractor {
       return false
     }
 
-    if (!hasParsedAudioHeader) {
+    if (!hasParsedAudioHeader || (tagSoundFormat != audioFormat && (tagSoundFormat == AUDIO_FORMAT_MP3 || tagSoundFormat == AUDIO_FORMAT_AAC || tagSoundFormat == AUDIO_FORMAT_ALAW || tagSoundFormat == AUDIO_FORMAT_ULAW))) {
       audioFormat = tagSoundFormat
+      exAudioFourCc = 0
       when (audioFormat) {
         AUDIO_FORMAT_MP3 -> {
           if (!configureMp3AudioFormatFromFrame(data, fallbackHeaderByte = header, codecKey = AUDIO_FORMAT_MP3)) {
@@ -1180,6 +1198,9 @@ internal class HevcFlvExtractor : Extractor {
           lastAudioSeqHeaderBytes = null
         }
         AUDIO_FORMAT_AAC -> {
+          if (hasOutputAudioFormat && lastAudioSeqCodecKey != AUDIO_FORMAT_AAC) {
+            hasOutputAudioFormat = false
+          }
           hasParsedAudioHeader = true
         }
         else -> return false
@@ -1200,11 +1221,16 @@ internal class HevcFlvExtractor : Extractor {
       if (data.bytesLeft() < 1) return false
       val packetType = data.readUnsignedByte()
       if (packetType == AAC_PACKET_TYPE_SEQUENCE_HEADER) {
-        val configBytes = ByteArray(data.bytesLeft())
-        data.readBytes(configBytes, 0, configBytes.size)
+        val len = data.bytesLeft()
+        if (hasOutputAudioFormat && lastAudioSeqCodecKey == AUDIO_FORMAT_AAC && byteSliceEquals(lastAudioSeqHeaderBytes, data.data, data.position, len)) {
+          data.skipBytes(len)
+          return false
+        }
+        val configBytes = ByteArray(len)
+        data.readBytes(configBytes, 0, len)
         configureAacAudioFormat(configBytes, header, isEnhancedFlv = false)
         return false
-      } else if (packetType == AAC_PACKET_TYPE_RAW && hasOutputAudioFormat) {
+      } else if (packetType == AAC_PACKET_TYPE_RAW && hasOutputAudioFormat && lastAudioSeqCodecKey == AUDIO_FORMAT_AAC) {
         val out = audioOutput ?: return false
         val sampleSize = data.bytesLeft()
         if (sampleSize <= 0) return false

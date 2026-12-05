@@ -101,6 +101,18 @@ interface CatTvRepository {
 
   suspend fun fetchDouyuCategories(): DouyuCategories
 
+  fun peekCachedHuyaCategories(): List<HuyaCate1>? = null
+
+  fun peekCachedBilibiliCategories(): List<BilibiliCate1>? = null
+
+  fun peekCachedDouyinCategories(): List<DouyinCate1>? = null
+
+  fun peekCachedDouyuCategories(): DouyuCategories? = null
+
+  fun peekCachedDouyuThreeCate(cate2Id: String): List<DouyuCate3>? = null
+
+  fun trimMemory() {}
+
   suspend fun fetchDouyuThreeCate(cate2Id: String): List<DouyuCate3>
 
   suspend fun fetchDouyuLiveListByCate2(cate2Id: String, offset: Int, limit: Int): PagedResult<Streamer>

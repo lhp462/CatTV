@@ -209,12 +209,11 @@ internal object DouyinProtoLite {
     onAckNeeded: (extOffset: Int, extLength: Int) -> Unit,
     onChat: (DanmakuMessage) -> Unit,
   ) {
+    var needAck = false
+    var extOff = 0
+    var extLen = 0
     try {
       val r = SliceReader(data, 0, length)
-      var needAck = false
-      var extOff = 0
-      var extLen = 0
-
       while (!r.isEof()) {
         val key = r.readKeyOrEof()
         if (key < 0) break
@@ -225,7 +224,12 @@ internal object DouyinProtoLite {
             val msgRange = r.readSliceRange()
             val msgStart = (msgRange ushr 32).toInt()
             val msgLen = msgRange.toInt()
-            decodeMessageIfChat(data, msgStart, msgStart + msgLen, roomId, onChat)
+            // Isolate per-message decoding so one malformed item never aborts the rest of the batch or skips ack.
+            try {
+              decodeMessageIfChat(data, msgStart, msgStart + msgLen, roomId, onChat)
+            } catch (_: Exception) {
+              // Skip single corrupted sub-message
+            }
           } else {
             r.skip(wire)
           }
@@ -240,12 +244,12 @@ internal object DouyinProtoLite {
           else -> r.skip(wire)
         }
       }
+    } catch (_: Exception) {
+      // Ignore malformed outer wire packet without crashing WS loop
+    }
 
-      if (needAck) {
-        onAckNeeded(extOff, extLen)
-      }
-    } catch (_: Throwable) {
-      // Ignore malformed wire packet without crashing WS loop
+    if (needAck) {
+      onAckNeeded(extOff, extLen)
     }
   }
 
