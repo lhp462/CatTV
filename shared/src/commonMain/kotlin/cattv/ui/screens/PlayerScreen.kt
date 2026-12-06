@@ -986,6 +986,7 @@ fun PlayerScreen(
               if (it != null && it > 0f) videoReady = true
             },
             onPlaybackStatsChanged = { playbackStatsState.value = it },
+            onSharpenAutoDowngraded = { mode -> appState.updateVideoSharpenMode(mode) },
             onSharpenAutoDisabled = { appState.updateVideoSharpenMode(VideoSharpenMode.Off) },
             onHardwareVideoDecoderFailed = ::handleHardwareVideoDecoderFailed,
             onStallDetected = { reason -> triggerStreamAutoHeal(reason = reason) },
@@ -1539,6 +1540,7 @@ fun PlayerScreen(
                   if (it != null && it > 0f) videoReady = true
                 },
                 onPlaybackStatsChanged = { playbackStatsState.value = it },
+                onSharpenAutoDowngraded = { mode -> appState.updateVideoSharpenMode(mode) },
                 onSharpenAutoDisabled = { appState.updateVideoSharpenMode(VideoSharpenMode.Off) },
                 onHardwareVideoDecoderFailed = ::handleHardwareVideoDecoderFailed,
                 onStallDetected = { reason -> triggerStreamAutoHeal(reason = reason) },

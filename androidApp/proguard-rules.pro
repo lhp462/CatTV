@@ -46,7 +46,7 @@
 
 # Custom Media3 player components & reflective VideoEffects pipeline entrypoints
 # (media3-exoplayer consumer rules also conditionally keep SingleInputVideoGraph & DefaultVideoFrameProcessor)
--keep class cattv.ui.player.CasSharpenGlEffect { *; }
+-keep class cattv.ui.player.VideoEnhanceGlEffect { *; }
 -keep class cattv.ui.player.HevcFlvExtractor { *; }
 -if class * implements androidx.media3.exoplayer.ExoPlayer {
   public void setVideoEffects(java.util.List);

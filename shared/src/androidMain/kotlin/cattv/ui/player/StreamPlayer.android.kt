@@ -69,7 +69,10 @@ import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.video.MediaCodecVideoDecoderException
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.PlaybackVideoGraphWrapper
+import androidx.media3.exoplayer.video.VideoFrameReleaseControl
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import androidx.media3.exoplayer.video.VideoSink
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
@@ -151,8 +154,12 @@ private class CatTvMediaCodecSelector(
  * Cross-device MediaCodec video renderer with color-pipeline protection:
  * - On MStar/MTK legacy OMX decoders (`OMX.MS.*`), strips redundant SDR `KEY_COLOR_*` overrides so the TV's
  *   OMX HAL does not double-stretch Limited Range (`[16..235] -> [0..255]`) and clip highlights.
- * - In Color-Safe mode on Android 12+ (API 31+), requests native hardware HDR-to-SDR tone mapping
- *   (`KEY_COLOR_TRANSFER_REQUEST = COLOR_TRANSFER_SDR_VIDEO`) for live HDR/HLG streams.
+ * - In Color-Safe mode with GPU enhancement active, enables Media3 OpenGL HDR-to-SDR tone mapping on
+ *   [PlaybackVideoGraphWrapper] so BT.2020 PQ/HLG streams are tone-mapped to calibrated BT.709 SDR
+ *   (including on Android 8-11 where decoder tone-mapping is unavailable) instead of feeding raw PQ
+ *   into an sRGB `TextureView`.
+ * - In Color-Safe mode without GL effects on Android 12+ (API 31+), requests native hardware HDR-to-SDR
+ *   tone mapping (`KEY_COLOR_TRANSFER_REQUEST = COLOR_TRANSFER_SDR_VIDEO`).
  */
 @OptIn(UnstableApi::class)
 private class CatTvVideoRenderer(
@@ -177,6 +184,15 @@ private class CatTvVideoRenderer(
   eventListener,
   maxDroppedFramesToNotify,
 ) {
+  override fun createPlaybackVideoGraphWrapper(
+    context: Context,
+    videoFrameReleaseControl: VideoFrameReleaseControl,
+  ): PlaybackVideoGraphWrapper {
+    return super.createPlaybackVideoGraphWrapper(context, videoFrameReleaseControl).apply {
+      setRequestOpenGlToneMapping(colorSafeActive)
+    }
+  }
+
   override fun getMediaFormat(
     format: Format,
     codecMimeType: String,
@@ -187,13 +203,19 @@ private class CatTvVideoRenderer(
   ): MediaFormat {
     val ci = format.colorInfo
     val isHdr = ColorInfo.isTransferHdr(ci)
+    val hdrDecision = VideoEnhanceParams.resolveHdrPipelineDecision(
+      isHdr = isHdr,
+      isBt2020ColorSpace = ci?.colorSpace == C.COLOR_SPACE_BT2020,
+      hasHdrStaticInfo = ci?.hdrStaticInfo != null,
+      colorSafeActive = colorSafeActive,
+      sharpenPipelineActive = sharpenPipelineActive,
+      sdkInt = Build.VERSION.SDK_INT,
+    )
     val stripColorInfo = ci != null && (
       // MStar legacy OMX HALs mis-apply explicit SDR color-range/standard keys on live streams.
       // Only apply when hardware decoding is active so software decoders keep accurate color metadata.
       (!isHdr && !softwareDecodeActive && DeviceMediaCapabilities.hasLegacyMstarOmx) ||
-        // On Android 8-11 in Color-Safe mode, uncalibrated live HDR streams lacking mastering metadata
-        // trigger 500-2000 nit HDR panel spikes; strip HDR static/transfer hints so output stays SDR-safe.
-        (isHdr && colorSafeActive && Build.VERSION.SDK_INT < Build.VERSION_CODES.S && ci.hdrStaticInfo == null)
+        hdrDecision.stripLegacyHdrColorInfo
       )
     val effectiveFormat = if (stripColorInfo) {
       format.buildUpon().setColorInfo(null).build()
@@ -208,16 +230,43 @@ private class CatTvVideoRenderer(
       deviceNeedsNoPostProcessWorkaround,
       tunnelingAudioSessionId,
     )
-    // Skip decoder-level HDR->SDR tone mapping when the GL VideoFrameProcessor pipeline is active so HDR
-    // DefaultVideoFrameProcessor does not double-tonemap the output.
-    if (isHdr && colorSafeActive && !sharpenPipelineActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    // Skip decoder-level HDR->SDR tone mapping when Media3's OpenGL tone-mapping graph is active so
+    // the output is never double-tonemapped.
+    if (hdrDecision.requestDecoderSdrToneMapping && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       mediaFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
     }
     AppLog.i(
       "CatTV-Player",
-      "videoMediaFormat mime=$codecMimeType ${format.width}x${format.height} colorInfo=$ci strip=$stripColorInfo colorSafe=$colorSafeActive sharpen=$sharpenPipelineActive api=${Build.VERSION.SDK_INT}",
+      "videoMediaFormat mime=$codecMimeType ${format.width}x${format.height} colorInfo=$ci strip=$stripColorInfo decSdrTonemap=${hdrDecision.requestDecoderSdrToneMapping} glSdrTonemap=${sharpenPipelineActive && hdrDecision.requestOpenGlToneMapping} colorSafe=$colorSafeActive sharpen=$sharpenPipelineActive api=${Build.VERSION.SDK_INT}",
     )
     return mediaFormat
+  }
+
+  override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {
+    super.onOutputFormatChanged(format, mediaFormat)
+    if (mediaFormat != null) {
+      val outTransfer = if (mediaFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+        runCatching { mediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
+      } else {
+        null
+      }
+      val outStandard = if (mediaFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+        runCatching { mediaFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD) }.getOrNull()
+      } else {
+        null
+      }
+      val outRange = if (mediaFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+        runCatching { mediaFormat.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrNull()
+      } else {
+        null
+      }
+      if (outTransfer != null || outStandard != null || outRange != null) {
+        AppLog.i(
+          "CatTV-Player",
+          "decoderOutputColor ${format.width}x${format.height} transfer=$outTransfer standard=$outStandard range=$outRange colorSafe=$colorSafeActive sharpen=$sharpenPipelineActive",
+        )
+      }
+    }
   }
 }
 
@@ -570,6 +619,7 @@ actual fun StreamPlayer(
   onBufferingChanged: (Boolean) -> Unit,
   onVideoAspectRatioChanged: (Float?) -> Unit,
   onPlaybackStatsChanged: (StreamPlaybackStats) -> Unit,
+  onSharpenAutoDowngraded: (VideoSharpenMode) -> Unit,
   onSharpenAutoDisabled: () -> Unit,
   onHardwareVideoDecoderFailed: () -> Unit,
   onStallDetected: (String) -> Unit,
@@ -601,14 +651,38 @@ actual fun StreamPlayer(
   val softwareDecodeActive = renderMode == VideoRenderMode.SoftwareSafe ||
     forceSoftwareDecode ||
     internalSoftwareFallback
-  val effectiveSharpenMode = if (casFallbackDisabled || softwareDecodeActive) VideoSharpenMode.Off else sharpenMode
-  val sharpenPipelineActive = effectiveSharpenMode != VideoSharpenMode.Off
   val colorSafeRenderActive = when {
     softwareDecodeActive -> true
     renderMode == VideoRenderMode.ColorSafe -> true
     renderMode == VideoRenderMode.SurfaceDirect -> false
     else -> DeviceMediaCapabilities.shouldUseColorSafeByDefault(isLowSpec = isLowSpec, isSystemTv = isSystemTv)
   }
+  // Session-only bypass for HDR streams that should stay zero-copy native HDR (SurfaceDirect) or whose
+  // non-BT.2020 colorInfo / GPU lacks OpenGL tone-mapping support. Never overwrites the user's SDR setting.
+  // Keep single stable MutableState instances so DisposableEffect(player) / LaunchedEffect listeners never
+  // write to stale states after a URL/mode change on a reused ExoPlayer instance.
+  var hdrEffectBypass by remember { mutableStateOf(false) }
+  var activeStreamIsHdr by remember { mutableStateOf(false) }
+  var lastHdrResetKey by remember { mutableStateOf<Triple<String, Int, Boolean>?>(null) }
+  val currentHdrResetKey = Triple(url, reloadNonce, colorSafeRenderActive)
+  if (lastHdrResetKey != currentHdrResetKey) {
+    lastHdrResetKey = currentHdrResetKey
+    hdrEffectBypass = false
+    activeStreamIsHdr = false
+  }
+  var downgradedSharpenMode by remember { mutableStateOf<VideoSharpenMode?>(null) }
+  var lastRequestedSharpenMode by remember { mutableStateOf(sharpenMode) }
+  if (lastRequestedSharpenMode != sharpenMode) {
+    lastRequestedSharpenMode = sharpenMode
+    downgradedSharpenMode = null
+  }
+
+  val effectiveSharpenMode = when {
+    casFallbackDisabled || softwareDecodeActive || hdrEffectBypass -> VideoSharpenMode.Off
+    downgradedSharpenMode != null -> downgradedSharpenMode!!
+    else -> sharpenMode
+  }
+  val sharpenPipelineActive = effectiveSharpenMode != VideoSharpenMode.Off
   val useTextureView = colorSafeRenderActive ||
     softwareDecodeActive ||
     (sharpenPipelineActive && scaleMode == VideoScaleMode.CropZoom)
@@ -633,11 +707,11 @@ actual fun StreamPlayer(
     }
   }
 
-  val casEffect = remember {
-    CasSharpenGlEffect(effectiveSharpenMode.shaderModeId, effectiveSharpenMode.sharpness)
+  val enhanceEffect = remember {
+    VideoEnhanceGlEffect(effectiveSharpenMode.shaderModeId, effectiveSharpenMode.sharpness)
   }
   SideEffect {
-    casEffect.updateConfig(effectiveSharpenMode.shaderModeId, effectiveSharpenMode.sharpness)
+    enhanceEffect.updateConfig(effectiveSharpenMode.shaderModeId, effectiveSharpenMode.sharpness)
   }
 
   val byteCounter = remember { ByteCounterTransferListener() }
@@ -650,10 +724,12 @@ actual fun StreamPlayer(
   val sharpenActiveLatest by rememberUpdatedState(sharpenPipelineActive)
   val softwareDecodeLatest by rememberUpdatedState(softwareDecodeActive)
   val useTextureViewLatest by rememberUpdatedState(useTextureView)
+  val activeStreamIsHdrLatest by rememberUpdatedState(activeStreamIsHdr)
   val refreshUrlLatest by rememberUpdatedState(refreshStreamUrl)
   val onBufferingUpdated by rememberUpdatedState(onBufferingChanged)
   val onAspectUpdated by rememberUpdatedState(onVideoAspectRatioChanged)
   val onStatsUpdated by rememberUpdatedState(onPlaybackStatsChanged)
+  val onSharpenAutoDowngradedUpdated by rememberUpdatedState(onSharpenAutoDowngraded)
   val onSharpenAutoDisabledUpdated by rememberUpdatedState(onSharpenAutoDisabled)
   val onHardwareVideoDecoderFailedUpdated by rememberUpdatedState(onHardwareVideoDecoderFailed)
   val onStallUpdated by rememberUpdatedState(onStallDetected)
@@ -729,7 +805,7 @@ actual fun StreamPlayer(
       .apply {
         if (sharpenPipelineActive) {
           runCatching {
-            setVideoEffects(listOf(casEffect))
+            setVideoEffects(listOf(enhanceEffect))
             AppLog.i("CatTV-Player", "enabled single-pass GPU enhance pipeline mode=$effectiveSharpenMode")
           }.onFailure { err ->
             AppLog.w("CatTV-Player", "failed to enable GPU enhance, falling back to zero-copy 60fps: ${err.message}")
@@ -915,6 +991,8 @@ actual fun StreamPlayer(
     var lastRenderedFrames = -1
     var lastDroppedFrames = -1
     var lastTickElapsedMs = SystemClock.elapsedRealtime()
+    var adaptiveParams = VideoEnhanceAdaptiveParams()
+    enhanceEffect.updateAdaptiveParams(adaptiveParams)
 
     // 4-slot sliding window (6 seconds @ 2s/tick) smooths both HTTP-FLV steady streams and HLS burst segments.
     val histBytes = LongArray(4)
@@ -993,31 +1071,66 @@ actual fun StreamPlayer(
           val droppedFrames = counters?.droppedBufferCount ?: -1
 
           // Measure live rendered FPS directly from hardware decoder output counters (works on HTTP-FLV streams that omit container FPS!).
+          // When Media3 VideoSink (GPU effects) is active, renderedOutputBufferCount counts frames fed into VideoSink while
+          // VideoSink.onFrameDropped() independently increments droppedBufferCount, so subtract droppedDelta for true display FPS.
           if (hasVideoTrack && lastRenderedFrames >= 0 && renderedFrames > lastRenderedFrames && tickDtMs >= 1_500L) {
-            val rawFps = (((renderedFrames - lastRenderedFrames) * 1000.0) / tickDtMs).roundToInt().coerceIn(1, 144)
-            val displayFps = normalizeMeasuredFps(rawFps)
-            if (statsHolder.containerDeclaredFps <= 0 || kotlin.math.abs(nextStats.fps - displayFps) >= 5) {
-              if (nextStats.fps != displayFps) {
-                nextStats = nextStats.copy(fps = displayFps)
-                statsChanged = true
+            val rawRenderedDelta = renderedFrames - lastRenderedFrames
+            val sinkDroppedDelta = if (sharpenActiveLatest && lastDroppedFrames >= 0 && droppedFrames >= lastDroppedFrames) {
+              droppedFrames - lastDroppedFrames
+            } else {
+              0
+            }
+            val displayedDelta = (rawRenderedDelta - sinkDroppedDelta).coerceAtLeast(0)
+            if (displayedDelta > 0) {
+              val rawFps = ((displayedDelta * 1000.0) / tickDtMs).roundToInt().coerceIn(1, 144)
+              val displayFps = normalizeMeasuredFps(rawFps)
+              if (statsHolder.containerDeclaredFps <= 0 || kotlin.math.abs(nextStats.fps - displayFps) >= 5) {
+                if (nextStats.fps != displayFps) {
+                  nextStats = nextStats.copy(fps = displayFps)
+                  statsChanged = true
+                }
               }
             }
           }
 
-          // High-FPS Priority Auto-Guard: if an optional GPU shader ever causes sustained dropped frames (>8fps dropped for 4s),
-          // automatically revert to zero-copy SurfaceView so smooth 60fps playback always wins!
+          // Bitrate/codec-adaptive shader tuning (EMA-smoothed to prevent pumping on HLS burst boundaries).
+          if (sharpenActiveLatest) {
+            val targetAdaptive = VideoEnhanceParams.computeTargetAdaptiveParams(
+              width = nextStats.width,
+              height = nextStats.height,
+              fps = nextStats.fps,
+              bitrateKbps = nextStats.bitrateKbps,
+              codecShortName = nextStats.codec,
+            )
+            adaptiveParams = VideoEnhanceParams.smoothAdaptiveParams(adaptiveParams, targetAdaptive)
+            enhanceEffect.updateAdaptiveParams(adaptiveParams)
+          }
+
+          // High-FPS Priority Auto-Guard: if an optional GPU shader causes sustained dropped frames (>8fps dropped for 4s),
+          // step down seamlessly first (Fsr -> Standard luma CAS without ExoPlayer rebuild), and only disable the GL
+          // pipeline if drops persist so smooth 60fps playback always wins.
           if (sharpenActiveLatest && lastDroppedFrames >= 0 && droppedFrames >= lastDroppedFrames) {
             val droppedDelta = droppedFrames - lastDroppedFrames
             if (droppedDelta >= 16) {
               consecutiveDropTicks += 1
               if (consecutiveDropTicks >= 2) {
                 consecutiveDropTicks = 0
-                AppLog.w(
-                  "CatTV-Player",
-                  "high-FPS guard triggered: dropped=$droppedDelta frames/2s with GPU shader ($effectiveSharpenModeLatest); reverting to zero-copy 60fps",
-                )
-                casFallbackDisabled = true
-                onSharpenAutoDisabledUpdated()
+                val nextMode = VideoEnhanceParams.nextDowngradedSharpenMode(effectiveSharpenModeLatest)
+                if (nextMode != VideoSharpenMode.Off) {
+                  AppLog.w(
+                    "CatTV-Player",
+                    "high-FPS guard triggered: dropped=$droppedDelta frames/2s with $effectiveSharpenModeLatest; stepping down in-place to $nextMode",
+                  )
+                  downgradedSharpenMode = nextMode
+                  onSharpenAutoDowngradedUpdated(nextMode)
+                } else {
+                  AppLog.w(
+                    "CatTV-Player",
+                    "high-FPS guard triggered: dropped=$droppedDelta frames/2s with GPU shader ($effectiveSharpenModeLatest); reverting to zero-copy 60fps",
+                  )
+                  casFallbackDisabled = true
+                  onSharpenAutoDisabledUpdated()
+                }
               }
             } else {
               consecutiveDropTicks = 0
@@ -1119,16 +1232,23 @@ actual fun StreamPlayer(
         surfaceHolder.container?.keepScreenOn = false
         AppLog.e("CatTV-Player", "ExoPlayer error url=$redactedUrl code=${error.errorCodeName}", error)
 
-        // 1. If optional GPU shader fails on an exotic GPU driver, revert immediately to zero-copy 60fps.
+        // 1. If optional GPU shader or OpenGL HDR tone-mapper fails on an exotic GPU driver, revert cleanly.
         val isGlEffectError = sharpenActiveLatest && (
           error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED ||
             error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ||
-            generateSequence<Throwable>(error) { it.cause }.any { it is VideoFrameProcessingException }
+            generateSequence<Throwable>(error) { it.cause }.any {
+              it is VideoFrameProcessingException || it is VideoSink.VideoSinkException
+            }
           )
         if (isGlEffectError) {
-          AppLog.w("CatTV-Player", "disabling GPU video enhancement after VideoFrameProcessingException")
-          casFallbackDisabled = true
-          onSharpenAutoDisabledUpdated()
+          if (activeStreamIsHdrLatest) {
+            AppLog.w("CatTV-Player", "bypassing GPU enhancement for current HDR stream after GL/tone-map error (preserving SDR user setting)")
+            hdrEffectBypass = true
+          } else {
+            AppLog.w("CatTV-Player", "disabling GPU video enhancement after VideoFrameProcessingException")
+            casFallbackDisabled = true
+            onSharpenAutoDisabledUpdated()
+          }
           return
         }
 
@@ -1200,6 +1320,25 @@ actual fun StreamPlayer(
 
         val vFormat = selectedVideo.firstOrNull()
         if (vFormat != null) {
+          val ci = vFormat.colorInfo
+          val isHdr = ColorInfo.isTransferHdr(ci)
+          activeStreamIsHdr = isHdr
+          val hdrDecision = VideoEnhanceParams.resolveHdrPipelineDecision(
+            isHdr = isHdr,
+            isBt2020ColorSpace = ci?.colorSpace == C.COLOR_SPACE_BT2020,
+            hasHdrStaticInfo = ci?.hdrStaticInfo != null,
+            colorSafeActive = colorSafeRenderActive,
+            sharpenPipelineActive = sharpenActiveLatest,
+            sdkInt = Build.VERSION.SDK_INT,
+          )
+          if (hdrDecision.bypassGlPipeline && !hdrEffectBypass) {
+            AppLog.i(
+              "CatTV-Player",
+              "bypassing GPU enhance for HDR stream (colorSafe=$colorSafeRenderActive colorInfo=$ci) to preserve native HDR / safe tone-mapping",
+            )
+            hdrEffectBypass = true
+          }
+
           val fpsInt = if (vFormat.frameRate > 0f) vFormat.frameRate.roundToInt() else 0
           statsHolder.containerDeclaredFps = fpsInt
           val nextW = if (vFormat.width > 0) vFormat.width else statsHolder.stats.width

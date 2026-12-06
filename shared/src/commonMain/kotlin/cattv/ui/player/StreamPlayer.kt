@@ -18,7 +18,7 @@ enum class VideoSharpenMode(
   Off("关", 0, 0.0f),
   Deband("去色带", 1, 0.20f),
   Standard("标准锐化", 2, 0.48f),
-  Fsr("FSR超分", 3, 0.78f),
+  Fsr("FSR锐化", 3, 0.85f),
 }
 
 enum class VideoRenderMode(
@@ -77,6 +77,7 @@ expect fun StreamPlayer(
   onBufferingChanged: (Boolean) -> Unit = {},
   onVideoAspectRatioChanged: (Float?) -> Unit = {},
   onPlaybackStatsChanged: (StreamPlaybackStats) -> Unit = {},
+  onSharpenAutoDowngraded: (VideoSharpenMode) -> Unit = {},
   onSharpenAutoDisabled: () -> Unit = {},
   onHardwareVideoDecoderFailed: () -> Unit = {},
   onStallDetected: (String) -> Unit = {},
