@@ -33,7 +33,7 @@ class HuyaLiveListApiAndroid(
     if (!resp.status.isSuccess()) error("虎牙列表请求失败: HTTP ${resp.status.value}")
     val text = resp.bodyAsText()
 
-    val root = json.parseToJsonElement(text).asJsonObjectOrNull() ?: return@withContext emptyList()
+    val root = json.parseToJsonElement(text).asJsonObjectOrNull() ?: error("虎牙列表响应异常")
     val vList = (root["vList"] ?: root["data"].asJsonObjectOrNull()?.get("vList")).asJsonArrayOrNull()
       ?: return@withContext emptyList()
 

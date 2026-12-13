@@ -38,6 +38,9 @@ data class StreamPlaybackStats(
   val fps: Int = 0,
   val codec: String = "",
   val bitrateKbps: Int = 0,
+  val droppedFrames: Int = 0,
+  val bufferedMs: Long = 0,
+  val decoderName: String = "",
   val colorSafeActive: Boolean = false,
   val softwareDecodeActive: Boolean = false,
 ) {
@@ -74,6 +77,7 @@ expect fun StreamPlayer(
   codecResetGeneration: Int = 0,
   proactiveRenewIntervalMs: Long = 0L,
   refreshStreamUrl: (suspend (rotateLine: Boolean) -> String?)? = null,
+  onFirstFrame: () -> Unit = {},
   onBufferingChanged: (Boolean) -> Unit = {},
   onVideoAspectRatioChanged: (Float?) -> Unit = {},
   onPlaybackStatsChanged: (StreamPlaybackStats) -> Unit = {},

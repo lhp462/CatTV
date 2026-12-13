@@ -7,6 +7,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -33,6 +34,8 @@ fun generateMsToken(length: Int = 107): String = buildString(length) {
  * Reusable paging, deduplication, cancellation-generation, and scroll/snapshot coordinator shared
  * across Douyu / Huya / Bilibili / Douyin / SimpleMode catalog screens.
  */
+enum class FeedFailure { Initial, Refresh, Append }
+
 @Stable
 class CatalogFeedController(
   private val appState: AppState,
@@ -43,7 +46,10 @@ class CatalogFeedController(
   private val scope: CoroutineScope,
   private val useOffsetCursor: Boolean = false,
 ) {
-  var rooms: List<Streamer> by mutableStateOf(initialSnapshot?.rooms.orEmpty())
+  private val entries = mutableStateListOf<Streamer>().apply { addAll(initialSnapshot?.rooms.orEmpty()) }
+  private val ids = entries.mapTo(HashSet()) { it.roomId }
+  val rooms: List<Streamer> get() = entries.toList()
+  var failure by mutableStateOf<FeedFailure?>(null)
     private set
   var loading: Boolean by mutableStateOf(initialSnapshot == null)
   var loadingMore: Boolean by mutableStateOf(false)
@@ -54,7 +60,7 @@ class CatalogFeedController(
     private set
   var offset: Int by mutableIntStateOf(initialSnapshot?.offset ?: 0)
     private set
-  var msToken: String by mutableStateOf(generateMsToken())
+  var msToken: String by mutableStateOf(initialSnapshot?.msToken ?: if (useOffsetCursor) generateMsToken() else "")
     private set
   var refreshing: Boolean by mutableStateOf(false)
     private set
@@ -64,15 +70,19 @@ class CatalogFeedController(
   private var requestGen: Int = 0
 
   fun cancelPendingLoad() {
+    requestGen += 1
     loadJob?.cancel()
     loadJob = null
-    requestGen += 1
     skipInitialFetch = false
+    hasMore = false
+    failure = null
     loadingMore = false
     refreshing = false
   }
 
   fun finishWithoutCategory() {
+    failure = FeedFailure.Initial
+    hasMore = false
     loading = false
     loadingMore = false
     refreshing = false
@@ -98,61 +108,61 @@ class CatalogFeedController(
     isRefresh: Boolean = false,
     fetch: suspend (page: Int, offset: Int, msToken: String) -> PagedResult<Streamer>,
   ): Job? {
-    if (!reset && (loading || loadingMore || !hasMore || loadJob?.isActive == true)) {
+    if (!reset && (refreshing || loading || loadingMore || !hasMore || loadJob?.isActive == true)) {
       return null
     }
 
-    val myGen = if (reset) {
+    val retain = reset && isRefresh && entries.isNotEmpty()
+    if (reset) {
+      requestGen++
       loadJob?.cancel()
-      requestGen += 1
-      rooms = emptyList()
-      hasMore = true
-      page = initialPage
-      offset = 0
-      if (useOffsetCursor) msToken = generateMsToken()
-      loading = true
+      if (!retain) {
+        entries.clear()
+        ids.clear()
+        hasMore = false
+      }
+      loading = !retain
       loadingMore = false
       refreshing = isRefresh
-      requestGen
     } else {
       loadingMore = true
-      requestGen
     }
-
-    val fetchPage = page
-    val fetchOffset = offset
-    val fetchToken = msToken
+    failure = null
+    val myGen = requestGen
+    val fetchPage = if (reset) initialPage else page
+    val fetchOffset = if (reset) 0 else offset
+    val fetchToken = if (reset && useOffsetCursor) generateMsToken() else msToken
     val job = scope.launch {
       try {
-        val resp = suspendRunCatching { fetch(fetchPage, fetchOffset, fetchToken) }
-          .getOrElse { PagedResult(emptyList(), total = null) }
-
+        val result = suspendRunCatching { fetch(fetchPage, fetchOffset, fetchToken) }
         ensureActive()
         if (myGen != requestGen) return@launch
-
-        val incoming = resp.items
-        val old = if (reset) emptyList() else rooms
-        val (merged, addedCount) = if (reset) {
-          val unique = incoming.distinctBy { it.roomId }
-          unique to unique.size
-        } else {
-          val existing = old.asSequence().map { it.roomId }.toHashSet()
-          val added = incoming.filter { existing.add(it.roomId) }
-          (old + added) to added.size
+        val resp = result.getOrElse {
+          failure = when {
+            retain -> FeedFailure.Refresh
+            reset -> FeedFailure.Initial
+            else -> FeedFailure.Append
+          }
+          return@launch
         }
-        rooms = merged
-        hasMore = incoming.isNotEmpty() && addedCount > 0
-        if (useOffsetCursor) {
-          offset = fetchOffset + incoming.size
+        if (reset) {
+          entries.clear()
+          ids.clear()
         }
+        val added = resp.items.filter { ids.add(it.roomId) }
+        entries.addAll(added)
+        hasMore = added.isNotEmpty() && (resp.hasMore ?: (resp.total?.let { entries.size < it } ?: true))
+        if (useOffsetCursor) offset = fetchOffset + resp.items.size
         page = fetchPage + 1
+        msToken = fetchToken
         appState.saveCatalogSnapshot(
           cacheKey = cacheKey,
           snapshot = PlatformCatalogSnapshot(
             primaryKey = primaryKey,
             secondaryKey = secondaryKey,
             tertiaryKey = tertiaryKey,
-            rooms = merged,
+            rooms = rooms,
+            msToken = msToken.takeIf { useOffsetCursor },
             page = page,
             offset = offset,
             hasMore = hasMore,
@@ -221,7 +231,7 @@ fun CatalogLoadMoreBinder(
 ) {
   LazyGridLoadMoreEffect(
     gridState = controller.gridState,
-    enabled = enabledExtra && !controller.loading && !controller.loadingMore && controller.hasMore,
+    enabled = enabledExtra && controller.failure == null && !controller.refreshing && !controller.loading && !controller.loadingMore && controller.hasMore,
     itemCount = controller.rooms.size,
     onLoadMore = onLoadMore,
   )

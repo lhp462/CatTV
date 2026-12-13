@@ -125,13 +125,13 @@ class BilibiliSearchApiAndroid(
         if (cookieHeader.isNotBlank()) set("Cookie", cookieHeader)
       }
     }
-    if (!resp.status.isSuccess()) return@withContext emptyList()
+    if (!resp.status.isSuccess()) error("搜索请求失败，请稍后重试")
     val text = resp.bodyAsText()
 
     val root = runCatching { json.parseToJsonElement(text).asJsonObjectOrNull() }.getOrNull()
-      ?: return@withContext emptyList()
+      ?: error("搜索响应异常")
     val code = root["code"].asLongOrNull() ?: -1L
-    if (code != 0L) return@withContext emptyList()
+    if (code != 0L) error("搜索请求失败，请稍后重试")
 
     val liveUsers = root["data"].asJsonObjectOrNull()
       ?.get("result").asJsonObjectOrNull()

@@ -88,6 +88,18 @@ class SubscriptionStoreAndroid(
     prefs.edit().putFloat(key, safe).apply()
   }
 
+  override fun loadViewingPreferences(): ViewingPreferences =
+    decodeListOrEmpty("viewing_preferences", ViewingPreferences.serializer()).firstOrNull() ?: ViewingPreferences()
+
+  override fun saveViewingPreferences(value: ViewingPreferences) =
+    encodeListAsync("viewing_preferences", ViewingPreferences.serializer(), listOf(value))
+
+  override fun loadRecentlyWatched(): List<Streamer> =
+    decodeListOrEmpty("recently_watched", Streamer.serializer())
+
+  override fun saveRecentlyWatched(items: List<Streamer>) =
+    encodeListAsync("recently_watched", Streamer.serializer(), items)
+
   override fun loadThemeMode(): ThemeMode {
     val raw = prefs.getString("theme_mode", null)?.trim().orEmpty()
     return runCatching { ThemeMode.valueOf(raw) }.getOrElse { ThemeMode.System }

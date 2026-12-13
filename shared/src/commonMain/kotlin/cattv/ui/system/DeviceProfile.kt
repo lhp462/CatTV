@@ -15,6 +15,7 @@ enum class UiFormFactorMode {
 
 @Immutable
 data class DeviceProfile(
+  val preferences: cattv.state.ViewingPreferences = cattv.state.ViewingPreferences(),
   val isSystemTv: Boolean = false,
   val hasTouchscreen: Boolean = true,
   val hasCamera: Boolean = true,
@@ -23,6 +24,7 @@ data class DeviceProfile(
   val dpadDetected: Boolean = false,
   val mode: UiFormFactorMode = UiFormFactorMode.Auto,
 ) {
+  val lightweight: Boolean get() = preferences.lightweight(isLowSpecDevice)
   val isTv: Boolean
     get() = when (mode) {
       UiFormFactorMode.Tv -> true

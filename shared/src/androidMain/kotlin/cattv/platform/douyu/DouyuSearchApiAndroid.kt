@@ -64,10 +64,10 @@ class DouyuSearchApiAndroid(
         append("Cookie", "dy_did=$did; acf_did=$did")
       }
     }
-    if (!httpResp.status.isSuccess()) return@withContext emptyList()
+    if (!httpResp.status.isSuccess()) error("搜索请求失败，请稍后重试")
     val text = httpResp.bodyAsText()
 
-    val root = runCatching { json.parseToJsonElement(text).asJsonObjectOrNull() }.getOrNull() ?: return@withContext emptyList()
+    val root = runCatching { json.parseToJsonElement(text).asJsonObjectOrNull() }.getOrNull() ?: error("搜索响应异常")
     val list = findList(root["data"]) ?: return@withContext emptyList()
 
     fun lastPathSegment(url: String): String {

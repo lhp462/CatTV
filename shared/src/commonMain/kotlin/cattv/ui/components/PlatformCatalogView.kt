@@ -1,6 +1,5 @@
 package cattv.ui.components
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,13 +15,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dashboard
@@ -43,13 +40,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,7 +62,7 @@ import cattv.theme.catTv
 import cattv.theme.platformBrandColor
 import cattv.ui.system.LocalIsTv
 import cattv.util.normalizeHttpUrl
-import kotlinx.coroutines.delay
+import cattv.ui.screens.FeedFailure
 
 @Immutable
 data class CatalogPillOption(
@@ -93,6 +88,8 @@ fun PlatformCatalogView(
   loading: Boolean,
   loadingMore: Boolean,
   hasMore: Boolean,
+  failure: FeedFailure?,
+  onRetryAppend: () -> Unit,
   refreshing: Boolean,
   onRefresh: () -> Unit,
   gridState: LazyGridState,
@@ -105,40 +102,24 @@ fun PlatformCatalogView(
   val isTv = LocalIsTv
   var showSecondaryPickerDialog by remember { mutableStateOf(false) }
   var quickFollowTarget by remember { mutableStateOf<Streamer?>(null) }
-  val restoreFocusRequester = remember { FocusRequester() }
   val firstRoomFocusRequester = remember { FocusRequester() }
   val targetRestoreKey = appState.lastFocusedStreamerKey
 
-  val restoreIndex = remember(rooms, targetRestoreKey) {
+  val restoreIndex = remember(rooms, rooms.size, targetRestoreKey) {
     if (targetRestoreKey == null) -1
     else rooms.indexOfFirst { appState.streamerKey(it) == targetRestoreKey }
   }
-  val firstVisibleIndex by remember(gridState, isTv) {
-    derivedStateOf { if (isTv) gridState.firstVisibleItemIndex else 0 }
-  }
-  val fallbackVisibleIndex = if (rooms.isEmpty()) -1 else firstVisibleIndex.coerceIn(0, rooms.lastIndex)
+  // Only a pending focus restore needs the exact row. Ordinary scrolling should
+  // invalidate the header only on crossing the top boundary, not on every row.
+  val pastTop by remember(gridState) { derivedStateOf { gridState.firstVisibleItemIndex > 0 } }
+  val fallbackVisibleIndex = if (isTv && targetRestoreKey != null && rooms.isNotEmpty()) {
+    gridState.firstVisibleItemIndex.coerceAtMost(rooms.lastIndex)
+  } else -1
 
-  LaunchedEffect(isTv, loading, restoreIndex, targetRestoreKey) {
-    if (!isTv || loading || targetRestoreKey == null) return@LaunchedEffect
-    if (restoreIndex >= 0) {
-      withFrameNanos { }
-      delay(35)
-      val focused = runCatching {
-        restoreFocusRequester.requestFocus()
-        true
-      }.getOrDefault(false)
-      if (!focused && fallbackVisibleIndex >= 0) {
-        runCatching { firstRoomFocusRequester.requestFocus() }
-      }
-      appState.consumeLastFocusedStreamerKey(targetRestoreKey)
-    } else if (fallbackVisibleIndex >= 0) {
-      // Watched room went offline or left the current page: route focus cleanly to the first visible card.
-      withFrameNanos { }
-      delay(35)
-      runCatching { firstRoomFocusRequester.requestFocus() }
-      appState.consumeLastFocusedStreamerKey(targetRestoreKey)
-    }
-  }
+  val roomFocus = rememberRoomFocus(appState, gridState, restoreIndex,
+    !loading && !appState.platformSwitchLoading, firstRoomFocusRequester)
+  var gridFocused by remember { mutableStateOf(false) }
+  val compact = isTv && appState.preferences.compactHeader && gridFocused && pastTop
 
   if (showSecondaryPickerDialog && secondaryCategories.isNotEmpty()) {
     TvCategoryPickerDialog(
@@ -175,6 +156,7 @@ fun PlatformCatalogView(
 
   val hasSubscribedForPlatform = appState.subscribedPartitions.any { it.platform == appState.selectedPlatform }
 
+  PrefetchCovers(gridState, rooms)
   val bodyContent: @Composable () -> Unit = {
     Column(
       modifier = Modifier
@@ -185,7 +167,15 @@ fun PlatformCatalogView(
           top = if (isTv) 26.dp else 6.dp,
         ),
     ) {
-      if (isTv) {
+      if (compact) {
+        Text(
+          listOfNotNull(platformTitle, currentPartition?.name, "↑ 返回分类").joinToString("   /   "),
+          style = MaterialTheme.typography.titleSmall, color = MaterialTheme.catTv.textSecondary,
+          maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+      }
+      // Keep the controls composed so D-pad Up can reach them even when the banner is condensed.
+      if (isTv && !compact) {
         // 10-foot header: brand bar + platform title + current partition breadcrumb, actions grouped on the right.
         ScreenHeader(
           title = platformTitle,
@@ -228,7 +218,7 @@ fun PlatformCatalogView(
       }
 
       // Row 1: Primary Categories (Cate1) — text tabs on TV for a clear top-level hierarchy
-      if (primaryCategories.isNotEmpty()) {
+      if (primaryCategories.isNotEmpty() && (!compact || secondaryCategories.isEmpty())) {
         if (isTv) {
           CatTvTabRow(
             options = primaryCategories,
@@ -339,7 +329,7 @@ fun PlatformCatalogView(
       }
 
       // Row 3 (Optional): Tertiary tag chips (e.g. Douyu Cate3)
-      if (tertiaryCategories.isNotEmpty() && onSelectTertiary != null) {
+      if (!compact && tertiaryCategories.isNotEmpty() && onSelectTertiary != null) {
         Spacer(modifier = Modifier.height(4.dp))
         LazyRow(
           modifier = Modifier.fillMaxWidth(),
@@ -367,10 +357,13 @@ fun PlatformCatalogView(
 
       Spacer(modifier = Modifier.height(if (isTv) 12.dp else 8.dp))
 
+      if (failure == FeedFailure.Refresh) {
+        CategoryPill("刷新失败 · 保留上次内容，点击重试", false, onRefresh, compact = true)
+      }
       LazyVerticalGrid(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().onFocusChanged { gridFocused = it.hasFocus },
         state = gridState,
-        columns = GridCells.Adaptive(if (isTv) 240.dp else 150.dp),
+        columns = appState.preferences.grid(isTv),
         contentPadding = PaddingValues(
           start = if (isTv) 6.dp else 0.dp,
           end = if (isTv) 6.dp else 0.dp,
@@ -382,7 +375,7 @@ fun PlatformCatalogView(
       ) {
         if (loading || appState.platformSwitchLoading) {
           val skeletonCount = if (isTv) 8 else 6
-          items(skeletonCount, span = { GridItemSpan(1) }) {
+          items(skeletonCount, contentType = { "placeholder" }, span = { GridItemSpan(1) }) {
             StreamerCardSkeleton()
           }
         } else if (rooms.isEmpty()) {
@@ -398,11 +391,12 @@ fun PlatformCatalogView(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
               ) {
                 Text(
-                  text = "当前分类暂无开播房间或网络波动",
+                  text = if (failure != null) "加载失败，请检查网络后重试" else "当前分类暂无开播房间",
                   style = MaterialTheme.typography.bodyLarge,
                   color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
                 )
                 CategoryPill(
+                  modifier = Modifier.focusRequester(firstRoomFocusRequester),
                   label = "重新加载",
                   selected = true,
                   onClick = onRefresh,
@@ -411,10 +405,10 @@ fun PlatformCatalogView(
             }
           }
         } else {
-          items(rooms.size, key = { "${rooms[it].platform.name}:${rooms[it].roomId}" }, span = { GridItemSpan(1) }) { index ->
+          items(rooms.size, contentType = { "room" }, key = { "${rooms[it].platform.name}:${rooms[it].roomId}" }, span = { GridItemSpan(1) }) { index ->
             val streamer = rooms[index]
             val focusMod = when {
-              index == restoreIndex -> Modifier.focusRequester(restoreFocusRequester)
+              index == restoreIndex -> roomFocus.modifier
               index == fallbackVisibleIndex -> Modifier.focusRequester(firstRoomFocusRequester)
               else -> Modifier
             }
@@ -441,6 +435,7 @@ fun PlatformCatalogView(
               contentAlignment = Alignment.Center,
             ) {
               when {
+                failure == FeedFailure.Append -> CategoryPill("加载失败 · 重试本页", false, onRetryAppend)
                 loadingMore -> Text(
                   text = "正在加载更多直播间…",
                   style = MaterialTheme.typography.bodyMedium,
@@ -451,7 +446,7 @@ fun PlatformCatalogView(
                   style = MaterialTheme.typography.labelMedium,
                   color = MaterialTheme.catTv.textTertiary,
                 )
-                else -> Spacer(modifier = Modifier.height(12.dp))
+                else -> Text("已浏览全部直播间", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.catTv.textTertiary)
               }
             }
           }

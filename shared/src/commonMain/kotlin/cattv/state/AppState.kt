@@ -31,14 +31,12 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
 private const val CATALOG_SNAPSHOT_TTL_MINUTES = 6L
-private const val CATALOG_SNAPSHOT_MAX_ROOMS = 120
+private const val CATALOG_ROOM_BUDGET = 1440
 private const val CATALOG_SNAPSHOT_MAX_ENTRIES = 12
 private const val SCROLL_POSITION_MAX_ENTRIES = 16
 
@@ -61,6 +59,7 @@ data class PlatformCatalogSnapshot(
   val hasMore: Boolean,
   val firstVisibleIndex: Int = 0,
   val firstVisibleOffset: Int = 0,
+  val msToken: String? = null,
   val savedAtMark: TimeMark = TimeSource.Monotonic.markNow(),
 )
 
@@ -69,6 +68,46 @@ class AppState(
   val repo: CatTvRepository,
   private val subscriptionStore: SubscriptionStore,
 ) {
+  var preferences by mutableStateOf(subscriptionStore.loadViewingPreferences())
+    private set
+  var recentlyWatched by mutableStateOf(if (preferences.rememberViewing) subscriptionStore.loadRecentlyWatched().take(20) else emptyList())
+    private set
+  var homeFilter by mutableStateOf("all")
+  var visibleFollowKeys: Set<String> = emptySet()
+  private val searchCache = linkedMapOf<Pair<Platform, String>, Pair<TimeMark, List<Streamer>>>()
+
+  fun cachedSearch(platform: Platform, query: String): List<Streamer>? {
+    val hit = searchCache[platform to query] ?: return null
+    return hit.second.takeIf { hit.first.elapsedNow().inWholeSeconds < 120 || lastFocusedStreamerKey != null }
+  }
+
+  fun cacheSearch(platform: Platform, query: String, results: List<Streamer>) {
+    val key = platform to query
+    searchCache.remove(key)
+    if (searchCache.size >= 8) searchCache.remove(searchCache.keys.first())
+    searchCache[key] = TimeSource.Monotonic.markNow() to results
+  }
+
+  fun updatePreferences(value: ViewingPreferences) {
+    if (value == preferences) return
+    preferences = value
+    subscriptionStore.saveViewingPreferences(value)
+    if (!value.rememberViewing) clearRecentlyWatched()
+  }
+
+  fun clearRecentlyWatched() {
+    recentlyWatched = emptyList()
+    subscriptionStore.saveRecentlyWatched(emptyList())
+    if (homeFilter == "recent") homeFilter = "all"
+  }
+
+  fun recordPlayback(streamer: Streamer) {
+    if (!preferences.rememberViewing || recentlyWatched.firstOrNull() == streamer) return
+    val key = streamerKey(streamer)
+    recentlyWatched = (listOf(streamer) + recentlyWatched.filterNot { streamerKey(it) == key }).take(20)
+    subscriptionStore.saveRecentlyWatched(recentlyWatched)
+  }
+
   var themeMode: ThemeMode by mutableStateOf(ThemeMode.System)
   var uiFormFactorMode: UiFormFactorMode by mutableStateOf(UiFormFactorMode.Auto)
   var videoSharpenMode: VideoSharpenMode by mutableStateOf(VideoSharpenMode.Off)
@@ -98,7 +137,7 @@ class AppState(
   val danmuBlockKeywords = mutableStateListOf<String>()
   val searchHistory = mutableStateListOf<String>()
   private val simpleModeByPlatform = mutableStateMapOf<Platform, Boolean>()
-  private val catalogSnapshots = HashMap<String, PlatformCatalogSnapshot>()
+  private val catalogSnapshots = LinkedHashMap<String, PlatformCatalogSnapshot>()
   private val scrollPositions = LinkedHashMap<String, Pair<Int, Int>>()
   private val followRefreshLock = Mutex()
   private var followRefreshInFlight: CompletableDeferred<Unit>? = null
@@ -217,6 +256,7 @@ class AppState(
   }
 
   fun clearSearchHistory() {
+    searchCache.clear()
     if (searchHistory.isEmpty()) return
     searchHistory.clear()
     subscriptionStore.saveSearchHistory(emptyList())
@@ -258,10 +298,13 @@ class AppState(
 
   fun getCatalogSnapshot(cacheKey: String): PlatformCatalogSnapshot? {
     val snap = catalogSnapshots[cacheKey] ?: return null
-    if (snap.rooms.isEmpty() || snap.savedAtMark.elapsedNow().inWholeMinutes >= CATALOG_SNAPSHOT_TTL_MINUTES) {
+    val restoring = currentScreen == Screen.Platform && lastFocusedStreamerKey != null
+    if (snap.rooms.isEmpty() || (!restoring && snap.savedAtMark.elapsedNow().inWholeMinutes >= CATALOG_SNAPSHOT_TTL_MINUTES)) {
       catalogSnapshots.remove(cacheKey)
       return null
     }
+    catalogSnapshots.remove(cacheKey)
+    catalogSnapshots[cacheKey] = snap
     return snap
   }
 
@@ -275,6 +318,7 @@ class AppState(
   }
 
   fun saveCatalogSnapshot(cacheKey: String, snapshot: PlatformCatalogSnapshot) {
+    catalogSnapshots.remove(cacheKey)
     if (snapshot.rooms.isEmpty()) return
     val iterator = catalogSnapshots.entries.iterator()
     while (iterator.hasNext()) {
@@ -283,17 +327,16 @@ class AppState(
         iterator.remove()
       }
     }
-    val cappedRooms = snapshot.rooms.take(CATALOG_SNAPSHOT_MAX_ROOMS)
-    val clampedIndex = snapshot.firstVisibleIndex.coerceIn(0, (cappedRooms.size - 1).coerceAtLeast(0))
-    if (!catalogSnapshots.containsKey(cacheKey) && catalogSnapshots.size >= CATALOG_SNAPSHOT_MAX_ENTRIES) {
-      val oldestKey = catalogSnapshots.entries.maxByOrNull { it.value.savedAtMark.elapsedNow() }?.key
-      if (oldestKey != null) catalogSnapshots.remove(oldestKey)
+    // Evict whole least-recently-used feeds. A cursor is only valid for the complete prefix.
+    var count = catalogSnapshots.values.sumOf { it.rooms.size } + snapshot.rooms.size
+    while (catalogSnapshots.isNotEmpty() &&
+      (catalogSnapshots.size >= CATALOG_SNAPSHOT_MAX_ENTRIES || count > CATALOG_ROOM_BUDGET)) {
+      val key = catalogSnapshots.keys.first()
+      count -= catalogSnapshots.remove(key)!!.rooms.size
     }
-    catalogSnapshots[cacheKey] = snapshot.copy(
-      rooms = cappedRooms,
-      firstVisibleIndex = clampedIndex,
-    )
-    putScrollPositionLru(cacheKey, clampedIndex to snapshot.firstVisibleOffset)
+    val index = snapshot.firstVisibleIndex.coerceIn(0, snapshot.rooms.lastIndex)
+    catalogSnapshots[cacheKey] = snapshot.copy(firstVisibleIndex = index)
+    putScrollPositionLru(cacheKey, index to snapshot.firstVisibleOffset)
   }
 
   fun getScrollPosition(cacheKey: String): Pair<Int, Int> {
@@ -308,7 +351,7 @@ class AppState(
     putScrollPositionLru(cacheKey, safeIndex to safeOffset)
     val existing = catalogSnapshots[cacheKey] ?: return
     catalogSnapshots[cacheKey] = existing.copy(
-      firstVisibleIndex = safeIndex,
+      firstVisibleIndex = safeIndex.coerceAtMost(existing.rooms.lastIndex),
       firstVisibleOffset = safeOffset,
     )
   }
@@ -406,16 +449,36 @@ class AppState(
     var anyChanged = false
     var failure: Throwable? = null
     try {
-      val snapshot = followedStreamers.toList()
+      val pinned = pinnedKeySet
+      val visible = visibleFollowKeys
+      val buckets = List(6) { ArrayList<Streamer>() }
+      for (room in followedStreamers) {
+        val key = streamerKey(room)
+        val priority = when {
+          key in visible && key in pinned -> 0
+          key in visible -> 1
+          key in pinned -> 2
+          room.isLive -> 3
+          room.platform == selectedPlatform -> 4
+          else -> 5
+        }
+        buckets[priority].add(room)
+      }
+      val snapshot = buckets.flatten()
       if (snapshot.isEmpty()) return
-      val gate = Semaphore(permits = 6)
-      val updates = Channel<Pair<String, Streamer>>(Channel.UNLIMITED)
+      val updates = Channel<Pair<String, Streamer>>(capacity = 48)
+      val pending = Channel<Streamer>(snapshot.size)
+      snapshot.forEach { pending.trySend(it) }
+      pending.close()
 
       fun applyBatchOnMain(batch: List<Pair<String, Streamer>>) {
         if (batch.isEmpty()) return
+        // Rebuild per batch so a user reorder or unfollow during IO cannot update another room.
+        val indices = HashMap<String, Int>(followedStreamers.size)
+        followedStreamers.forEachIndexed { index, room -> indices[streamerKey(room)] = index }
         for ((key, fresh) in batch) {
-          val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
-          if (index >= 0 && followedStreamers[index] != fresh) {
+          val index = indices[key] ?: continue
+          if (followedStreamers[index] != fresh) {
             followedStreamers[index] = fresh
             anyChanged = true
           }
@@ -443,14 +506,15 @@ class AppState(
         }
 
         try {
-          snapshot.map { s ->
+          // Bounded workers consume the priority queue without starting one coroutine per room.
+          List(minOf(snapshot.size, 6)) {
             async(Dispatchers.Default) {
-              gate.withPermit {
+              for (s in pending) {
                 val fresh = suspendRunCatching { repo.fetchFollowedStreamerSnapshot(s) }
                   .getOrNull()
                   ?.copy(platform = s.platform, roomId = s.roomId)
-                  ?: return@withPermit
-                updates.trySend(streamerKey(s) to fresh)
+                  ?: continue
+                updates.send(streamerKey(s) to fresh)
               }
             }
           }.awaitAll()
@@ -656,6 +720,7 @@ class AppState(
       Screen.Player -> {
         currentScreen = playerReturnScreen ?: Screen.Home
         playerReturnScreen = null
+        playerPlaylist = emptyList()
         currentStreamer = null
         playerFullscreen = false
         platformSwitchLoading = false

@@ -223,9 +223,9 @@ class AndroidCatTvRepository(
     val trimmed = keyword.trim()
     if (trimmed.isEmpty()) return emptyList()
     return when (platform) {
-      Platform.Douyu -> suspendRunCatching { douyuSearchApi.searchAnchors(trimmed) }.getOrElse { emptyList() }
-      Platform.Huya -> suspendRunCatching { huyaSearchApi.searchAnchors(trimmed) }.getOrElse { emptyList() }
-      Platform.Bilibili -> suspendRunCatching { bilibiliSearchApi.searchRooms(trimmed) }.getOrElse { emptyList() }
+      Platform.Douyu -> douyuSearchApi.searchAnchors(trimmed)
+      Platform.Huya -> huyaSearchApi.searchAnchors(trimmed)
+      Platform.Bilibili -> bilibiliSearchApi.searchRooms(trimmed)
       Platform.Douyin -> suspendRunCatching {
         val info = douyinWebApi.fetchRoomEnter(trimmed)
         val title = info.title?.trim().orEmpty().ifBlank { "直播中" }
@@ -243,7 +243,7 @@ class AndroidCatTvRepository(
             isLive = isLive,
           ),
         )
-      }.getOrElse { emptyList() }
+      }.getOrThrow()
       else -> emptyList()
     }
   }
@@ -759,7 +759,7 @@ class AndroidCatTvRepository(
         val safeLimit = limit.coerceAtLeast(1)
         val page = (offset.coerceAtLeast(0) / safeLimit) + 1
         val resp = douyuCate2DirectoryApi.fetchMixListV1(cate2Id = cate2Id, page = page, limit = safeLimit)
-        if (resp.code != 0) return@suspendRunCatching PagedResult(emptyList(), total = null)
+        check(resp.code == 0) { "斗鱼分区请求失败" }
         val data = resp.data ?: return@suspendRunCatching PagedResult(emptyList(), total = null)
         val items = data.rl.mapNotNull { s ->
           if (s.rid <= 0L) return@mapNotNull null
@@ -777,7 +777,7 @@ class AndroidCatTvRepository(
         PagedResult(items = items, total = null)
       }.getOrElse { err ->
         AppLog.w("CatTV-Douyu", "fetchDouyuLiveListByCate2 failed cate2Id=$cate2Id offset=$offset", err)
-        PagedResult(items = emptyList(), total = null)
+        throw err
       }
     }
 
@@ -786,7 +786,7 @@ class AndroidCatTvRepository(
       suspendRunCatching {
         val safeLimit = limit.coerceAtLeast(1)
         val resp = douyuCate3DirectoryApi.fetchMixListV1(cate3Id = cate3Id, page = page, limit = safeLimit)
-        if (resp.code != 0) return@suspendRunCatching PagedResult(emptyList(), total = null)
+        check(resp.code == 0) { "斗鱼分区请求失败" }
         val data = resp.data ?: return@suspendRunCatching PagedResult(emptyList(), total = null)
         val items = data.rl.mapNotNull { s ->
           if (s.rid <= 0L) return@mapNotNull null
@@ -804,7 +804,7 @@ class AndroidCatTvRepository(
         PagedResult(items = items, total = null)
       }.getOrElse { err ->
         AppLog.w("CatTV-Douyu", "fetchDouyuLiveListByCate3 failed cate3Id=$cate3Id page=$page", err)
-        PagedResult(items = emptyList(), total = null)
+        throw err
       }
     }
 
@@ -862,7 +862,7 @@ class AndroidCatTvRepository(
       PagedResult(items = items, total = null)
     }.getOrElse { err ->
       AppLog.w("CatTV-Huya", "fetchHuyaLiveList failed gid=$gid page=$page", err)
-      PagedResult(items = emptyList(), total = null)
+      throw err
     }
   }
 
@@ -929,10 +929,10 @@ class AndroidCatTvRepository(
         )
       }
       AppLog.i("CatTV-Douyin", "fetch partition list ok partition=$partition offset=$offset got=${items.size} hasMore=${resp.hasMore}")
-      PagedResult(items = items, total = null)
+      PagedResult(items = items, hasMore = resp.hasMore)
     }.getOrElse { err ->
       AppLog.e("CatTV-Douyin", "fetch partition live list failed partition=$partition type=$partitionType offset=$offset", err)
-      PagedResult(items = emptyList(), total = null)
+      throw err
     }
   }
 
@@ -1012,7 +1012,7 @@ class AndroidCatTvRepository(
       PagedResult(items = items, total = null)
     }.getOrElse { err ->
       AppLog.e("CatTV-Bilibili", "fetch live list failed parent=$parentAreaId area=$areaId page=$page", err)
-      PagedResult(items = emptyList(), total = null)
+      throw err
     }
   }
 

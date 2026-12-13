@@ -13,7 +13,7 @@ internal object CatTvColors {
   val DayBgTertiary = Color(0xFFE8EBF0)
   val DayTextPrimary = Color(0xFF0E1420)
   val DayTextSecondary = Color(0xFF5B6576)
-  val DayAccent = Color(0xFF5E9E10)
+  val DayAccent = Color(0xFF477A0B)
   val DayAccentHover = Color(0xFF79BA1F)
   val DayBorder = Color(0xFFE1E6ED)
 

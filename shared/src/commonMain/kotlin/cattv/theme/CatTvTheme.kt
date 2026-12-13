@@ -90,7 +90,7 @@ private val NightPalette = CatTvPalette(
   hairlineStrong = Color.White.copy(alpha = 0.14f),
   textPrimary = CatTvColors.NightTextPrimary,
   textSecondary = CatTvColors.NightTextSecondary,
-  textTertiary = Color(0xFF666F82),
+  textTertiary = Color(0xFF8993A6),
   accent = CatTvColors.NightAccent,
   accentSoft = CatTvColors.NightAccent.copy(alpha = 0.14f),
   onAccent = Color(0xFF0A0F05),
@@ -111,7 +111,7 @@ private val DayPalette = CatTvPalette(
   hairlineStrong = Color.Black.copy(alpha = 0.14f),
   textPrimary = CatTvColors.DayTextPrimary,
   textSecondary = CatTvColors.DayTextSecondary,
-  textTertiary = Color(0xFF8C95A5),
+  textTertiary = Color(0xFF667085),
   accent = CatTvColors.DayAccent,
   accentSoft = CatTvColors.DayAccent.copy(alpha = 0.12f),
   onAccent = Color.White,
@@ -153,8 +153,8 @@ private fun nightScheme(): ColorScheme = darkColorScheme(
  * Refined type ramp: lighter weights + slight negative tracking on display sizes reads more premium than
  * all-Black headings, while TV gets a +8% size bump for 3m viewing distance.
  */
-private fun catTvTypography(isTv: Boolean): Typography {
-  val k = if (isTv) 1.08f else 1.0f
+private fun catTvTypography(isTv: Boolean, large: Boolean): Typography {
+  val k = (if (isTv) 1.08f else 1.0f) * (if (large) 1.12f else 1f)
   fun s(v: Float) = (v * k).sp
   val base = Typography()
   return base.copy(
@@ -163,13 +163,13 @@ private fun catTvTypography(isTv: Boolean): Typography {
     headlineSmall = TextStyle(fontSize = s(24f), lineHeight = s(32f), fontWeight = FontWeight.Bold, letterSpacing = (-0.01).em),
     titleLarge = TextStyle(fontSize = s(20f), lineHeight = s(28f), fontWeight = FontWeight.SemiBold, letterSpacing = (-0.005).em),
     titleMedium = TextStyle(fontSize = s(16f), lineHeight = s(22f), fontWeight = FontWeight.SemiBold),
-    titleSmall = TextStyle(fontSize = s(14f), lineHeight = s(20f), fontWeight = FontWeight.SemiBold),
+    titleSmall = TextStyle(fontSize = s(if (isTv) 15f else 14f), lineHeight = s(20f), fontWeight = FontWeight.SemiBold),
     bodyLarge = TextStyle(fontSize = s(16f), lineHeight = s(24f), fontWeight = FontWeight.Normal),
     bodyMedium = TextStyle(fontSize = s(14f), lineHeight = s(20f), fontWeight = FontWeight.Normal),
-    bodySmall = TextStyle(fontSize = s(12f), lineHeight = s(16f), fontWeight = FontWeight.Normal),
+    bodySmall = TextStyle(fontSize = s(if (isTv) 13f else 12f), lineHeight = s(16f), fontWeight = FontWeight.Normal),
     labelLarge = TextStyle(fontSize = s(14f), lineHeight = s(20f), fontWeight = FontWeight.Medium, letterSpacing = 0.01.em),
-    labelMedium = TextStyle(fontSize = s(12f), lineHeight = s(16f), fontWeight = FontWeight.Medium, letterSpacing = 0.02.em),
-    labelSmall = TextStyle(fontSize = s(11f), lineHeight = s(14f), fontWeight = FontWeight.Medium, letterSpacing = 0.03.em),
+    labelMedium = TextStyle(fontSize = s(if (isTv) 13f else 12f), lineHeight = s(16f), fontWeight = FontWeight.Medium, letterSpacing = 0.02.em),
+    labelSmall = TextStyle(fontSize = s(if (isTv) 12f else 11f), lineHeight = s(14f), fontWeight = FontWeight.Medium, letterSpacing = 0.03.em),
   )
 }
 
@@ -186,7 +186,8 @@ fun CatTvTheme(
     ThemeMode.Light -> false
   }
   val scheme = remember(dark) { if (dark) nightScheme() else dayScheme() }
-  val typography = remember(isTv) { catTvTypography(isTv) }
+  val large = cattv.ui.system.LocalDeviceProfile.current.preferences.largeText
+  val typography = remember(isTv, large) { catTvTypography(isTv, large) }
 
   SystemBarsEffect(darkTheme = dark)
 

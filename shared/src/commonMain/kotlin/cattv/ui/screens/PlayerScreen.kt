@@ -117,6 +117,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import androidx.compose.runtime.collectAsState
+import cattv.ui.player.rememberPlaybackLifecycle
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -168,6 +171,8 @@ fun PlayerScreen(
   loginDialogOpen: Boolean = false,
 ) {
   val isTv = LocalIsTv
+  val lifecycle = rememberPlaybackLifecycle()
+  val foreground by lifecycle.collectAsState()
   val roomSessionKey = streamer?.let { "${it.platform.name}:${it.roomId}" }
 
   var url by remember(roomSessionKey) { mutableStateOf<String?>(null) }
@@ -188,15 +193,32 @@ fun PlayerScreen(
   var hevcFallbackActive by remember(roomSessionKey, appState.videoRenderMode) { mutableStateOf(false) }
   var softwareFallbackActive by remember(roomSessionKey, appState.videoRenderMode) { mutableStateOf(false) }
 
-  var selectedDouyuRate by remember(roomSessionKey) { mutableStateOf<String?>(null) }
-  var selectedDouyuCdn by remember(roomSessionKey) { mutableStateOf<String?>(null) }
-  var selectedHuyaRate by remember(roomSessionKey) { mutableStateOf<String?>(null) }
-  var selectedHuyaCdn by remember(roomSessionKey) { mutableStateOf<String?>(null) }
-  var selectedDouyinQuality by remember(roomSessionKey) { mutableStateOf<String?>(null) }
-  var selectedBilibiliQn by remember(roomSessionKey) { mutableStateOf<Int?>(null) }
+  val streamPreference = remember(roomSessionKey) {
+    appState.preferences.streams[streamer?.platform?.name].takeIf { appState.preferences.rememberStream }
+  }
+  var selectedDouyuRate by remember(roomSessionKey) { mutableStateOf(streamPreference?.quality) }
+  var selectedDouyuCdn by remember(roomSessionKey) { mutableStateOf(streamPreference?.line) }
+  var selectedHuyaRate by remember(roomSessionKey) { mutableStateOf(streamPreference?.quality) }
+  var selectedHuyaCdn by remember(roomSessionKey) { mutableStateOf(streamPreference?.line) }
+  var selectedDouyinQuality by remember(roomSessionKey) { mutableStateOf(streamPreference?.quality) }
+  var selectedBilibiliQn by remember(roomSessionKey) { mutableStateOf(streamPreference?.quality?.toIntOrNull()) }
+
+  fun saveStreamSelection() {
+    val platform = streamer?.platform ?: return
+    val prefs = appState.preferences
+    if (!prefs.rememberStream) return
+    val choice = when (platform) {
+      Platform.Douyu -> cattv.state.StreamPreference(selectedDouyuRate, selectedDouyuCdn)
+      Platform.Huya -> cattv.state.StreamPreference(selectedHuyaRate, selectedHuyaCdn)
+      Platform.Douyin -> cattv.state.StreamPreference(selectedDouyinQuality)
+      Platform.Bilibili -> cattv.state.StreamPreference(selectedBilibiliQn?.toString())
+      else -> return
+    }
+    appState.updatePreferences(prefs.copy(streams = prefs.streams + (platform.name to choice)))
+  }
 
   var showSettings by remember(roomSessionKey) { mutableStateOf(false) }
-  var danmakuEnabled by remember { mutableStateOf(true) }
+  var danmakuEnabled by remember { mutableStateOf(appState.preferences.danmaku) }
   var videoScaleMode by remember { mutableStateOf(VideoScaleMode.Fit) }
 
   var videoAspectRatio by remember(roomSessionKey) { mutableStateOf<Float?>(null) }
@@ -348,6 +370,7 @@ fun PlayerScreen(
     resetRelayRotation: Boolean = false,
   ) {
     val s = streamer ?: return
+    if (!lifecycle.value) return
     autoHealJob?.cancel()
     autoHealJob = null
     reloadJob?.cancel()
@@ -394,40 +417,58 @@ fun PlayerScreen(
     startReloadUrl(forceRefresh = true, resetHevcFallback = true, resetRelayRotation = true)
   }
 
-  LaunchedEffect(roomSessionKey) {
+  var checkGeneration by remember(roomSessionKey) { mutableIntStateOf(0) }
+  fun onFirstFrame() {
+    if (streamer != null && lifecycle.value && appState.currentStreamer == streamer) {
+      appState.recordPlayback(streamer.copy(isLive = true))
+    }
+  }
+  LaunchedEffect(roomSessionKey, lifecycle, checkGeneration) {
     val s = streamer ?: return@LaunchedEffect
-    videoAspectRatio = null
-    videoReady = false
-    playbackStatsState.value = StreamPlaybackStats()
-    streamerWentOffline = !s.isLive
-    if (!s.isLive) {
-      loading = false
+    var returning = false
+    lifecycle.collectLatest { active ->
+      if (!active) {
+        returning = true
+        reloadGen++
+        reloadJob?.cancel()
+        autoHealJob?.cancel()
+        autoHealHint = null
+        url = null
+        loading = false
+        danmakuEngine.clear()
+        return@collectLatest
+      }
+      videoAspectRatio = null
+      videoReady = false
+      playbackStatsState.value = StreamPlaybackStats()
+      streamerWentOffline = false
       error = null
+      if (!s.isLive || checkGeneration > 0) {
+        loading = true
+        val status = suspendRunCatching { appState.repo.fetchLiveStatus(s) }.getOrNull()
+        ensureActive()
+        if (status == false) {
+          loading = false
+          streamerWentOffline = true
+          url = null
+          playInfo = null
+          return@collectLatest
+        }
+        // Unknown status is not proof of an offline room. Try the actual stream.
+      }
+
       url = null
       playInfo = null
-      return@LaunchedEffect
-    }
 
-    url = null
-    playInfo = null
-
-    when (s.platform) {
-      Platform.Douyu -> {
-        launch {
-          suspendRunCatching { appState.repo.fetchDouyuPlayInfo(roomId = s.roomId) }
-            .onSuccess { playInfo = it }
+      startReloadUrl(forceRefresh = returning || checkGeneration > 0)
+      playInfo = suspendRunCatching {
+        when (s.platform) {
+          Platform.Douyu -> appState.repo.fetchDouyuPlayInfo(roomId = s.roomId)
+          Platform.Huya -> appState.repo.fetchHuyaPlayInfo(roomId = s.roomId)
+          else -> null
         }
-      }
-      Platform.Huya -> {
-        launch {
-          suspendRunCatching { appState.repo.fetchHuyaPlayInfo(roomId = s.roomId) }
-            .onSuccess { playInfo = it }
-        }
-      }
-      else -> Unit
+      }.getOrNull()
     }
-
-    startReloadUrl(forceRefresh = false)
   }
 
   // Immediately upgrade stream quality when the user completes Douyu or Bilibili QR login from inside the player!
@@ -453,11 +494,8 @@ fun PlayerScreen(
   // Self-Healing Coordinator: automatically recovers from CDN EOF, expired wsAuth/wsTime tokens, Range errors, and TV MediaCodec freezes!
   fun triggerStreamAutoHeal(reason: String, fallbackErrorMessage: String? = null) {
     val s = streamer ?: return
-    if (streamerWentOffline || loading || autoHealJob?.isActive == true) return
-
-    if (reason == "resume_from_background") {
-      autoHealAttempt = 0
-    }
+    if (reason == "resume_from_background") return // Lifecycle collector owns live URL renewal.
+    if (!lifecycle.value || streamerWentOffline || loading || autoHealJob?.isActive == true) return
 
     if (autoHealAttempt >= MAX_AUTO_HEAL_ATTEMPTS) {
       autoHealHint = null
@@ -481,7 +519,7 @@ fun PlayerScreen(
 
     autoHealJob = scope.launch {
       val backoffMs = when (attempt) {
-        1 -> if (reason == "resume_from_background" || reason == "live_eof") 250L else 600L
+        1 -> if (reason == "live_eof") 250L else 600L
         2 -> 1_400L
         3 -> 2_400L
         else -> 3_500L
@@ -542,7 +580,6 @@ fun PlayerScreen(
       // Hard-reset MediaCodec/AudioTrack instance if hardware decoder froze, HDMI ARC audio failed, or on attempt 3.
       val resetCodec = reason == "video_decoder_frozen" || reason == "audio_track_error" || shouldFallbackToSoftware || attempt == 3
       autoHealHint = when {
-        reason == "resume_from_background" -> "正在同步最新直播画面…"
         reason == "audio_track_error" -> "正在重置音频输出并重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         shouldFallbackToSoftware -> "硬件解码异常，正在自动切换兼容软解 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         shouldFallbackToAvc || hardwareHevcFailed -> "正在自动切换 AVC 兼容流重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
@@ -617,7 +654,7 @@ fun PlayerScreen(
     }
   }
 
-  LaunchedEffect(roomSessionKey, danmakuEnabled, url != null) {
+  LaunchedEffect(roomSessionKey, danmakuEnabled, url != null, isTv, lifecycle) {
     val s = streamer ?: return@LaunchedEffect
     if (!danmakuEnabled || url == null) {
       danmakuEngine.clear()
@@ -631,10 +668,10 @@ fun PlayerScreen(
       else -> null
     } ?: return@LaunchedEffect
 
-    danmakuEngine.collectFrom(
-      flow = flow,
-      enableChatHistoryFlusher = !isTv,
-    )
+    lifecycle.collectLatest { active ->
+      if (active) danmakuEngine.collectFrom(flow, enableChatHistoryFlusher = !isTv)
+      else danmakuEngine.clear()
+    }
   }
 
   if (isTv) {
@@ -696,7 +733,8 @@ fun PlayerScreen(
 
     // Adjacent-channel metadata pre-warming (zero video data): caches Douyu/Huya session & room sign
     // for next/previous channels after 3.5s healthy playback OR when opening the Channel Drawer.
-    LaunchedEffect(roomSessionKey, tvOsdMode == TvOsdMode.ChannelDrawer, videoReady) {
+    LaunchedEffect(roomSessionKey, tvOsdMode == TvOsdMode.ChannelDrawer, videoReady, foreground) {
+      if (!foreground) return@LaunchedEffect
       val list = appState.playerPlaylist
       val cur = streamer ?: return@LaunchedEffect
       if (list.size <= 1) return@LaunchedEffect
@@ -716,6 +754,7 @@ fun PlayerScreen(
       }
       withContext(Dispatchers.IO) {
         for (neighbor in neighbors) {
+          if (!lifecycle.value) break
           if (!neighbor.isLive) continue
           when (neighbor.platform) {
             Platform.Douyu -> suspendRunCatching { appState.repo.fetchDouyuPlayInfo(neighbor.roomId) }
@@ -727,7 +766,7 @@ fun PlayerScreen(
     }
 
     val qualityOptions = remember(
-      streamer?.platform,
+      roomSessionKey,
       playInfo,
       selectedDouyuRate,
       selectedHuyaRate,
@@ -743,6 +782,7 @@ fun PlayerScreen(
               selected = v == selectedDouyuRate,
               onSelect = {
                 selectedDouyuRate = v
+                saveStreamSelection()
                 manualReloadUrl()
               },
             )
@@ -756,6 +796,7 @@ fun PlayerScreen(
               selected = v == selectedHuyaRate,
               onSelect = {
                 selectedHuyaRate = v
+                saveStreamSelection()
                 manualReloadUrl()
               },
             )
@@ -767,6 +808,7 @@ fun PlayerScreen(
             selected = v == selectedDouyinQuality,
             onSelect = {
               selectedDouyinQuality = v
+              saveStreamSelection()
               manualReloadUrl()
             },
           )
@@ -777,6 +819,7 @@ fun PlayerScreen(
             selected = v == selectedBilibiliQn,
             onSelect = {
               selectedBilibiliQn = v
+              saveStreamSelection()
               manualReloadUrl()
             },
           )
@@ -785,7 +828,7 @@ fun PlayerScreen(
       }
     }
 
-    val lineOptions = remember(streamer?.platform, playInfo, selectedDouyuCdn, selectedHuyaCdn) {
+    val lineOptions = remember(roomSessionKey, playInfo, selectedDouyuCdn, selectedHuyaCdn) {
       when (streamer?.platform) {
         Platform.Douyu -> {
           val cdns = playInfo?.cdns.orEmpty()
@@ -796,6 +839,7 @@ fun PlayerScreen(
               selected = v == selectedDouyuCdn,
               onSelect = {
                 selectedDouyuCdn = v
+                saveStreamSelection()
                 relayLineCursor.rotationOffset = 0
                 manualReloadUrl()
               },
@@ -811,6 +855,7 @@ fun PlayerScreen(
               selected = v == selectedHuyaCdn,
               onSelect = {
                 selectedHuyaCdn = v
+                saveStreamSelection()
                 relayLineCursor.rotationOffset = 0
                 manualReloadUrl()
               },
@@ -977,6 +1022,7 @@ fun PlayerScreen(
             codecResetGeneration = codecResetGeneration,
             proactiveRenewIntervalMs = proactiveRenewIntervalMs,
             refreshStreamUrl = seamlessRefreshStreamUrl,
+            onFirstFrame = ::onFirstFrame,
             onBufferingChanged = { buffering ->
               isBuffering = buffering
               if (!buffering) autoHealHint = null
@@ -1010,6 +1056,7 @@ fun PlayerScreen(
         )
       }
 
+      if (appState.preferences.diagnostics && url != null) PlaybackDiagnostics(playbackStatsState, autoHealAttempt)
       val osdHidden = tvOsdMode == TvOsdMode.Hidden
       val showTvStatusOverlay =
         streamer == null || streamerWentOffline || error != null || loading || (isBuffering && url != null) || autoHealHint != null
@@ -1027,8 +1074,8 @@ fun PlayerScreen(
                 TvStatusCard(
                   title = "主播当前未开播",
                   subtitle = "${streamer.name} 暂时不在直播中或刚刚下播",
-                  primaryLabel = "返回列表",
-                  onPrimary = { appState.back() },
+                  primaryLabel = "重新检测",
+                  onPrimary = { checkGeneration++ },
                   secondaryLabel = if (appState.playerPlaylist.size > 1) "切换其他直播间" else null,
                   onSecondary = if (appState.playerPlaylist.size > 1) {
                     { openTvChannelDrawer() }
@@ -1227,6 +1274,7 @@ fun PlayerScreen(
                 selected = selectedDouyuRate,
                 onSelect = {
                   selectedDouyuRate = it
+                  saveStreamSelection()
                   manualReloadUrl()
                 },
               )
@@ -1237,6 +1285,7 @@ fun PlayerScreen(
                 selected = selectedHuyaRate,
                 onSelect = {
                   selectedHuyaRate = it
+                  saveStreamSelection()
                   manualReloadUrl()
                 },
               )
@@ -1247,6 +1296,7 @@ fun PlayerScreen(
                 selected = selectedDouyinQuality,
                 onSelect = {
                   selectedDouyinQuality = it
+                  saveStreamSelection()
                   manualReloadUrl()
                 },
               )
@@ -1257,6 +1307,7 @@ fun PlayerScreen(
                 selected = selectedBilibiliQn,
                 onSelect = {
                   selectedBilibiliQn = it
+                  saveStreamSelection()
                   manualReloadUrl()
                 },
               )
@@ -1273,6 +1324,7 @@ fun PlayerScreen(
             selected = selectedCdn,
             onSelect = {
               if (s.platform == Platform.Douyu) selectedDouyuCdn = it else selectedHuyaCdn = it
+              saveStreamSelection()
               relayLineCursor.rotationOffset = 0
               manualReloadUrl()
             },
@@ -1377,7 +1429,7 @@ fun PlayerScreen(
     val showFullPageLoading = !fullscreen &&
       !verticalFullBleed &&
       !streamerWentOffline &&
-      streamer?.isLive == true &&
+      streamer != null &&
       url == null &&
       error == null &&
       loading
@@ -1531,6 +1583,7 @@ fun PlayerScreen(
                 codecResetGeneration = codecResetGeneration,
                 proactiveRenewIntervalMs = proactiveRenewIntervalMs,
                 refreshStreamUrl = seamlessRefreshStreamUrl,
+                onFirstFrame = ::onFirstFrame,
                 onBufferingChanged = { buffering ->
                   isBuffering = buffering
                   if (!buffering) autoHealHint = null
@@ -1563,12 +1616,8 @@ fun PlayerScreen(
                       color = Color.White.copy(alpha = 0.9f),
                     )
                   }
-                  streamerWentOffline || !streamer.isLive -> {
-                    Text(
-                      text = "主播未开播",
-                      style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Black),
-                      color = Color.White.copy(alpha = 0.92f),
-                    )
+                  streamerWentOffline -> {
+                    CategoryPill("主播未开播 · 重新检测", true, { checkGeneration++ })
                   }
                   loading -> {
                     CircularProgressIndicator(
@@ -1598,6 +1647,7 @@ fun PlayerScreen(
               }
             }
 
+            if (appState.preferences.diagnostics && url != null) PlaybackDiagnostics(playbackStatsState, autoHealAttempt)
             if (autoHealHint != null && url != null) {
               Box(
                 modifier = Modifier
@@ -2150,7 +2200,7 @@ private fun HubDanmakuPanel(
   val newestId = display.firstOrNull()?.id
   LaunchedEffect(newestId) {
     // Only auto-scroll to newest chat when the user is already near the bottom; never hijack manual scroll-back.
-    if (newestId != null && listState.firstVisibleItemIndex <= 1) {
+    if (newestId != null && !listState.isScrollInProgress && listState.firstVisibleItemIndex <= 1) {
       listState.scrollToItem(index = 0)
     }
   }

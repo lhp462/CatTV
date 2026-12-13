@@ -2,6 +2,7 @@ package cattv.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -149,6 +150,7 @@ internal fun Modifier.tvMenuKeySupport(
  * Cover carries only glanceable status (LIVE / viewers / platform) on soft scrims; text sits below on a calm surface.
  * TV focus lifts the card (scale + raised surface + outset white ring) for instant couch readability.
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun StreamerCard(
   streamer: Streamer,
@@ -184,6 +186,7 @@ fun StreamerCard(
   val offline = !streamer.isLive
   var isFocused by remember { mutableStateOf(false) }
 
+  val device = cattv.ui.system.LocalDeviceProfile.current
   val cardColor = if (isFocused) p.surfaceRaised else p.surface
   val borderColor = if (isFocused) Color.Transparent else p.hairline
 
@@ -198,8 +201,8 @@ fun StreamerCard(
         width = if (isTv) 2.5.dp else 2.dp,
         focusedScale = if (isTv) 1.05f else 1.0f,
         clipContent = true,
-        cacheWhenIdle = isTv,
-        onFocusedChanged = { isFocused = it },
+        // The lightweight ring draws focus independently, without re-composing the card.
+        onFocusedChanged = if (device.lightweight) null else ({ isFocused = it }),
       )
       .tvMenuKeySupport(onMenuAction)
       .border(BorderStroke(1.dp, borderColor), shape)
@@ -232,6 +235,7 @@ fun StreamerCard(
         if (cover != null) {
           NetworkImage(
             url = cover,
+            liveCover = !offline && !streamer.coverUrl.isNullOrBlank(),
             contentDescription = streamer.title,
             modifier = Modifier.matchParentSize(),
           )
@@ -284,6 +288,9 @@ fun StreamerCard(
           style = (if (isTv) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelLarge)
             .copy(fontWeight = FontWeight.SemiBold),
           color = if (offline && !isFocused) p.textSecondary else p.textPrimary,
+          modifier = if (isFocused && device.preferences.animations && !device.lightweight) {
+            Modifier.basicMarquee(iterations = 1, initialDelayMillis = 850)
+          } else Modifier,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
@@ -298,7 +305,7 @@ fun StreamerCard(
               .background(p.surfaceMuted, CircleShape),
             contentAlignment = Alignment.Center,
           ) {
-            if (avatar != null) {
+            if (avatar != null && !device.lightweight) {
               NetworkImage(
                 url = avatar,
                 contentDescription = null,
@@ -384,6 +391,7 @@ private fun StreamerSearchCard(
         if (cover != null) {
           NetworkImage(
             url = cover,
+            liveCover = !offline && !streamer.coverUrl.isNullOrBlank(),
             contentDescription = streamer.title,
             modifier = Modifier.matchParentSize(),
           )

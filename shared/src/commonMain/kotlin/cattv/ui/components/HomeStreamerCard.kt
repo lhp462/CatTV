@@ -103,7 +103,7 @@ fun HomeStreamerCard(
             Text(text = streamer.name.take(1), style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
           }
           if (cover != null) {
-            NetworkImage(url = cover, contentDescription = streamer.title, modifier = Modifier.matchParentSize())
+            NetworkImage(url = cover, liveCover = !offline && !streamer.coverUrl.isNullOrBlank(), contentDescription = streamer.title, modifier = Modifier.matchParentSize())
             if (offline) {
               Box(modifier = Modifier.matchParentSize().background(HOME_OFFLINE_OVERLAY))
             }

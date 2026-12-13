@@ -198,6 +198,8 @@ private fun TvRootLayout(
   onLogoutDouyu: () -> Unit,
   loginDialogOpen: Boolean = false,
 ) {
+  val device = LocalDeviceProfile.current
+  val motion = device.preferences.animations && !device.lightweight
   // On TV, PlayerScreen is always 100% immersive full-bleed without sidebars.
   if (appState.currentScreen == Screen.Player) {
     PlayerScreen(
@@ -266,7 +268,7 @@ private fun TvRootLayout(
       AnimatedContent(
         targetState = appState.currentScreen,
         transitionSpec = {
-          fadeIn(animationSpec = tween(160)).togetherWith(fadeOut(animationSpec = tween(110)))
+          fadeIn(tween(if (motion) 150 else 0)).togetherWith(fadeOut(tween(if (motion) 100 else 0)))
         },
         label = "tvScreen",
         modifier = Modifier.fillMaxSize(),
@@ -523,6 +525,7 @@ private fun MobileRootLayout(
         val enteringPlayer = targetState == Screen.Player && initialState != Screen.Player
         val leavingPlayer = initialState == Screen.Player && targetState != Screen.Player
         when {
+          !deviceProfile.preferences.animations || deviceProfile.lightweight -> fadeIn(tween(0)).togetherWith(fadeOut(tween(0)))
           enteringPlayer -> (slideInHorizontally(animationSpec = tween(240)) { it / 6 } + fadeIn(animationSpec = tween(240)))
             .togetherWith(fadeOut(animationSpec = tween(120)))
           leavingPlayer -> fadeIn(animationSpec = tween(120))
@@ -810,7 +813,7 @@ private fun TvRailScrim(visibleState: State<Boolean>, brush: Brush) {
   val visible = visibleState.value
   val alpha = animateFloatAsState(
     targetValue = if (visible) 1f else 0f,
-    animationSpec = tween(durationMillis = 200),
+    animationSpec = tween(durationMillis = if (LocalDeviceProfile.current.lightweight || !LocalDeviceProfile.current.preferences.animations) 0 else 160),
     label = "railScrim",
   )
   val shouldCompose by remember(alpha) {

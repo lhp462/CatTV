@@ -30,6 +30,7 @@ data class DouyuCategories(
 data class PagedResult<T>(
   val items: List<T>,
   val total: Int? = null,
+  val hasMore: Boolean? = null,
 )
 
 data class DouyuPlayVariant(

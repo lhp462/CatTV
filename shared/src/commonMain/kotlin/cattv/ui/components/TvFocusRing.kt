@@ -14,7 +14,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -26,7 +25,6 @@ import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
@@ -36,7 +34,6 @@ import androidx.compose.ui.zIndex
 import cattv.theme.catTv
 import cattv.ui.system.LocalDeviceProfile
 import cattv.ui.system.LocalIsTv
-import kotlinx.coroutines.launch
 
 /**
  * Click handling tuned for render cost:
@@ -77,7 +74,6 @@ fun Modifier.tvFocusRing(
   drawRing: Boolean = true,
   ringGap: Dp = 3.dp,
   clipContent: Boolean = false,
-  cacheWhenIdle: Boolean = false,
   onFocusedChanged: ((Boolean) -> Unit)? = null,
 ): Modifier {
   if (!enabled) return if (clipContent) this.clip(shape) else this
@@ -87,18 +83,46 @@ fun Modifier.tvFocusRing(
 
   val isTv = profile.isTv
   var focused by remember { mutableStateOf(false) }
+  val lite = profile.lightweight
+  if (lite && drawRing && !matchChildFocus && onFocusedChanged == null) {
+    // Focusable already scrolls its bounds into view. A static ring needs no extra
+    // scroll request, scale layer, animation clock or recomposition per key event.
+    val color = MaterialTheme.catTv.focus
+    val ring = drawWithCache {
+      val stroke = Stroke(width.toPx())
+      val inset = ringGap.toPx() + stroke.width / 2f
+      val outline = shape.createOutline(
+        Size(size.width + 2 * inset, size.height + 2 * inset), layoutDirection, this,
+      )
+      onDrawWithContent {
+        drawContent()
+        if (focused) translate(-inset, -inset) {
+          drawOutline(outline, color, style = stroke)
+        }
+      }
+    }.onFocusChanged { focused = it.isFocused }
+    return if (clipContent) ring.clip(shape) else ring
+  }
   val bringIntoViewRequester = remember { BringIntoViewRequester() }
-  val scope = rememberCoroutineScope()
+  val animate = profile.preferences.animations
+  androidx.compose.runtime.LaunchedEffect(focused) {
+    // A new focus event cancels the previous scroll before it can pull the grid back.
+    if (focused) {
+      androidx.compose.runtime.withFrameNanos { }
+      bringIntoViewRequester.bringIntoView()
+    }
+  }
 
   val targetScale = when {
-    !focused -> 1.0f
+    !focused || !animate -> 1.0f
+    lite -> minOf(focusedScale ?: 1.02f, 1.02f)
     focusedScale != null -> focusedScale
     isTv -> 1.05f
     else -> 1.0f
   }
   val scaleState = animateFloatAsState(
     targetValue = targetScale,
-    animationSpec = spring(
+    animationSpec = if (!animate || lite) tween(if (animate) 80 else 0) else spring(
       dampingRatio = Spring.DampingRatioNoBouncy,
       stiffness = Spring.StiffnessMediumLow,
     ),
@@ -107,7 +131,7 @@ fun Modifier.tvFocusRing(
   val ringAlphaState = if (drawRing) {
     animateFloatAsState(
       targetValue = if (focused) 1f else 0f,
-      animationSpec = tween(durationMillis = if (focused) 140 else 90),
+      animationSpec = tween(durationMillis = if (!animate || lite) 0 else if (focused) 120 else 80),
       label = "tvFocusRingAlpha",
     )
   } else {
@@ -134,7 +158,7 @@ fun Modifier.tvFocusRing(
       val strokePx = width.toPx()
       val gapPx = ringGap.toPx()
       val haloInset = gapPx + strokePx + 2.dp.toPx()
-      val haloOutline = if (drawRing) {
+      val haloOutline = if (drawRing && !lite) {
         shape.createOutline(
           Size(size.width + haloInset * 2, size.height + haloInset * 2),
           layoutDirection,
@@ -143,7 +167,7 @@ fun Modifier.tvFocusRing(
       } else {
         null
       }
-      val haloStroke = if (drawRing) Stroke(width = 6.dp.toPx()) else null
+      val haloStroke = if (drawRing && !lite) Stroke(width = 6.dp.toPx()) else null
       val inset = gapPx + strokePx / 2f
       val ringOutline = if (drawRing) {
         shape.createOutline(
@@ -194,11 +218,6 @@ fun Modifier.tvFocusRing(
       if (focused != next) {
         focused = next
         onFocusedChanged?.invoke(next)
-        if (next) {
-          scope.launch {
-            runCatching { bringIntoViewRequester.bringIntoView() }
-          }
-        }
       }
     }
 }

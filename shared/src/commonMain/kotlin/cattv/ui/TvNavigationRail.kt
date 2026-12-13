@@ -103,14 +103,16 @@ fun TvNavigationRail(
 
   // Animated values are read only in layout / draw phases (Modifier.layout + graphicsLayer lambdas),
   // so expand/collapse never recomposes per frame.
+  val device = cattv.ui.system.LocalDeviceProfile.current
+  val motionMs = if (!device.preferences.animations) 0 else if (device.lightweight) 75 else 170
   val railWidthState = animateDpAsState(
     targetValue = if (expanded) TvRailExpandedWidth else TvRailCollapsedWidth,
-    animationSpec = tween(durationMillis = 200),
+    animationSpec = tween(durationMillis = motionMs),
     label = "railWidth",
   )
   val labelAlphaState = animateFloatAsState(
     targetValue = if (expanded) 1f else 0f,
-    animationSpec = tween(durationMillis = if (expanded) 180 else 110),
+    animationSpec = tween(durationMillis = if (expanded) motionMs else motionMs / 2),
     label = "railLabelAlpha",
   )
   val showLabels by remember(labelAlphaState) {

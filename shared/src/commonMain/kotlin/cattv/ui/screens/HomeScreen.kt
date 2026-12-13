@@ -1,6 +1,5 @@
 package cattv.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,7 +21,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -54,7 +52,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,6 +75,9 @@ import cattv.model.Platform
 import cattv.model.Streamer
 import cattv.state.AppState
 import cattv.theme.catTv
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.snapshotFlow
+import cattv.ui.components.rememberRoomFocus
 import cattv.ui.components.CategoryPill
 import cattv.ui.components.CatTvDialogCard
 import cattv.ui.components.CatTvMenuItem
@@ -98,12 +98,6 @@ import cattv.util.suspendRunCatching
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private sealed interface FollowFilter {
-  data object All : FollowFilter
-  data object LiveOnly : FollowFilter
-  data class ByPlatform(val platform: Platform) : FollowFilter
-}
-
 @Composable
 fun HomeScreen(
   appState: AppState,
@@ -112,48 +106,32 @@ fun HomeScreen(
   val isTv = LocalIsTv
   val items = appState.followedStreamers
   val snapshot = items.toList()
-  val allLiveStreamers = remember(snapshot) { snapshot.filter { it.isLive } }
-  val allSortedItems = remember(snapshot) {
-    val offline = snapshot.filterNot { it.isLive }
-    allLiveStreamers + offline
-  }
-
-  var selectedFilter by remember { mutableStateOf<FollowFilter>(FollowFilter.All) }
-
-  val availablePlatforms = remember(snapshot) {
-    Platform.entries.filter { p -> p != Platform.Custom && snapshot.any { it.platform == p } }
-  }
-
-  // Reset platform filter if user unfollowed the last streamer of that platform
-  LaunchedEffect(availablePlatforms, selectedFilter) {
-    val pf = (selectedFilter as? FollowFilter.ByPlatform)?.platform
-    if (pf != null && pf !in availablePlatforms) {
-      selectedFilter = FollowFilter.All
-    }
-  }
-
-  val filteredItems = remember(allSortedItems, selectedFilter) {
-    when (val f = selectedFilter) {
-      FollowFilter.All -> allSortedItems
-      FollowFilter.LiveOnly -> allSortedItems.filter { it.isLive }
-      is FollowFilter.ByPlatform -> allSortedItems.filter { it.platform == f.platform }
-    }
-  }
-
   val pinnedKeys = appState.pinnedFollowedStreamerKeys.toList()
-  val pinnedKeySet = appState.pinnedKeySet
-  val pinnedStreamers = remember(pinnedKeys, filteredItems) {
-    val found = pinnedKeys.mapNotNull { key -> filteredItems.firstOrNull { appState.streamerKey(it) == key } }
-    val live = found.filter { it.isLive }
-    val offline = found.filterNot { it.isLive }
-    live + offline
+  val recent = appState.recentlyWatched
+  val selectedFilter = if (snapshot.isEmpty() && recent.isNotEmpty()) "recent" else appState.homeFilter
+  val feed = remember(snapshot, pinnedKeys, recent, selectedFilter) {
+    HomeFeed(snapshot, pinnedKeys, recent, selectedFilter, appState::streamerKey)
   }
-  val unpinnedItems = remember(filteredItems, pinnedKeySet) {
-    if (pinnedKeySet.isEmpty()) filteredItems
-    else filteredItems.filterNot { pinnedKeySet.contains(appState.streamerKey(it)) }
+  val allLiveStreamers = feed.live
+  val pinnedStreamers = feed.pinned
+  val liveGridItems = feed.visibleLive
+  val offlineGridItems = feed.visibleOffline
+  val collapsed = appState.preferences.hideOffline && liveGridItems.isNotEmpty()
+  val availablePlatforms = remember(feed) { Platform.entries.filter { it != Platform.Custom && it in feed.total } }
+  val showHint = remember { isTv && appState.preferences.hintViews < 3 }
+  LaunchedEffect(showHint, items.isEmpty()) {
+    if (showHint && items.isNotEmpty()) {
+      delay(3_000)
+      appState.updatePreferences(appState.preferences.copy(hintViews = appState.preferences.hintViews + 1))
+    }
   }
-  val liveGridItems = remember(unpinnedItems) { unpinnedItems.filter { it.isLive } }
-  val offlineGridItems = remember(unpinnedItems) { unpinnedItems.filterNot { it.isLive } }
+  LaunchedEffect(feed) {
+    if (selectedFilter == "recent" && recent.isEmpty() ||
+      selectedFilter == "live" && (feed.live.isEmpty() || feed.live.size == snapshot.size) ||
+      selectedFilter !in listOf("all", "live", "recent") && availablePlatforms.none { it.name == selectedFilter }) {
+      appState.homeFilter = "all"
+    }
+  }
 
   var showPinnedPicker by remember { mutableStateOf(false) }
   var quickActionTarget by remember { mutableStateOf<Streamer?>(null) }
@@ -164,9 +142,8 @@ fun HomeScreen(
     initialFirstVisibleItemIndex = savedScrollIndex,
     initialFirstVisibleItemScrollOffset = savedScrollOffset,
   )
-  val restoreFocusRequester = remember { FocusRequester() }
   val firstCardFocusRequester = remember { FocusRequester() }
-  val hasPinnedRow = pinnedStreamers.isNotEmpty() || (!isTv && selectedFilter == FollowFilter.All)
+  val hasPinnedRow = pinnedStreamers.isNotEmpty() || (!isTv && selectedFilter == "all")
   val hasLiveHeader = liveGridItems.isNotEmpty() && (offlineGridItems.isNotEmpty() || isTv)
   val firstVisibleIndex by remember(gridState, isTv) {
     derivedStateOf { if (isTv) gridState.firstVisibleItemIndex else 0 }
@@ -193,6 +170,7 @@ fun HomeScreen(
 
   DisposableEffect(Unit) {
     onDispose {
+      appState.visibleFollowKeys = emptySet()
       appState.updateCatalogScrollPosition(
         cacheKey = "home",
         firstVisibleIndex = gridState.firstVisibleItemIndex,
@@ -202,29 +180,39 @@ fun HomeScreen(
   }
 
   val targetRestoreKey = appState.lastFocusedStreamerKey
-  LaunchedEffect(isTv, targetRestoreKey, pinnedStreamers.size, liveGridItems.size, offlineGridItems.size) {
-    if (isTv && targetRestoreKey != null) {
-      val exists = filteredItems.any { appState.streamerKey(it) == targetRestoreKey }
-      withFrameNanos { }
-      delay(35)
-      if (exists) {
-        val focused = runCatching {
-          restoreFocusRequester.requestFocus()
-          true
-        }.getOrDefault(false)
-        if (!focused && fallbackCardKey != null) {
-          runCatching { firstCardFocusRequester.requestFocus() }
+  val pinnedState = rememberLazyListState()
+  val targetPin = remember(pinnedStreamers, targetRestoreKey) {
+    if (targetRestoreKey == null) -1 else pinnedStreamers.indexOfFirst { appState.streamerKey(it) == targetRestoreKey }
+  }
+  val targetIndex = remember(feed, targetRestoreKey, collapsed) {
+    val start = (if (hasPinnedRow) 1 else 0) + (if (hasLiveHeader) 1 else 0)
+    when {
+      targetRestoreKey == null -> -1
+      targetPin >= 0 -> 0
+      else -> {
+        val liveIndex = liveGridItems.indexOfFirst { appState.streamerKey(it) == targetRestoreKey }
+        if (liveIndex >= 0) start + liveIndex else {
+          val inactive = offlineGridItems.indexOfFirst { appState.streamerKey(it) == targetRestoreKey }
+          if (inactive < 0 || collapsed) -1 else start + liveGridItems.size + 1 + inactive
         }
-      } else if (fallbackCardKey != null) {
-        runCatching { firstCardFocusRequester.requestFocus() }
       }
-      appState.consumeLastFocusedStreamerKey(targetRestoreKey)
     }
+  }
+  val roomFocus = rememberRoomFocus(appState, gridState, targetIndex, true, firstCardFocusRequester) {
+    if (targetPin >= 0) pinnedState.scrollToItem(targetPin)
+  }
+  LaunchedEffect(gridState) {
+    snapshotFlow { gridState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet() }
+      .collect { appState.visibleFollowKeys = it }
+  }
+  fun filterBy(value: String) {
+    appState.homeFilter = value
+    scope.launch { gridState.scrollToItem(0) }
   }
 
   var draggingKey by remember { mutableStateOf<String?>(null) }
   var dragOffset by remember { mutableStateOf(Offset.Zero) }
-  val latestUnpinnedItems by rememberUpdatedState(unpinnedItems)
+  val latestUnpinnedItems by rememberUpdatedState(feed.gridByKey)
 
   fun triggerRefresh() {
     if (refreshing) return
@@ -238,7 +226,7 @@ fun HomeScreen(
     }
   }
 
-  if (items.isEmpty()) {
+  if (items.isEmpty() && recent.isEmpty()) {
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
       Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -287,7 +275,7 @@ fun HomeScreen(
     return
   }
 
-  val canDragReorder = !isTv && selectedFilter == FollowFilter.All
+  val canDragReorder = !isTv && selectedFilter == "all"
 
   @Composable
   fun RenderFollowedCard(streamer: Streamer) {
@@ -299,10 +287,10 @@ fun HomeScreen(
 
     HomeStreamerCard(
       streamer = streamer,
-      followed = true,
+      followed = appState.isFollowed(streamer),
       onClick = {
         if (draggingKey == null) {
-          val liveOrdered = if (allLiveStreamers.any { appState.streamerKey(it) == itemKey }) {
+          val liveOrdered = if (feed.showingRecent) liveGridItems else if (streamer.isLive) {
             allLiveStreamers
           } else {
             listOf(streamer) + allLiveStreamers
@@ -315,7 +303,7 @@ fun HomeScreen(
       modifier = Modifier
         .then(
           when {
-            isRestoreTarget -> Modifier.focusRequester(restoreFocusRequester)
+            isRestoreTarget -> roomFocus.modifier
             isFallbackFirst -> Modifier.focusRequester(firstCardFocusRequester)
             else -> Modifier
           },
@@ -375,7 +363,7 @@ fun HomeScreen(
                   val targetInfo = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
                     val targetKey = info.key as? String ?: return@firstOrNull false
                     if (targetKey == itemKey || !targetKey.contains(':')) return@firstOrNull false
-                    val candidate = currentUnpinned.firstOrNull { appState.streamerKey(it) == targetKey }
+                    val candidate = currentUnpinned[targetKey]
                       ?: return@firstOrNull false
                     if (candidate.isLive != currentIsLive) return@firstOrNull false
                     val left = info.offset.x.toFloat()
@@ -437,14 +425,14 @@ fun HomeScreen(
             )
           },
         )
-        KeyHint(
-          text = "提示：在卡片上长按 OK 键或按菜单键，可快速置顶 / 排序 / 取消关注",
+        if (showHint && !feed.showingRecent) KeyHint(
+          text = "在卡片上长按 OK 键或按菜单键，可快速置顶 / 排序 / 取消关注",
           modifier = Modifier.padding(start = 16.dp, bottom = 14.dp),
         )
       }
 
-      // Platform & Live Status Filter Strip (shown whenever user follows >= 2 platforms or >= 4 streamers)
-      if (availablePlatforms.size > 1 || snapshot.size >= 4) {
+      // Keep recent rooms available even before the first follow.
+      if (recent.isNotEmpty() || availablePlatforms.size > 1 || snapshot.size >= 4 || selectedFilter != "all") {
         LazyRow(
           horizontalArrangement = Arrangement.spacedBy(if (isTv) 10.dp else 8.dp),
           contentPadding = if (isTv) {
@@ -454,32 +442,37 @@ fun HomeScreen(
           },
           modifier = Modifier.fillMaxWidth(),
         ) {
-          item(key = "filter_all") {
+          if (items.isNotEmpty()) item(key = "filter_all") {
             CategoryPill(
               label = "全部 ${snapshot.size}",
-              selected = selectedFilter == FollowFilter.All,
-              onClick = { selectedFilter = FollowFilter.All },
+              selected = selectedFilter == "all",
+              onClick = { filterBy("all") },
               compact = true,
             )
+          }
+          if (recent.isNotEmpty()) {
+            item(key = "filter_recent") {
+              CategoryPill("最近观看", feed.showingRecent, { filterBy("recent") }, compact = true)
+            }
           }
           if (allLiveStreamers.isNotEmpty() && allLiveStreamers.size < snapshot.size) {
             item(key = "filter_live") {
               CategoryPill(
                 label = "直播中 ${allLiveStreamers.size}",
-                selected = selectedFilter == FollowFilter.LiveOnly,
-                onClick = { selectedFilter = FollowFilter.LiveOnly },
+                selected = selectedFilter == "live",
+                onClick = { filterBy("live") },
                 compact = true,
               )
             }
           }
           lazyItems(availablePlatforms, key = { "filter_${it.name}" }) { pf ->
-            val pfCount = snapshot.count { it.platform == pf }
-            val pfLive = snapshot.count { it.platform == pf && it.isLive }
+            val pfCount = feed.total[pf] ?: 0
+            val pfLive = feed.liveCounts[pf] ?: 0
             val badge = if (pfLive > 0) "${pf.title} $pfLive/$pfCount" else "${pf.title} $pfCount"
             CategoryPill(
               label = badge,
-              selected = selectedFilter == FollowFilter.ByPlatform(pf),
-              onClick = { selectedFilter = FollowFilter.ByPlatform(pf) },
+              selected = selectedFilter == pf.name,
+              onClick = { filterBy(pf.name) },
               compact = true,
             )
           }
@@ -489,7 +482,7 @@ fun HomeScreen(
       LazyVerticalGrid(
         modifier = Modifier.fillMaxSize(),
         state = gridState,
-        columns = GridCells.Adaptive(if (isTv) 240.dp else 150.dp),
+        columns = appState.preferences.grid(isTv),
         contentPadding = if (isTv) {
           PaddingValues(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 28.dp)
         } else {
@@ -498,9 +491,10 @@ fun HomeScreen(
         horizontalArrangement = Arrangement.spacedBy(if (isTv) 18.dp else 16.dp),
         verticalArrangement = Arrangement.spacedBy(if (isTv) 18.dp else 14.dp),
       ) {
-        if (pinnedStreamers.isNotEmpty() || (!isTv && selectedFilter == FollowFilter.All)) {
+        if (pinnedStreamers.isNotEmpty() || (!isTv && selectedFilter == "all")) {
           item(key = "__pinned_row__", span = { GridItemSpan(maxLineSpan) }) {
             LazyRow(
+              state = pinnedState,
               horizontalArrangement = Arrangement.spacedBy(if (isTv) 14.dp else 8.dp),
               contentPadding = PaddingValues(vertical = if (isTv) 4.dp else 0.dp),
               modifier = Modifier.fillMaxWidth(),
@@ -517,13 +511,13 @@ fun HomeScreen(
                   onClick = { appState.openPlayer(streamer, playlist = allLiveStreamers) },
                   onMenuAction = if (isTv) ({ quickActionTarget = streamer }) else null,
                   modifier = when {
-                    isRestorePinned -> Modifier.focusRequester(restoreFocusRequester)
+                    isRestorePinned -> roomFocus.modifier
                     isFallbackPinned -> Modifier.focusRequester(firstCardFocusRequester)
                     else -> Modifier
                   },
                 )
               }
-              if (!isTv && selectedFilter == FollowFilter.All) {
+              if (!isTv && selectedFilter == "all") {
                 item(key = "pinned-add") {
                   PinnedAddItem(onClick = { showPinnedPicker = true })
                 }
@@ -553,14 +547,15 @@ fun HomeScreen(
           if (offlineGridItems.isNotEmpty() || isTv) {
             item(key = "__header_live__", span = { GridItemSpan(maxLineSpan) }) {
               SectionGroupHeader(
-                title = "正在直播",
+                title = if (feed.showingRecent) "最近观看" else "正在直播",
                 count = liveGridItems.size,
-                isLiveSection = true,
+                isLiveSection = !feed.showingRecent,
               )
             }
           }
           itemsIndexed(
             liveGridItems,
+            contentType = { _, _ -> "room" },
             key = { _, it -> appState.streamerKey(it) },
           ) { _, streamer ->
             RenderFollowedCard(streamer)
@@ -569,14 +564,20 @@ fun HomeScreen(
 
         if (offlineGridItems.isNotEmpty()) {
           item(key = "__header_offline__", span = { GridItemSpan(maxLineSpan) }) {
-            SectionGroupHeader(
-              title = "暂未开播",
-              count = offlineGridItems.size,
-              isLiveSection = false,
-            )
+            if (liveGridItems.isEmpty()) {
+              SectionGroupHeader("暂未开播", offlineGridItems.size, false)
+            } else Row {
+              CategoryPill(
+                label = "暂未开播  ${offlineGridItems.size}   " + if (collapsed) "展开 ▾" else "收起 ▴",
+                selected = false,
+                onClick = { appState.updatePreferences(appState.preferences.copy(hideOffline = !collapsed)) },
+                compact = true,
+              )
+            }
           }
-          itemsIndexed(
+          if (!collapsed) itemsIndexed(
             offlineGridItems,
+            contentType = { _, _ -> "room" },
             key = { _, it -> appState.streamerKey(it) },
           ) { _, streamer ->
             RenderFollowedCard(streamer)
@@ -606,7 +607,7 @@ fun HomeScreen(
 
   if (showPinnedPicker) {
     PinnedStreamerPickerDialog(
-      items = allSortedItems,
+      items = feed.sorted,
       initialSelectedKeys = pinnedKeys,
       onDismiss = { showPinnedPicker = false },
       onConfirm = { keys ->
@@ -617,7 +618,15 @@ fun HomeScreen(
   }
 
   quickActionTarget?.let { target ->
-    StreamerQuickActionDialog(
+    if (feed.showingRecent) {
+      cattv.ui.components.CatalogStreamerQuickFollowDialog(
+        streamer = target,
+        followed = appState.isFollowed(target),
+        onDismiss = { quickActionTarget = null },
+        onWatch = { quickActionTarget = null; appState.openPlayer(target, playlist = liveGridItems) },
+        onToggleFollow = { appState.toggleFollow(target); quickActionTarget = null },
+      )
+    } else StreamerQuickActionDialog(
       streamer = target,
       isPinned = appState.isPinned(target),
       onDismiss = { quickActionTarget = null },

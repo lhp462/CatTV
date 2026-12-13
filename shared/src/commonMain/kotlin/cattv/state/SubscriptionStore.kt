@@ -14,6 +14,11 @@ data class SimpleModeEntry(
 )
 
 interface SubscriptionStore {
+  fun loadViewingPreferences() = ViewingPreferences()
+  fun saveViewingPreferences(value: ViewingPreferences) {}
+  fun loadRecentlyWatched(): List<Streamer> = emptyList()
+  fun saveRecentlyWatched(items: List<Streamer>) {}
+
   fun loadThemeMode(): ThemeMode
   fun saveThemeMode(value: ThemeMode)
 

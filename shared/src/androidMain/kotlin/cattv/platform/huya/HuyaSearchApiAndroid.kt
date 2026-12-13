@@ -46,11 +46,11 @@ class HuyaSearchApiAndroid(
         append("Accept", "*/*")
       }
     }
-    if (!resp.status.isSuccess()) return@withContext emptyList()
+    if (!resp.status.isSuccess()) error("搜索请求失败，请稍后重试")
     val text = resp.bodyAsText()
 
     val root = runCatching { json.parseToJsonElement(text).asJsonObjectOrNull() }.getOrNull()
-      ?: return@withContext emptyList()
+      ?: error("搜索响应异常")
     val docs = root["response"].asJsonObjectOrNull()
       ?.get("1").asJsonObjectOrNull()
       ?.get("docs").asJsonArrayOrNull()

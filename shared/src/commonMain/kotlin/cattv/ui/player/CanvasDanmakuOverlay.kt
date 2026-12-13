@@ -121,7 +121,7 @@ class DanmakuEngineState {
           var emittedInWindow = 0
 
           flow.collect { msg ->
-            val contentTrimmed = msg.content.trim()
+            val contentTrimmed = msg.content.trim().take(160)
             if (contentTrimmed.isEmpty()) return@collect
 
             val matcher = keywordMatcherProvider?.invoke() ?: activeKeywordMatcher
@@ -239,11 +239,12 @@ fun CanvasDanmakuOverlay(
   modifier: Modifier = Modifier,
 ) {
   val deviceProfile = LocalDeviceProfile.current
-  val isLowSpec = deviceProfile.isLowSpecDevice
+  val isLowSpec = deviceProfile.lightweight
   val isTv = deviceProfile.isTv
   val useFastAtlasShadow = (isTv || isLowSpec) && !showUser
   val effectiveMaxItems = when {
-    isLowSpec -> maxActiveItems.coerceAtMost(18)
+    isLowSpec -> maxActiveItems.coerceAtMost(12)
+    deviceProfile.preferences.performance == cattv.state.PerformanceMode.Quality -> maxActiveItems
     isTv -> maxActiveItems.coerceAtMost(24)
     else -> maxActiveItems
   }
@@ -303,7 +304,8 @@ fun CanvasDanmakuOverlay(
   val canvasSize = remember { CanvasSizeHolder() }
   var frameTick by remember { mutableIntStateOf(0) }
 
-  LaunchedEffect(engineState, density) {
+  LaunchedEffect(engineState, density, isLowSpec) {
+    val pacing = DanmakuPacing(isLowSpec)
     var pendingRaw: DanmakuMessage? = null
     var pendingMeasured: PendingMeasuredDanmaku? = null
     var lastFrameNanos = 0L
@@ -420,10 +422,12 @@ fun CanvasDanmakuOverlay(
       // Zero-CPU idle sleep: when no danmakus are flying, suspend until a message arrives instead of waking Choreographer at 60Hz!
       if (flyingItems.isEmpty() && pendingRaw == null && pendingMeasured == null) {
         lastFrameNanos = 0L
+        pacing.reset()
         pendingRaw = engineState.incomingChannel.receive()
       }
 
       withFrameNanos { nowNanos ->
+        if (!pacing.shouldDraw(nowNanos)) return@withFrameNanos
         val dtSec = if (lastFrameNanos == 0L) {
           1f / 60f
         } else {
@@ -475,7 +479,7 @@ fun CanvasDanmakuOverlay(
         pendingMeasured?.let { cached ->
           if (cached.style != styleLatest || cached.showUser != showUserLatest) {
             pendingMeasured = null
-          } else if (flyingItems.size < maxItemsLatest && anyRightEdgeFree) {
+          } else if (flyingItems.size < pacing.limit(maxItemsLatest) && anyRightEdgeFree) {
             if (tryPlaceMeasured(cached, widthF, topPaddingPx, lineStepPx, trackCount, minGapPx)) {
               pendingMeasured = null
               spawnedCount += 1
@@ -495,7 +499,7 @@ fun CanvasDanmakuOverlay(
         }
 
         // Convert pendingRaw (from idle wake) if no cached measurement is pending.
-        if (pendingMeasured == null && pendingRaw != null && flyingItems.size < maxItemsLatest && anyRightEdgeFree) {
+        if (pendingMeasured == null && pendingRaw != null && flyingItems.size < pacing.limit(maxItemsLatest) && anyRightEdgeFree) {
           val raw = pendingRaw!!
           pendingRaw = null
           val measured = measureDanmaku(raw)
@@ -512,7 +516,7 @@ fun CanvasDanmakuOverlay(
         // Dequeue new messages when tracks have space (even if a long message is waiting, allow shorter
         // messages to flow unless spawn/measure cap is reached).
         var blankSkips = 0
-        while (anyRightEdgeFree && spawnedCount < spawnCap && measureCount < spawnCap && flyingItems.size < maxItemsLatest) {
+        while (anyRightEdgeFree && spawnedCount < spawnCap && measureCount < spawnCap && flyingItems.size < pacing.limit(maxItemsLatest)) {
           val msg = engineState.incomingChannel.tryReceive().getOrNull() ?: break
           if (msg.content.isBlank()) {
             blankSkips += 1

@@ -183,6 +183,8 @@ fun BilibiliHomeScreen(
     loading = feed.loading,
     loadingMore = feed.loadingMore,
     hasMore = feed.hasMore,
+    failure = feed.failure,
+    onRetryAppend = { triggerLoadPage(reset = false) },
     refreshing = feed.refreshing,
     onRefresh = {
       if (feed.refreshing || feed.loading) return@PlatformCatalogView

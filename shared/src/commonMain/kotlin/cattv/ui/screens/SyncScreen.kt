@@ -468,6 +468,9 @@ fun SyncScreen(
         border = BorderStroke(1.dp, p.hairline),
       ) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+          if (canScanQr) {
+            CategoryPill("扫码导入", true, { if (!importBusy) launchQrScan() })
+          }
           Text("局域网设备发现", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = p.textPrimary)
           Text(
             "在手机或桌面端开启「导出共享」后，点击下方「搜索局域网设备」并核对 6 位配对码即可同步。",
@@ -597,13 +600,6 @@ fun SyncScreen(
           }
 
           Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (canScanQr) {
-              CategoryPill(
-                label = "扫码导入",
-                selected = false,
-                onClick = { if (!importBusy) launchQrScan() },
-              )
-            }
             CategoryPill(
               label = if (importBusy) "正在连接…" else "预览并导入",
               selected = manualTarget.trim().isNotEmpty(),

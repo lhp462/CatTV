@@ -22,7 +22,7 @@ import cattv.repo.fake.FakeCatTvRepository
 import cattv.state.InMemorySubscriptionStore
 import cattv.state.Screen
 import cattv.state.SubscriptionStore
-import cattv.state.rememberAppState
+import androidx.compose.foundation.background
 import cattv.theme.CatTvTheme
 import cattv.ui.RootScaffold
 import cattv.ui.components.CatTvBackground
@@ -35,7 +35,18 @@ fun App(
   repo: CatTvRepository = FakeCatTvRepository(),
   subscriptionStore: SubscriptionStore = InMemorySubscriptionStore,
 ) {
-  val appState = rememberAppState(repo = repo, subscriptionStore = subscriptionStore)
+  val ready by androidx.compose.runtime.produceState<cattv.state.AppState?>(null, repo, subscriptionStore) {
+    value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+      cattv.state.AppState(repo, subscriptionStore)
+    }
+  }
+  val appState = ready
+  if (appState == null) {
+    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize().background(cattv.theme.CatTvColors.NightBgPrimary), contentAlignment = androidx.compose.ui.Alignment.Center) {
+      androidx.compose.material3.Text("CatTV", color = cattv.theme.CatTvColors.HubAccent, style = MaterialTheme.typography.headlineLarge)
+    }
+    return
+  }
   val hwCaps = rememberHardwareDeviceCapabilities()
   var dpadDetected by remember { mutableStateOf(hwCaps.isSystemTv) }
 
@@ -63,8 +74,9 @@ fun App(
       },
   ) {
     val isLargeLandscape = maxWidth > maxHeight && maxWidth >= 680.dp
-    val deviceProfile = remember(hwCaps, isLargeLandscape, dpadDetected, appState.uiFormFactorMode) {
+    val deviceProfile = remember(hwCaps, isLargeLandscape, dpadDetected, appState.uiFormFactorMode, appState.preferences) {
       DeviceProfile(
+        preferences = appState.preferences,
         isSystemTv = hwCaps.isSystemTv,
         hasTouchscreen = hwCaps.hasTouchscreen,
         hasCamera = hwCaps.hasCamera,

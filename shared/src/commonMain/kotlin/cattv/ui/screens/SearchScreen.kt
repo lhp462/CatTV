@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -36,6 +35,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
+import cattv.ui.components.rememberRoomFocus
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,18 +82,29 @@ fun SearchScreen(
   val isTv = LocalIsTv
   val focusManager = LocalFocusManager.current
   var query by remember { mutableStateOf(appState.lastSearchQuery) }
-  var results by remember(appState.selectedPlatform) { mutableStateOf<List<Streamer>>(emptyList()) }
-  var loading by remember(appState.selectedPlatform) { mutableStateOf(false) }
+  val platform = appState.selectedPlatform
+  var attempt by remember(platform, query.trim()) { mutableStateOf(0) }
+  val cache = remember(platform, query, attempt) { if (attempt == 0) appState.cachedSearch(platform, query.trim()) else null }
+  var results by remember(platform, query.trim()) { mutableStateOf(cache.orEmpty()) }
+  val scrollKey = "search:$platform:${query.trim()}"
+  val saved = remember(scrollKey) { if (cache != null) appState.getScrollPosition(scrollKey) else 0 to 0 }
+  val grid = remember(scrollKey) { androidx.compose.foundation.lazy.grid.LazyGridState(saved.first, saved.second) }
+  val list = remember(scrollKey) { androidx.compose.foundation.lazy.LazyListState(saved.first, saved.second) }
+  DisposableEffect(scrollKey, isTv) {
+    onDispose {
+      if (isTv) appState.updateCatalogScrollPosition(scrollKey, grid.firstVisibleItemIndex, grid.firstVisibleItemScrollOffset)
+      else appState.updateCatalogScrollPosition(scrollKey, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset)
+    }
+  }
+  var loading by remember(platform, query.trim()) { mutableStateOf(cache == null && query.isNotBlank()) }
   var error by remember(appState.selectedPlatform) { mutableStateOf<String?>(null) }
   var directJumping by remember { mutableStateOf(false) }
   var quickFollowTarget by remember { mutableStateOf<Streamer?>(null) }
 
-  val platform = appState.selectedPlatform
   val supported = platform == Platform.Douyu || platform == Platform.Huya || platform == Platform.Bilibili || platform == Platform.Douyin
   val scope = rememberCoroutineScope()
 
   val searchInputFocusRequester = remember { FocusRequester() }
-  val restoreFocusRequester = remember { FocusRequester() }
 
   val placeholder = when (platform) {
     Platform.Huya -> "搜索虎牙主播或输入纯数字房间号…"
@@ -125,6 +137,7 @@ fun SearchScreen(
           ?.copy(platform = platform, roomId = roomId)
           ?: seed
         ensureActive()
+        if (platform != appState.selectedPlatform || roomId != query.trim()) return@launch
         appState.openPlayer(enriched, playlist = results.ifEmpty { listOf(enriched) })
       } finally {
         directJumping = false
@@ -132,7 +145,12 @@ fun SearchScreen(
     }
   }
 
-  LaunchedEffect(platform, trimmedQuery) {
+  LaunchedEffect(platform, trimmedQuery, attempt) {
+    if (cache != null) {
+      loading = false
+      error = null
+      return@LaunchedEffect
+    }
     error = null
     if (!supported || trimmedQuery.isEmpty()) {
       results = emptyList()
@@ -148,14 +166,12 @@ fun SearchScreen(
           ensureActive()
           val unique = list.distinctBy { appState.streamerKey(it) }
           results = unique
-          if (unique.isNotEmpty() && trimmedQuery.length >= 2) {
-            appState.addSearchHistory(trimmedQuery)
-          }
+          if (unique.isNotEmpty()) appState.cacheSearch(platform, trimmedQuery, unique)
         }
         .onFailure {
           ensureActive()
           results = emptyList()
-          error = it.message ?: "搜索失败"
+          error = "搜索失败，请检查网络"
         }
     } finally {
       if (coroutineContext.isActive) {
@@ -186,20 +202,13 @@ fun SearchScreen(
     if (targetRestoreKey == null) -1
     else results.indexOfFirst { appState.streamerKey(it) == targetRestoreKey }
   }
-  LaunchedEffect(isTv, loading, restoreIdx, targetRestoreKey) {
-    if (!isTv || loading || targetRestoreKey == null) return@LaunchedEffect
-    if (restoreIdx >= 0) {
-      withFrameNanos { }
-      delay(35)
-      runCatching { restoreFocusRequester.requestFocus() }
-    }
-    appState.consumeLastFocusedStreamerKey(targetRestoreKey)
-  }
+  val focusTarget = rememberRoomFocus(appState, grid, restoreIdx,
+    !loading, searchInputFocusRequester)
 
   // When arriving on SearchScreen on TV, focus the search input cleanly (avoiding bottom-left rail -> bottom empty space jump).
   LaunchedEffect(isTv) {
     if (!isTv) return@LaunchedEffect
-    if (restoreIdx >= 0) return@LaunchedEffect
+    if (targetRestoreKey != null) return@LaunchedEffect
     withFrameNanos { }
     delay(40)
     runCatching { searchInputFocusRequester.requestFocus() }
@@ -220,7 +229,7 @@ fun SearchScreen(
     if (isTv) {
       ScreenHeader(
         title = "搜索直播",
-        subtitle = "输入主播名搜索，或直接输入房间号一键直达",
+        subtitle = if (platform == Platform.Douyin) "输入抖音房间号直达直播间" else "输入主播名搜索，或输入房间号直达",
         brandColor = MaterialTheme.colorScheme.primary,
         modifier = Modifier.padding(bottom = 6.dp),
         trailing = {
@@ -414,11 +423,7 @@ fun SearchScreen(
       }
 
       error?.let { msg ->
-        Text(
-          text = msg,
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.error,
-        )
+        CategoryPill("$msg · 重试", false, { attempt++ })
       }
 
       if (!loading && error == null && trimmedQuery.isNotEmpty() && results.isEmpty() && !isPureRoomDigits) {
@@ -438,7 +443,8 @@ fun SearchScreen(
       if (isTv) {
         LazyVerticalGrid(
           modifier = Modifier.fillMaxSize(),
-          columns = GridCells.Adaptive(240.dp),
+          state = grid,
+          columns = appState.preferences.grid(true),
           contentPadding = PaddingValues(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 28.dp),
           horizontalArrangement = Arrangement.spacedBy(18.dp),
           verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -454,12 +460,13 @@ fun SearchScreen(
               onToggleFollow = { appState.toggleFollow(s) },
               onMenuAction = { quickFollowTarget = s },
               style = StreamerCardStyle.Search,
-              modifier = if (index == restoreIdx) Modifier.focusRequester(restoreFocusRequester) else Modifier,
+              modifier = if (index == restoreIdx) focusTarget.modifier else Modifier,
             )
           }
         }
       } else {
         LazyColumn(
+          state = list,
           modifier = Modifier.fillMaxSize(),
           contentPadding = PaddingValues(bottom = 12.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp),

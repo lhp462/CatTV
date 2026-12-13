@@ -151,7 +151,7 @@ class BilibiliLiveListApiAndroid(
 
     val root = json.parseToJsonElement(text).asJsonObjectOrNull() ?: return emptyList()
     val code = root["code"].asLongOrNull() ?: -1L
-    if (code != 0L) return emptyList()
+    if (code != 0L) error("B站热门列表请求失败")
     val data = root["data"].asJsonObjectOrNull() ?: return emptyList()
 
     fun extractFromModules(arr: JsonArray?): List<JsonObject> {

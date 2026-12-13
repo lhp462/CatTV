@@ -6,6 +6,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
@@ -72,7 +75,9 @@ fun CategoryPill(
       )
       .background(bg, CircleShape)
       .then(if (border != null) Modifier.border(border, CircleShape) else Modifier)
+      .semantics { this.selected = selected }
       .tvAwareClickable(CircleShape, onClick)
+      .then(if (isTv) Modifier else Modifier.heightIn(min = 48.dp))
       .padding(
         horizontal = when {
           compact -> if (isTv) 14.dp else 12.dp

@@ -3,6 +3,8 @@ package cattv.ui
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -152,6 +154,7 @@ private fun RowScope.DockItem(
       .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
       .onFocusChanged { onFocusChanged(it.isFocused || it.hasFocus) }
       .tvFocusRing(RoundedCornerShape(16.dp))
+      .semantics { this.selected = selected }
       .clickable { onClick() }
       .defaultMinSize(minHeight = 58.dp)
       .padding(vertical = 3.dp),
