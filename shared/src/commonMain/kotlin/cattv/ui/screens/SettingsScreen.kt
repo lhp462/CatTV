@@ -94,7 +94,23 @@ fun SettingsScreen(
   val prefs = appState.preferences
   val clearImages = cattv.ui.components.rememberImageCacheClearer()
   val scope = rememberCoroutineScope()
+  var confirmClear by remember { mutableStateOf(false) }
+  var disableHistory by remember { mutableStateOf(false) }
   var clearResult by remember { mutableStateOf("") }
+  if (confirmClear) {
+    androidx.compose.material3.AlertDialog(
+      onDismissRequest = { confirmClear = false },
+      title = { Text(if (disableHistory) "关闭最近观看并清空记录？" else "清空观看记录？") },
+      text = { Text("此操作无法撤销，关注和收藏不会受影响。") },
+      dismissButton = { CategoryPill("取消", false, { confirmClear = false }) },
+      confirmButton = { CategoryPill("确认清空", true, {
+        if (disableHistory) appState.updatePreferences(appState.preferences.copy(rememberViewing = false))
+        else appState.clearRecentlyWatched()
+        clearResult = "已清空观看记录"
+        confirmClear = false
+      }) },
+    )
+  }
   val panel: @Composable (Int) -> Unit = { page ->
     when (page) {
       0 -> SettingsSectionCard(pages[0], Icons.Default.Tune) {
@@ -181,7 +197,7 @@ fun SettingsScreen(
               appState.updatePreferences(prefs.copy(columns = it))
             }
           }
-          ToggleSetting("精简分区顶部", "向下浏览时收起标题和次要分类", prefs.compactHeader) {
+          ToggleSetting("精简分区顶部", "自动和流畅优先固定紧凑顶部，画质优先向下浏览时收起标题和次要分类", prefs.compactHeader) {
             appState.updatePreferences(prefs.copy(compactHeader = it))
           }
         }
@@ -241,7 +257,7 @@ fun SettingsScreen(
         }
       }
       3 -> SettingsSectionCard(pages[3], Icons.Default.Tune) {
-        SettingOptionRow("性能模式", "流畅优先会简化焦点动画、减少头像和同屏弹幕，画质优先保留完整效果") {
+        SettingOptionRow("性能模式", "自动模式会在32 位盒子和低刷新率电视上简化卡片焦点。流畅优先还会减少头像和同屏弹幕，画质优先保留完整效果。视频清晰度请在播放时单独选择") {
           Choices(cattv.state.PerformanceMode.entries, prefs.performance, { it.label }) {
             appState.updatePreferences(prefs.copy(performance = it))
           }
@@ -250,7 +266,10 @@ fun SettingsScreen(
           appState.updatePreferences(prefs.copy(animations = it))
         }
         ToggleSetting("最近观看", "仅在本机保存最近 20 个直播间，关闭后清除记录", prefs.rememberViewing) {
-          appState.updatePreferences(prefs.copy(rememberViewing = it))
+          if (!it && appState.recentlyWatched.isNotEmpty()) {
+            disableHistory = true
+            confirmClear = true
+          } else appState.updatePreferences(prefs.copy(rememberViewing = it))
         }
         SettingOptionRow("本机数据", clearResult.ifBlank { "清理图片不会影响关注、收藏或登录状态" }) {
           FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -261,8 +280,8 @@ fun SettingsScreen(
               }
             })
             CategoryPill("清空观看记录", false, {
-              appState.clearRecentlyWatched()
-              clearResult = "已清空观看记录"
+              disableHistory = false
+              confirmClear = true
             })
           }
         }
@@ -353,6 +372,9 @@ private fun UpdateSectionCard(
   primaryFocusRequester: FocusRequester,
 ) {
   val p = MaterialTheme.catTv
+  androidx.compose.runtime.DisposableEffect(updateSession) {
+    onDispose { updateSession.cancelPendingInstall() }
+  }
   val state = updateSession.state
   val release: AppReleaseInfo? = updateSession.availableRelease
 
@@ -439,29 +461,15 @@ private fun UpdateSectionCard(
         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
         color = p.textPrimary,
       )
-
-      val cleanNotes = remember(release.notes) { cleanReleaseNotesForDisplay(release.notes) }
-      Box(
-        modifier = Modifier
-          .fillMaxWidth()
-          .background(p.surfaceMuted, RoundedCornerShape(12.dp))
-          .padding(horizontal = 14.dp, vertical = 12.dp),
-      ) {
-        Text(
-          text = cleanNotes,
-          style = MaterialTheme.typography.bodySmall,
-          color = p.textSecondary,
-        )
-      }
     } else {
       val statusLine = when (state) {
         is AppUpdateState.Checking -> "正在连接 GitHub Releases 检查最新版本…"
         is AppUpdateState.UpToDate -> {
           val tagSuffix = state.latestTag?.let { "（线上最新 $it）" } ?: ""
-          "当前已是最新版本 v${state.currentVersion}$tagSuffix。应用每次启动时都会自动检查更新。"
+          "当前已是最新版本 v${state.currentVersion}$tagSuffix。自动检查结果缓存 6 小时。"
         }
         is AppUpdateState.Error -> state.message
-        else -> "每次启动应用时会自动检查 GitHub Release 更新，也可以点击下方按钮立即检查。"
+        else -> "启动时自动检查更新，结果缓存 6 小时。手动检查可立即刷新。"
       }
       Text(
         text = statusLine,
@@ -535,7 +543,7 @@ private fun UpdateSectionCard(
         showRecheckAction = false
       }
       is AppUpdateState.ReadyToInstall -> {
-        primaryLabel = if (state.needsInstallPermission) "已授权，立即安装" else "立即安装 (${state.release.tagName})"
+        primaryLabel = if (state.needsInstallPermission) "检查权限并安装" else "立即安装 (${state.release.tagName})"
         primaryIcon = Icons.Default.CheckCircle
         primaryOnClick = { updateSession.installReady() }
         showRecheckAction = true
@@ -612,6 +620,33 @@ private fun UpdateSectionCard(
           modifier = Modifier.onFocusChanged { secondaryFocused = it.isFocused || it.hasFocus },
         )
       }
+    }
+    updateSession.lastCheckLabel?.let {
+      Text("上次成功检查  $it", style = MaterialTheme.typography.bodySmall, color = p.textSecondary)
+    }
+    if (release != null) {
+      val notes = remember(release.notes) { cleanReleaseNotesForDisplay(release.notes) }
+      val pages = remember(notes, isTv) {
+        if (isTv) notes.lines().flatMap { it.chunked(60) }.chunked(4).map { it.joinToString("\n") }
+        else listOf(notes)
+      }
+      var page by remember(notes, isTv) { mutableStateOf(0) }
+      var expanded by remember(notes) { mutableStateOf(false) }
+      if (pages.size > 1) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+          CategoryPill("上一页", false, { page = (page + pages.lastIndex) % pages.size })
+          CategoryPill("更新说明 ${page + 1}/${pages.size} · 下一页", false, { page = (page + 1) % pages.size })
+        }
+      } else if (!isTv) {
+        CategoryPill(if (expanded) "收起更新说明" else "展开完整更新说明", false, { expanded = !expanded })
+      }
+      Text(
+        text = pages[page],
+        maxLines = if (isTv || expanded) Int.MAX_VALUE else 5,
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        style = MaterialTheme.typography.bodySmall, color = p.textSecondary,
+        modifier = Modifier.fillMaxWidth().background(p.surfaceMuted, RoundedCornerShape(12.dp)).padding(12.dp),
+      )
     }
   }
 }

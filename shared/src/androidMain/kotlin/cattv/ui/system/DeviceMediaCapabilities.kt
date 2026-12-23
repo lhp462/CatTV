@@ -32,13 +32,14 @@ object DeviceMediaCapabilities {
   private val warmUpStarted = AtomicBoolean(false)
 
   /**
-   * Pre-populates [MediaCodecList] and SoC hardware profiles off the Main thread during app startup
-   * so the first player/settings open never blocks on synchronous Binder IPC.
+   * Pre-populates [MediaCodecList] and SoC hardware profiles after the first content frame.
+   * Earlier player/settings opens still initialize the same lazy values on demand.
    */
   fun warmUpAsync() {
     if (!warmUpStarted.compareAndSet(false, true)) return
     Thread(
       {
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
         runCatching {
           decoderInfos
           socFamily

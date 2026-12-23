@@ -7,7 +7,6 @@ import android.content.Context
 import android.os.Build
 import cattv.repo.android.AndroidCatTvRepository
 import cattv.state.SubscriptionStoreAndroid
-import cattv.ui.system.DeviceMediaCapabilities
 import cattv.ui.system.DeviceMemoryTier
 import cattv.ui.system.deviceMemoryTier
 import cattv.ui.system.isSystemAndroidTv
@@ -30,7 +29,6 @@ class CatTvApplication : Application(), ImageLoaderFactory {
     super.onCreate()
     AppLog.init(this)
     CrashFileLogger.install(this)
-    DeviceMediaCapabilities.warmUpAsync()
   }
 
   override fun onTrimMemory(level: Int) {

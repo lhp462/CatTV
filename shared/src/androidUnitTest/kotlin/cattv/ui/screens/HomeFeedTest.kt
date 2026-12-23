@@ -29,6 +29,33 @@ class HomeFeedTest {
     assertEquals(40, f.sorted.size)
   }
 
+  @Test fun channelOrderFollowsPinsAndPlatform() {
+    val f = HomeFeed(rooms, listOf("Douyu:8", "Huya:22", "Douyu:3"), emptyList(), "Douyu", app::streamerKey)
+    assertEquals("8", f.playlist.first().roomId)
+    assertTrue(f.playlist.all { it.isLive && it.platform == Platform.Douyu })
+    assertEquals(10, f.playlist.distinct().size)
+  }
+
+  @Test fun staleHistoryIsRecheckedAndCanBeRemoved() {
+    app.recordPlayback(rooms[1])
+    val f = HomeFeed(emptyList(), emptyList(), app.recentlyWatched, "recent", app::streamerKey)
+    assertFalse(f.visibleLive.single().isLive)
+    app.homeFilter = "recent"
+    app.removeRecentlyWatched(f.visibleLive.single())
+    assertTrue(app.recentlyWatched.isEmpty())
+    assertEquals("all", app.homeFilter)
+  }
+
+  @Test fun removingLastFavoriteExitsSimpleMode() {
+    val p = cattv.state.SubscribedPartition("abc", "demo", app.selectedPlatform)
+    app.togglePartition(p)
+    app.toggleSimpleModeForSelectedPlatform()
+    assertTrue(app.simpleModeForSelectedPlatform)
+    app.togglePartition(p)
+    app.togglePartition(p)
+    assertFalse(app.simpleModeForSelectedPlatform)
+  }
+
   @Test fun localHistoryIsBoundedUniqueAndCanBeDisabled() {
     rooms.forEach(app::recordPlayback)
     app.recordPlayback(rooms[25])

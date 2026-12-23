@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Hd
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
@@ -165,6 +166,7 @@ fun TvPlayerOsd(
   scaleMode: VideoScaleMode,
   onSelectScaleMode: (VideoScaleMode) -> Unit,
   sharpenMode: VideoSharpenMode,
+  temporarySharpen: Boolean,
   onSelectSharpenMode: (VideoSharpenMode) -> Unit,
   renderMode: VideoRenderMode = VideoRenderMode.Auto,
   onSelectRenderMode: (VideoRenderMode) -> Unit = {},
@@ -201,12 +203,10 @@ fun TvPlayerOsd(
   var dockHasFocus by remember { mutableStateOf(false) }
   var subPanelHasFocus by remember { mutableStateOf(false) }
 
-  val dedupedPlaylist = remember(playlist) {
-    playlist.distinctBy { "${it.platform.name}:${it.roomId}" }
-  }
-  val activeChannelIndex = remember(dedupedPlaylist, streamer?.roomId, streamer?.platform) {
+  var moreActions by remember(controlsVisible) { mutableStateOf(false) }
+  val activeChannelIndex = remember(playlist, streamer?.roomId, streamer?.platform) {
     if (streamer == null) 0
-    else dedupedPlaylist.indexOfFirst { it.platform == streamer.platform && it.roomId == streamer.roomId }.coerceAtLeast(0)
+    else playlist.indexOfFirst { it.platform == streamer.platform && it.roomId == streamer.roomId }.coerceAtLeast(0)
   }
   val channelListState = rememberLazyListState()
   val firstVisibleChannelIndex by remember(channelListState) {
@@ -214,19 +214,19 @@ fun TvPlayerOsd(
   }
   val subRowListState = rememberLazyListState()
 
-  LaunchedEffect(drawerVisible, focusRequestSignal, dedupedPlaylist.size, activeChannelIndex) {
+  LaunchedEffect(drawerVisible, focusRequestSignal, playlist.size, activeChannelIndex) {
     if (!drawerVisible) {
       drawerHasFocus = false
       return@LaunchedEffect
     }
-    if (dedupedPlaylist.isNotEmpty()) {
+    if (playlist.isNotEmpty()) {
       suspendRunCatching {
         channelListState.scrollToItem((activeChannelIndex - 2).coerceAtLeast(0))
       }
     }
     requestFocusWithRetry(
-      primary = if (dedupedPlaylist.isNotEmpty()) activeChannelFocusRequester else drawerControlsFallbackRequester,
-      fallback = if (dedupedPlaylist.isNotEmpty()) fallbackChannelFocusRequester else null,
+      primary = if (playlist.isNotEmpty()) activeChannelFocusRequester else drawerControlsFallbackRequester,
+      fallback = if (playlist.isNotEmpty()) fallbackChannelFocusRequester else null,
       hasFocus = { drawerHasFocus },
       maxAttempts = 14,
     )
@@ -237,7 +237,12 @@ fun TvPlayerOsd(
       dockHasFocus = false
       return@LaunchedEffect
     }
-    val primaryTarget = if (dedupedPlaylist.isNotEmpty()) channelsBtnFocusRequester else reloadFocusRequester
+    val primaryTarget = when {
+      playlist.size > 1 -> channelsBtnFocusRequester
+      qualityOptions.size > 1 -> qualityPillFocusRequester
+      lineOptions.size > 1 -> linePillFocusRequester
+      else -> danmakuPillFocusRequester
+    }
     requestFocusWithRetry(
       primary = primaryTarget,
       fallback = reloadFocusRequester,
@@ -462,7 +467,7 @@ fun TvPlayerOsd(
                 color = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
               ) {
                 Text(
-                  text = "${dedupedPlaylist.size}",
+                  text = "${playlist.size}",
                   style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold),
                   color = MaterialTheme.colorScheme.primary,
                   modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -479,7 +484,7 @@ fun TvPlayerOsd(
               .background(Color.White.copy(alpha = 0.08f)),
           )
 
-          if (dedupedPlaylist.isEmpty()) {
+          if (playlist.isEmpty()) {
             Box(
               modifier = Modifier
                 .weight(1f)
@@ -514,7 +519,7 @@ fun TvPlayerOsd(
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               itemsIndexed(
-                dedupedPlaylist,
+                playlist,
                 key = { _, s -> "${s.platform.name}:${s.roomId}" },
               ) { index, candidate ->
                 val isPlaying = streamer != null &&
@@ -646,7 +651,7 @@ fun TvPlayerOsd(
                     modifier = Modifier.fillMaxWidth(),
                   ) {
                     Text(
-                      "画质增强",
+                      if (temporarySharpen) "本场降档" else "画质增强",
                       style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                       color = Color.White.copy(alpha = 0.78f),
                       modifier = Modifier.width(74.dp),
@@ -808,11 +813,11 @@ fun TvPlayerOsd(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
           ) {
-            if (dedupedPlaylist.isNotEmpty()) {
+            if (playlist.size > 1) {
               item(key = "dock_channels") {
                 TvDockActionButton(
                   icon = Icons.AutoMirrored.Filled.FormatListBulleted,
-                  label = "选台 (${dedupedPlaylist.size})",
+                  label = "选台 (${playlist.size})",
                   selected = false,
                   onClick = onOpenChannelDrawer,
                   modifier = Modifier.focusRequester(channelsBtnFocusRequester),
@@ -852,32 +857,6 @@ fun TvPlayerOsd(
               }
             }
 
-            item(key = "dock_enhance") {
-              TvDockActionButton(
-                icon = Icons.Default.AutoAwesome,
-                label = if (sharpenMode == VideoSharpenMode.Off) "画面·兼容" else "增强·${sharpenMode.label}",
-                selected = expandedSection == TvOsdSection.Enhance || sharpenMode != VideoSharpenMode.Off || renderMode != VideoRenderMode.Auto,
-                onClick = {
-                  onExpandedSectionChange(
-                    if (expandedSection == TvOsdSection.Enhance) TvOsdSection.None else TvOsdSection.Enhance,
-                  )
-                },
-                modifier = Modifier.focusRequester(enhancePillFocusRequester),
-              )
-            }
-
-            if (!loginActionLabel.isNullOrBlank() && onLoginAction != null) {
-              item(key = "dock_login_unlock") {
-                TvDockActionButton(
-                  icon = Icons.Default.QrCode2,
-                  label = loginActionLabel,
-                  selected = true,
-                  accentHighlight = true,
-                  onClick = onLoginAction,
-                )
-              }
-            }
-
             item(key = "dock_danmaku") {
               TvDockActionButton(
                 icon = Icons.Default.ChatBubbleOutline,
@@ -892,30 +871,6 @@ fun TvPlayerOsd(
               )
             }
 
-            item(key = "dock_scale") {
-              TvDockActionButton(
-                icon = Icons.Default.AspectRatio,
-                label = scaleMode.label,
-                selected = expandedSection == TvOsdSection.Scale,
-                onClick = {
-                  onExpandedSectionChange(
-                    if (expandedSection == TvOsdSection.Scale) TvOsdSection.None else TvOsdSection.Scale,
-                  )
-                },
-                modifier = Modifier.focusRequester(scalePillFocusRequester),
-              )
-            }
-
-            item(key = "dock_reload") {
-              TvDockActionButton(
-                icon = Icons.Default.Refresh,
-                label = "刷新",
-                selected = false,
-                onClick = onReload,
-                modifier = Modifier.focusRequester(reloadFocusRequester),
-              )
-            }
-
             if (streamer != null) {
               item(key = "dock_follow") {
                 TvDockActionButton(
@@ -927,13 +882,77 @@ fun TvPlayerOsd(
               }
             }
 
-            item(key = "dock_exit") {
+
+            item(key = "dock_reload") {
               TvDockActionButton(
-                icon = Icons.AutoMirrored.Filled.ExitToApp,
-                label = "退出",
+                icon = Icons.Default.Refresh,
+                label = "刷新",
                 selected = false,
-                onClick = onExitPlayer,
+                onClick = onReload,
+                modifier = Modifier.focusRequester(reloadFocusRequester),
               )
+            }
+
+            item(key = "dock_more") {
+              TvDockActionButton(
+                icon = Icons.Default.MoreHoriz,
+                label = if (moreActions) "收起" else "更多",
+                selected = moreActions,
+                onClick = {
+                  onExpandedSectionChange(TvOsdSection.None)
+                  moreActions = !moreActions
+                },
+              )
+            }
+            if (moreActions) {
+              item(key = "dock_enhance") {
+                TvDockActionButton(
+                  icon = Icons.Default.AutoAwesome,
+                  label = if (sharpenMode == VideoSharpenMode.Off) "画面·兼容" else "增强·${sharpenMode.label}",
+                  selected = expandedSection == TvOsdSection.Enhance || sharpenMode != VideoSharpenMode.Off || renderMode != VideoRenderMode.Auto,
+                  onClick = {
+                    onExpandedSectionChange(
+                      if (expandedSection == TvOsdSection.Enhance) TvOsdSection.None else TvOsdSection.Enhance,
+                    )
+                  },
+                  modifier = Modifier.focusRequester(enhancePillFocusRequester),
+                )
+              }
+
+              if (!loginActionLabel.isNullOrBlank() && onLoginAction != null) {
+                item(key = "dock_login_unlock") {
+                  TvDockActionButton(
+                    icon = Icons.Default.QrCode2,
+                    label = loginActionLabel,
+                    selected = true,
+                    accentHighlight = true,
+                    onClick = onLoginAction,
+                  )
+                }
+              }
+
+              item(key = "dock_scale") {
+                TvDockActionButton(
+                  icon = Icons.Default.AspectRatio,
+                  label = scaleMode.label,
+                  selected = expandedSection == TvOsdSection.Scale,
+                  onClick = {
+                    onExpandedSectionChange(
+                      if (expandedSection == TvOsdSection.Scale) TvOsdSection.None else TvOsdSection.Scale,
+                    )
+                  },
+                  modifier = Modifier.focusRequester(scalePillFocusRequester),
+                )
+              }
+
+              item(key = "dock_exit") {
+                TvDockActionButton(
+                  icon = Icons.AutoMirrored.Filled.ExitToApp,
+                  label = "退出",
+                  selected = false,
+                  onClick = onExitPlayer,
+                )
+              }
             }
           }
         }

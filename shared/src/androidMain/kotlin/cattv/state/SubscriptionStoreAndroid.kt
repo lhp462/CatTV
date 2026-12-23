@@ -17,10 +17,29 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 
+private val historyKeys = setOf("recently_watched", "search_history")
+
+internal fun migrateLocalHistory(
+  legacy: Map<String, *>,
+  alreadyLocal: (String) -> Boolean,
+  save: (Map<String, String>) -> Boolean,
+  remove: (Set<String>) -> Boolean,
+): Boolean {
+  val keys = historyKeys.flatMap { listOf(it, "${it}_corrupt_backup") }.filter(legacy::containsKey).toSet()
+  if (keys.isEmpty()) return true
+  val missing = keys.filterNot(alreadyLocal).associateWith { legacy[it] as? String ?: return false }
+  if (missing.isNotEmpty() && !save(missing)) return false
+  return remove(keys)
+}
+
 class SubscriptionStoreAndroid(
   appContext: Context,
 ) : SubscriptionStore {
   private val prefs = appContext.getSharedPreferences("cattv_subscriptions", Context.MODE_PRIVATE)
+  // Only cattv_subscriptions is allowlisted for backup and device transfer.
+  private val history = appContext.getSharedPreferences("cattv_local_history", Context.MODE_PRIVATE)
+  private fun storeFor(key: String) = if (key in historyKeys) history else prefs
+
   private val json = Json { ignoreUnknownKeys = true }
   // Synchronous in-memory cache preserving strict read-after-write consistency across rapid Activity recreation.
   private val listCache = ConcurrentHashMap<String, List<*>>()
@@ -30,6 +49,24 @@ class SubscriptionStoreAndroid(
   private val ioWriterScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
   init {
+    // Constructed on IO. Copy first, so interruption never deletes the only copy.
+    if (historyKeys.any { prefs.contains(it) || prefs.contains("${it}_corrupt_backup") }) {
+      val migrated = migrateLocalHistory(
+        legacy = prefs.all,
+        alreadyLocal = history::contains,
+        save = { values ->
+          val copy = history.edit()
+          values.forEach { (key, value) -> copy.putString(key, value) }
+          copy.commit()
+        },
+        remove = { keys ->
+          val cleanup = prefs.edit()
+          keys.forEach { cleanup.remove(it) }
+          cleanup.commit()
+        },
+      )
+      if (!migrated) AppLog.w(TAG, "History migration will retry next launch")
+    }
     val currentSchema = prefs.getInt(KEY_SCHEMA_VERSION, 0)
     if (currentSchema < CURRENT_SCHEMA_VERSION) {
       prefs.edit().putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION).apply()
@@ -41,7 +78,7 @@ class SubscriptionStoreAndroid(
       @Suppress("UNCHECKED_CAST")
       return cached as List<T>
     }
-    val raw = prefs.getString(key, null)?.takeIf { it.isNotBlank() }
+    val raw = storeFor(key).getString(key, null)?.takeIf { it.isNotBlank() }
     val decoded = if (raw == null) {
       emptyList()
     } else {
@@ -49,7 +86,7 @@ class SubscriptionStoreAndroid(
         .getOrElse { err ->
           AppLog.e(TAG, "failed to decode $key; backing up corrupt JSON", err)
           runCatching {
-            prefs.edit().putString("${key}_corrupt_backup", raw).apply()
+            storeFor(key).edit().putString("${key}_corrupt_backup", raw).apply()
           }
           emptyList()
         }
@@ -65,7 +102,7 @@ class SubscriptionStoreAndroid(
     ioWriterScope.launch {
       runCatching {
         val raw = json.encodeToString(ListSerializer(serializer), snapshot)
-        val committed = prefs.edit()
+        val committed = storeFor(key).edit()
           .putString(key, raw)
           .remove("${key}_corrupt_backup")
           .commit()

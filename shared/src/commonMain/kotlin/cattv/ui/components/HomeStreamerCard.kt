@@ -3,7 +3,7 @@ package cattv.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,12 +40,14 @@ private val HOME_CARD_SCRIM = Brush.verticalGradient(
 )
 private val HOME_OFFLINE_OVERLAY = Color(0x599CA3AF)
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun HomeStreamerCard(
   streamer: Streamer,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
   followed: Boolean = false,
+  historical: Boolean = false,
   onToggleFollow: (() -> Unit)? = null,
   onMenuAction: (() -> Unit)? = null,
 ) {
@@ -59,6 +61,7 @@ fun HomeStreamerCard(
       onToggleFollow = onToggleFollow,
       onMenuAction = onMenuAction,
       showPlatformBadge = true,
+      historical = historical,
     )
     return
   }
@@ -82,7 +85,7 @@ fun HomeStreamerCard(
     modifier = modifier
       .fillMaxWidth()
       .tvFocusRing(focusShape)
-      .clickable(onClick = onClick),
+      .combinedClickable(onLongClick = onMenuAction, onClick = onClick),
     verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     Box(modifier = Modifier.fillMaxWidth()) {
@@ -139,7 +142,7 @@ fun HomeStreamerCard(
               .background(if (streamer.isLive) accent else Color(0xFF94A3B8)),
           )
           Text(
-            text = streamer.platform.title,
+            text = if (historical) "${streamer.platform.title} · 上次观看" else streamer.platform.title,
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
             color = Color.White,
             maxLines = 1,

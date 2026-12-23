@@ -196,26 +196,16 @@ fun PlayerScreen(
   val streamPreference = remember(roomSessionKey) {
     appState.preferences.streams[streamer?.platform?.name].takeIf { appState.preferences.rememberStream }
   }
-  var selectedDouyuRate by remember(roomSessionKey) { mutableStateOf(streamPreference?.quality) }
-  var selectedDouyuCdn by remember(roomSessionKey) { mutableStateOf(streamPreference?.line) }
-  var selectedHuyaRate by remember(roomSessionKey) { mutableStateOf(streamPreference?.quality) }
-  var selectedHuyaCdn by remember(roomSessionKey) { mutableStateOf(streamPreference?.line) }
-  var selectedDouyinQuality by remember(roomSessionKey) { mutableStateOf(streamPreference?.quality) }
-  var selectedBilibiliQn by remember(roomSessionKey) { mutableStateOf(streamPreference?.quality?.toIntOrNull()) }
-
-  fun saveStreamSelection() {
-    val platform = streamer?.platform ?: return
-    val prefs = appState.preferences
-    if (!prefs.rememberStream) return
-    val choice = when (platform) {
-      Platform.Douyu -> cattv.state.StreamPreference(selectedDouyuRate, selectedDouyuCdn)
-      Platform.Huya -> cattv.state.StreamPreference(selectedHuyaRate, selectedHuyaCdn)
-      Platform.Douyin -> cattv.state.StreamPreference(selectedDouyinQuality)
-      Platform.Bilibili -> cattv.state.StreamPreference(selectedBilibiliQn?.toString())
-      else -> return
-    }
-    appState.updatePreferences(prefs.copy(streams = prefs.streams + (platform.name to choice)))
+  val selection = remember(roomSessionKey) { PlaybackSelection(streamPreference) }
+  var temporarySharpen by remember(roomSessionKey, appState.videoSharpenMode) { mutableStateOf<VideoSharpenMode?>(null) }
+  val sessionSharpen = temporarySharpen ?: appState.videoSharpenMode
+  fun selectSharpen(mode: VideoSharpenMode) {
+    temporarySharpen = null
+    appState.updateVideoSharpenMode(mode)
   }
+  var startedAt by remember(roomSessionKey) { mutableStateOf(kotlin.time.TimeSource.Monotonic.markNow()) }
+  var firstFrameMs by remember(roomSessionKey) { mutableStateOf<Long?>(null) }
+  var lastIssue by remember(roomSessionKey) { mutableStateOf<String?>(null) }
 
   var showSettings by remember(roomSessionKey) { mutableStateOf(false) }
   var danmakuEnabled by remember { mutableStateOf(appState.preferences.danmaku) }
@@ -285,15 +275,15 @@ fun PlayerScreen(
   suspend fun resolveFreshStreamUrl(
     target: Streamer,
     forceRefresh: Boolean,
-    douyuCdnOverride: String? = selectedDouyuCdn,
-    huyaCdnOverride: String? = selectedHuyaCdn,
+    douyuCdnOverride: String? = selection.current.line,
+    huyaCdnOverride: String? = selection.current.line,
     preferHevcOverride: Boolean = defaultPreferHevc(),
   ): Result<String> {
     return when (target.platform) {
       Platform.Douyu -> suspendRunCatching {
         appState.repo.resolveDouyuStreamUrl(
           roomId = target.roomId,
-          quality = selectedDouyuRate,
+          quality = selection.current.quality,
           cdn = douyuCdnOverride,
           forceRefresh = forceRefresh,
           preferHevc = preferHevcOverride,
@@ -302,7 +292,7 @@ fun PlayerScreen(
       Platform.Huya -> suspendRunCatching {
         appState.repo.resolveHuyaStreamUrl(
           roomId = target.roomId,
-          quality = selectedHuyaRate,
+          quality = selection.current.quality,
           cdn = huyaCdnOverride,
           forceRefresh = forceRefresh,
           preferHevc = preferHevcOverride,
@@ -311,13 +301,13 @@ fun PlayerScreen(
       Platform.Douyin -> suspendRunCatching {
         appState.repo.resolveDouyinStreamUrl(
           webRid = target.roomId,
-          desiredQuality = selectedDouyinQuality,
+          desiredQuality = selection.current.quality,
         )
       }
       Platform.Bilibili -> suspendRunCatching {
         appState.repo.resolveBilibiliStreamUrl(
           roomId = target.roomId,
-          qn = selectedBilibiliQn,
+          qn = selection.current.quality?.toIntOrNull(),
           preferHevc = preferHevcOverride,
         )
       }
@@ -333,8 +323,8 @@ fun PlayerScreen(
     if (target == null) {
       null
     } else {
-      var douyuCdn = selectedDouyuCdn
-      var huyaCdn = selectedHuyaCdn
+      var douyuCdn = selection.current.line
+      var huyaCdn = selection.current.line
       val cdns = playInfo?.cdns.orEmpty()
       if (cdns.size > 1) {
         if (rotateLine) {
@@ -343,10 +333,10 @@ fun PlayerScreen(
         val offset = relayLineCursor.rotationOffset
         if (offset > 0) {
           if (target.platform == Platform.Douyu) {
-            val baseIdx = cdns.indexOfFirst { it.equals(selectedDouyuCdn, ignoreCase = true) }.coerceAtLeast(0)
+            val baseIdx = cdns.indexOfFirst { it.equals(selection.current.line, ignoreCase = true) }.coerceAtLeast(0)
             douyuCdn = cdns[(baseIdx + offset) % cdns.size]
           } else if (target.platform == Platform.Huya) {
-            val baseIdx = cdns.indexOfFirst { it.equals(selectedHuyaCdn, ignoreCase = true) }.coerceAtLeast(0)
+            val baseIdx = cdns.indexOfFirst { it.equals(selection.current.line, ignoreCase = true) }.coerceAtLeast(0)
             huyaCdn = cdns[(baseIdx + offset) % cdns.size]
           }
         }
@@ -386,6 +376,8 @@ fun PlayerScreen(
     }
     reloadGen += 1
     val myGen = reloadGen
+    if (reloadNonce > 0 || forceRefresh) startedAt = kotlin.time.TimeSource.Monotonic.markNow()
+    firstFrameMs = null
     loading = true
     error = null
     streamerWentOffline = false
@@ -402,7 +394,20 @@ fun PlayerScreen(
           .onFailure { err ->
             ensureActive()
             if (myGen != reloadGen) return@launch
-            error = err.message ?: "获取播放地址失败"
+            lastIssue = "地址解析失败"
+          if (selection.rollback()) {
+            autoHealHint = "切换失败，正在恢复上次画质和线路…"
+            val restored = resolveFreshStreamUrl(s, forceRefresh = true)
+            ensureActive()
+            if (myGen != reloadGen) return@launch
+            autoHealHint = null
+            if (restored.isSuccess) {
+              url = restored.getOrThrow()
+              reloadNonce++
+              return@launch
+            }
+          }
+          error = err.message ?: "获取播放地址失败"
             url = null
           }
       } finally {
@@ -417,9 +422,22 @@ fun PlayerScreen(
     startReloadUrl(forceRefresh = true, resetHevcFallback = true, resetRelayRotation = true)
   }
 
+  fun chooseStream(next: cattv.state.StreamPreference) {
+    if (selection.choose(next)) manualReloadUrl()
+    else if (error != null || url == null && !loading) manualReloadUrl()
+  }
+
   var checkGeneration by remember(roomSessionKey) { mutableIntStateOf(0) }
-  fun onFirstFrame() {
+  fun onFirstFrame(nonce: Int) {
+    if (nonce != reloadNonce || loading || url == null || videoReady) return
     if (streamer != null && lifecycle.value && appState.currentStreamer == streamer) {
+      videoReady = true
+      firstFrameMs = startedAt.elapsedNow().inWholeMilliseconds
+      val choice = selection.rendered()
+      val prefs = appState.preferences
+      if (choice != null && prefs.rememberStream) {
+        appState.updatePreferences(prefs.copy(streams = prefs.streams + (streamer.platform.name to choice)))
+      }
       appState.recordPlayback(streamer.copy(isLive = true))
     }
   }
@@ -514,16 +532,20 @@ fun PlayerScreen(
       return
     }
 
+    lastIssue = when (reason) {
+      "video_decoder_frozen" -> "视频解码异常"
+      "audio_track_error" -> "音频输出异常"
+      "live_eof" -> "直播流中断"
+      "buffering_timeout" -> "缓冲超时"
+      "resolve_retry" -> "地址解析失败"
+      "stream_url_rejected" -> "直播地址被拒绝 (403)"
+      else -> "播放异常"
+    }
     val attempt = autoHealAttempt + 1
     autoHealAttempt = attempt
 
     autoHealJob = scope.launch {
-      val backoffMs = when (attempt) {
-        1 -> if (reason == "live_eof") 250L else 600L
-        2 -> 1_400L
-        3 -> 2_400L
-        else -> 3_500L
-      }
+      val backoffMs = streamRetryDelayMs(reason, attempt)
 
       // Check if streamer actually went offline on live_eof or late retry
       if (reason == "live_eof" || attempt >= 3) {
@@ -539,21 +561,21 @@ fun PlayerScreen(
       }
 
       // Rotate to alternate CDN line on attempt >= 2 when available
-      var nextDouyuCdn = selectedDouyuCdn
-      var nextHuyaCdn = selectedHuyaCdn
+      var nextDouyuCdn = selection.current.line
+      var nextHuyaCdn = selection.current.line
       var switchedCdn = false
       val cdns = playInfo?.cdns.orEmpty()
       if (attempt >= 2 && cdns.size > 1) {
         if (s.platform == Platform.Douyu) {
-          val curIdx = cdns.indexOfFirst { it.equals(selectedDouyuCdn, ignoreCase = true) }.coerceAtLeast(0)
+          val curIdx = cdns.indexOfFirst { it.equals(selection.current.line, ignoreCase = true) }.coerceAtLeast(0)
           nextDouyuCdn = cdns[(curIdx + 1) % cdns.size]
-          selectedDouyuCdn = nextDouyuCdn
+          selection.rotate(nextDouyuCdn)
           relayLineCursor.rotationOffset = 0
           switchedCdn = true
         } else if (s.platform == Platform.Huya) {
-          val curIdx = cdns.indexOfFirst { it.equals(selectedHuyaCdn, ignoreCase = true) }.coerceAtLeast(0)
+          val curIdx = cdns.indexOfFirst { it.equals(selection.current.line, ignoreCase = true) }.coerceAtLeast(0)
           nextHuyaCdn = cdns[(curIdx + 1) % cdns.size]
-          selectedHuyaCdn = nextHuyaCdn
+          selection.rotate(nextHuyaCdn)
           relayLineCursor.rotationOffset = 0
           switchedCdn = true
         }
@@ -584,11 +606,13 @@ fun PlayerScreen(
         shouldFallbackToSoftware -> "硬件解码异常，正在自动切换兼容软解 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         shouldFallbackToAvc || hardwareHevcFailed -> "正在自动切换 AVC 兼容流重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         resetCodec -> "正在重置解码器并重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
+        reason == "stream_url_rejected" && attempt == 1 -> "正在刷新直播地址…"
         switchedCdn -> "正在自动切换备用线路 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
         else -> "直播流波动，正在自动重连 ($attempt/$MAX_AUTO_HEAL_ATTEMPTS)…"
       }
 
       delay(backoffMs)
+      startedAt = kotlin.time.TimeSource.Monotonic.markNow()
       if (resetCodec) {
         codecResetGeneration += 1
       }
@@ -602,6 +626,8 @@ fun PlayerScreen(
       ).onSuccess { freshUrl ->
         ensureActive()
         error = null
+        videoReady = false
+        firstFrameMs = null
         url = freshUrl
         reloadNonce += 1
       }.onFailure { err ->
@@ -630,6 +656,9 @@ fun PlayerScreen(
   fun handlePlayerError(errMsg: String) {
     if (errMsg.startsWith("__retry_http__:")) {
       error = null
+      videoReady = false
+      firstFrameMs = null
+      startedAt = kotlin.time.TimeSource.Monotonic.markNow()
       url = errMsg.removePrefix("__retry_http__:")
       reloadNonce += 1
       return
@@ -672,6 +701,37 @@ fun PlayerScreen(
       if (active) danmakuEngine.collectFrom(flow, enableChatHistoryFlusher = !isTv)
       else danmakuEngine.clear()
     }
+  }
+
+  val frameNonce = reloadNonce
+  val renderStream: @Composable (String, Boolean, VideoScaleMode) -> Unit = { activeUrl, full, scale ->
+    StreamPlayer(
+      url = activeUrl,
+      fullscreen = full,
+      liveMode = true,
+      scaleMode = scale,
+      sharpenMode = sessionSharpen,
+      renderMode = appState.videoRenderMode,
+      forceSoftwareDecode = softwareFallbackActive,
+      reloadNonce = reloadNonce,
+      codecResetGeneration = codecResetGeneration,
+      proactiveRenewIntervalMs = proactiveRenewIntervalMs,
+      refreshStreamUrl = seamlessRefreshStreamUrl,
+      onFirstFrame = { onFirstFrame(frameNonce) },
+      onBufferingChanged = { buffering ->
+        isBuffering = buffering
+        if (!buffering) autoHealHint = null
+      },
+      onVideoAspectRatioChanged = { videoAspectRatio = it },
+      onPlaybackStatsChanged = { playbackStatsState.value = it },
+      onSharpenAutoDowngraded = { mode -> temporarySharpen = mode },
+      onSharpenAutoDisabled = { temporarySharpen = VideoSharpenMode.Off },
+      onHardwareVideoDecoderFailed = ::handleHardwareVideoDecoderFailed,
+      onStallDetected = { reason -> triggerStreamAutoHeal(reason = reason) },
+      onHealthyPlayback = ::onPlaybackHealthy,
+      onError = ::handlePlayerError,
+      modifier = Modifier.fillMaxSize(),
+    )
   }
 
   if (isTv) {
@@ -732,15 +792,15 @@ fun PlayerScreen(
     }
 
     // Adjacent-channel metadata pre-warming (zero video data): caches Douyu/Huya session & room sign
-    // for next/previous channels after 3.5s healthy playback OR when opening the Channel Drawer.
+    // Give the first frame priority, then warm the next room first. Drawer opens skip the delay.
     LaunchedEffect(roomSessionKey, tvOsdMode == TvOsdMode.ChannelDrawer, videoReady, foreground) {
       if (!foreground) return@LaunchedEffect
       val list = appState.playerPlaylist
       val cur = streamer ?: return@LaunchedEffect
       if (list.size <= 1) return@LaunchedEffect
+      if (!videoReady) return@LaunchedEffect
       if (tvOsdMode != TvOsdMode.ChannelDrawer) {
-        if (!videoReady) return@LaunchedEffect
-        delay(3_500L)
+        delay(1_500L)
       }
       val curIdx = list.indexOfFirst { it.platform == cur.platform && it.roomId == cur.roomId }
       if (curIdx < 0) return@LaunchedEffect
@@ -768,10 +828,7 @@ fun PlayerScreen(
     val qualityOptions = remember(
       roomSessionKey,
       playInfo,
-      selectedDouyuRate,
-      selectedHuyaRate,
-      selectedDouyinQuality,
-      selectedBilibiliQn,
+      selection.current,
     ) {
       when (streamer?.platform) {
         Platform.Douyu -> {
@@ -779,11 +836,9 @@ fun PlayerScreen(
           base.map { (label, v) ->
             TvQualityOption(
               label = label,
-              selected = v == selectedDouyuRate,
+              selected = v == selection.current.quality,
               onSelect = {
-                selectedDouyuRate = v
-                saveStreamSelection()
-                manualReloadUrl()
+                chooseStream(selection.current.copy(quality = v))
               },
             )
           }
@@ -793,11 +848,9 @@ fun PlayerScreen(
           base.map { (label, v) ->
             TvQualityOption(
               label = label,
-              selected = v == selectedHuyaRate,
+              selected = v == selection.current.quality,
               onSelect = {
-                selectedHuyaRate = v
-                saveStreamSelection()
-                manualReloadUrl()
+                chooseStream(selection.current.copy(quality = v))
               },
             )
           }
@@ -805,22 +858,18 @@ fun PlayerScreen(
         Platform.Douyin -> DOUYIN_QUALITY_OPTIONS.map { (label, v) ->
           TvQualityOption(
             label = label,
-            selected = v == selectedDouyinQuality,
+            selected = v == selection.current.quality,
             onSelect = {
-              selectedDouyinQuality = v
-              saveStreamSelection()
-              manualReloadUrl()
+              chooseStream(selection.current.copy(quality = v))
             },
           )
         }
         Platform.Bilibili -> BILIBILI_QUALITY_OPTIONS.map { (label, v) ->
           TvQualityOption(
             label = label,
-            selected = v == selectedBilibiliQn,
+            selected = v == selection.current.quality?.toIntOrNull(),
             onSelect = {
-              selectedBilibiliQn = v
-              saveStreamSelection()
-              manualReloadUrl()
+              chooseStream(selection.current.copy(quality = v?.toString()))
             },
           )
         }
@@ -828,7 +877,7 @@ fun PlayerScreen(
       }
     }
 
-    val lineOptions = remember(roomSessionKey, playInfo, selectedDouyuCdn, selectedHuyaCdn) {
+    val lineOptions = remember(roomSessionKey, playInfo, selection.current.line) {
       when (streamer?.platform) {
         Platform.Douyu -> {
           val cdns = playInfo?.cdns.orEmpty()
@@ -836,12 +885,9 @@ fun PlayerScreen(
           else (listOf("自动" to null) + cdns.map { it.uppercase() to it }).map { (label, v) ->
             TvQualityOption(
               label = label,
-              selected = v == selectedDouyuCdn,
+              selected = v == selection.current.line,
               onSelect = {
-                selectedDouyuCdn = v
-                saveStreamSelection()
-                relayLineCursor.rotationOffset = 0
-                manualReloadUrl()
+                chooseStream(selection.current.copy(line = v))
               },
             )
           }
@@ -852,12 +898,9 @@ fun PlayerScreen(
           else (listOf("自动" to null) + cdns.map { it.uppercase() to it }).map { (label, v) ->
             TvQualityOption(
               label = label,
-              selected = v == selectedHuyaCdn,
+              selected = v == selection.current.line,
               onSelect = {
-                selectedHuyaCdn = v
-                saveStreamSelection()
-                relayLineCursor.rotationOffset = 0
-                manualReloadUrl()
+                chooseStream(selection.current.copy(line = v))
               },
             )
           }
@@ -968,7 +1011,7 @@ fun PlayerScreen(
 
           when {
             event.key == Key.DirectionDown -> {
-              openTvChannelDrawer()
+              if (appState.playerPlaylist.size > 1) openTvChannelDrawer() else openTvControlsDock()
               true
             }
             isMenuOrInfoKey ||
@@ -1010,40 +1053,11 @@ fun PlayerScreen(
       ) {
         val activeUrl = url
         if (activeUrl != null) {
-          StreamPlayer(
-            url = activeUrl,
-            fullscreen = true,
-            liveMode = true,
-            scaleMode = videoScaleMode,
-            sharpenMode = appState.videoSharpenMode,
-            renderMode = appState.videoRenderMode,
-            forceSoftwareDecode = softwareFallbackActive,
-            reloadNonce = reloadNonce,
-            codecResetGeneration = codecResetGeneration,
-            proactiveRenewIntervalMs = proactiveRenewIntervalMs,
-            refreshStreamUrl = seamlessRefreshStreamUrl,
-            onFirstFrame = ::onFirstFrame,
-            onBufferingChanged = { buffering ->
-              isBuffering = buffering
-              if (!buffering) autoHealHint = null
-            },
-            onVideoAspectRatioChanged = {
-              videoAspectRatio = it
-              if (it != null && it > 0f) videoReady = true
-            },
-            onPlaybackStatsChanged = { playbackStatsState.value = it },
-            onSharpenAutoDowngraded = { mode -> appState.updateVideoSharpenMode(mode) },
-            onSharpenAutoDisabled = { appState.updateVideoSharpenMode(VideoSharpenMode.Off) },
-            onHardwareVideoDecoderFailed = ::handleHardwareVideoDecoderFailed,
-            onStallDetected = { reason -> triggerStreamAutoHeal(reason = reason) },
-            onHealthyPlayback = ::onPlaybackHealthy,
-            onError = ::handlePlayerError,
-            modifier = Modifier.fillMaxSize(),
-          )
+          renderStream(activeUrl, true, videoScaleMode)
         }
       }
 
-      if (danmakuEnabled && url != null && error == null && !streamerWentOffline) {
+      if (danmakuEnabled && videoReady && url != null && error == null && !streamerWentOffline) {
         CanvasDanmakuOverlay(
           engineState = danmakuEngine,
           showUser = false,
@@ -1056,10 +1070,10 @@ fun PlayerScreen(
         )
       }
 
-      if (appState.preferences.diagnostics && url != null) PlaybackDiagnostics(playbackStatsState, autoHealAttempt)
+      if (appState.preferences.diagnostics && url != null) PlaybackDiagnostics(playbackStatsState, autoHealAttempt, firstFrameMs, lastIssue)
       val osdHidden = tvOsdMode == TvOsdMode.Hidden
       val showTvStatusOverlay =
-        streamer == null || streamerWentOffline || error != null || loading || (isBuffering && url != null) || autoHealHint != null
+        streamer == null || streamerWentOffline || error != null || loading || ((isBuffering || !videoReady) && url != null) || autoHealHint != null
       if (showTvStatusOverlay) {
         Box(
           modifier = Modifier.fillMaxSize(),
@@ -1099,7 +1113,7 @@ fun PlayerScreen(
                   subtitle = error!!,
                   primaryLabel = "立即重连",
                   onPrimary = { manualReloadUrl() },
-                  secondaryLabel = "打开播控选台/换线",
+                  secondaryLabel = "打开播控设置",
                   onSecondary = { openTvControlsDock() },
                   focusRequester = errorRetryFocusRequester,
                   onCardFocusChanged = { tvStatusCardHasFocus = it },
@@ -1112,9 +1126,9 @@ fun PlayerScreen(
               }
             }
             autoHealHint != null -> {
-              CenteredLoadingIndicator(label = autoHealHint!!)
+              CenteredLoadingIndicator(label = autoHealHint.orEmpty())
             }
-            loading || (isBuffering && url != null) -> {
+            loading || ((isBuffering || !videoReady) && url != null) -> {
               CenteredLoadingIndicator(
                 label = if (loading) "正在解析直播源" else "正在缓冲画面",
               )
@@ -1177,8 +1191,9 @@ fun PlayerScreen(
         onUpdateDanmakuAreaFraction = { appState.updateDanmakuAreaFraction(it) },
         scaleMode = videoScaleMode,
         onSelectScaleMode = { videoScaleMode = it },
-        sharpenMode = appState.videoSharpenMode,
-        onSelectSharpenMode = { appState.updateVideoSharpenMode(it) },
+        sharpenMode = sessionSharpen,
+        temporarySharpen = temporarySharpen != null,
+        onSelectSharpenMode = ::selectSharpen,
         renderMode = appState.videoRenderMode,
         onSelectRenderMode = { mode ->
           val prevSoft = appState.videoRenderMode == VideoRenderMode.SoftwareSafe
@@ -1271,44 +1286,36 @@ fun PlayerScreen(
             Platform.Douyu -> {
               RowWrap(
                 items = listOf("自动" to null) + (playInfo?.variants.orEmpty().map { it.name to it.rate.toString() }),
-                selected = selectedDouyuRate,
+                selected = selection.current.quality,
                 onSelect = {
-                  selectedDouyuRate = it
-                  saveStreamSelection()
-                  manualReloadUrl()
+                  chooseStream(selection.current.copy(quality = it))
                 },
               )
             }
             Platform.Huya -> {
               RowWrap(
                 items = listOf("原画自动" to null) + (playInfo?.variants.orEmpty().map { it.name to it.rate.toString() }),
-                selected = selectedHuyaRate,
+                selected = selection.current.quality,
                 onSelect = {
-                  selectedHuyaRate = it
-                  saveStreamSelection()
-                  manualReloadUrl()
+                  chooseStream(selection.current.copy(quality = it))
                 },
               )
             }
             Platform.Douyin -> {
               RowWrap(
                 items = DOUYIN_QUALITY_OPTIONS,
-                selected = selectedDouyinQuality,
+                selected = selection.current.quality,
                 onSelect = {
-                  selectedDouyinQuality = it
-                  saveStreamSelection()
-                  manualReloadUrl()
+                  chooseStream(selection.current.copy(quality = it))
                 },
               )
             }
             Platform.Bilibili -> {
               RowWrap(
                 items = BILIBILI_QUALITY_OPTIONS,
-                selected = selectedBilibiliQn,
+                selected = selection.current.quality?.toIntOrNull(),
                 onSelect = {
-                  selectedBilibiliQn = it
-                  saveStreamSelection()
-                  manualReloadUrl()
+                  chooseStream(selection.current.copy(quality = it?.toString()))
                 },
               )
             }
@@ -1318,63 +1325,11 @@ fun PlayerScreen(
 
         if ((s.platform == Platform.Douyu || s.platform == Platform.Huya) && !playInfo?.cdns.isNullOrEmpty()) {
           Text("线路", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-          val selectedCdn = if (s.platform == Platform.Douyu) selectedDouyuCdn else selectedHuyaCdn
           RowWrap(
             items = listOf("自动" to null) + (playInfo?.cdns.orEmpty().map { it to it }),
-            selected = selectedCdn,
+            selected = selection.current.line,
             onSelect = {
-              if (s.platform == Platform.Douyu) selectedDouyuCdn = it else selectedHuyaCdn = it
-              saveStreamSelection()
-              relayLineCursor.rotationOffset = 0
-              manualReloadUrl()
-            },
-          )
-        }
-
-        Text("播放兼容（过曝切色彩防过曝，绿屏/黑屏切兼容软解）", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-        RowWrap(
-          items = VideoRenderMode.entries.map { it.label to it.name },
-          selected = appState.videoRenderMode.name,
-          onSelect = { name ->
-            val mode = VideoRenderMode.entries.firstOrNull { it.name == name } ?: VideoRenderMode.Auto
-            val prevSoft = appState.videoRenderMode == VideoRenderMode.SoftwareSafe
-            val nextSoft = mode == VideoRenderMode.SoftwareSafe
-            appState.updateVideoRenderMode(mode)
-            hardwareHevcFailed = false
-            hevcFallbackActive = false
-            softwareFallbackActive = false
-            if (prevSoft != nextSoft) {
-              manualReloadUrl()
-            }
-          },
-        )
-
-        Text("画质增强 (默认关·保60fps)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-        RowWrap(
-          items = VideoSharpenMode.entries.map { it.label to it.name },
-          selected = appState.videoSharpenMode.name,
-          onSelect = { name ->
-            val mode = VideoSharpenMode.entries.firstOrNull { it.name == name } ?: VideoSharpenMode.Off
-            appState.updateVideoSharpenMode(mode)
-          },
-        )
-
-        if (s.platform == Platform.Douyu && !douyuLoggedIn) {
-          CategoryPill(
-            label = "斗鱼扫码登录解锁 8M/10M 原画",
-            selected = true,
-            onClick = {
-              showSettings = false
-              onOpenDouyuLogin()
-            },
-          )
-        } else if (s.platform == Platform.Bilibili && !bilibiliLoggedIn) {
-          CategoryPill(
-            label = "B站扫码登录解锁原画/4K",
-            selected = true,
-            onClick = {
-              showSettings = false
-              onOpenBilibiliLogin()
+              chooseStream(selection.current.copy(line = it))
             },
           )
         }
@@ -1386,40 +1341,92 @@ fun PlayerScreen(
           onSelect = { danmakuEnabled = it == "on" },
         )
 
-        Text("弹幕字体大小", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-        RowWrap(
-          items = MOBILE_DANMAKU_FONT_OPTIONS,
-          selected = appState.danmakuFontScale,
-          equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.01f },
-          onSelect = { appState.updateDanmakuFontScale(it) },
-        )
-
-        Text("弹幕透明度", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-        RowWrap(
-          items = MOBILE_DANMAKU_OPACITY_OPTIONS,
-          selected = appState.danmakuOpacity,
-          equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.03f },
-          onSelect = { appState.updateDanmakuOpacity(it) },
-        )
-
-        Text("弹幕显示区域", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
-        RowWrap(
-          items = MOBILE_DANMAKU_AREA_OPTIONS,
-          selected = appState.danmakuAreaFraction,
-          equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.03f },
-          onSelect = { appState.updateDanmakuAreaFraction(it) },
-        )
-
-        if (isLandscapeLayout) {
-          Text("横屏弹幕字体", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+        var advanced by remember { mutableStateOf(false) }
+        if (temporarySharpen != null) Text("本场已临时降低画质增强，默认设置保持不变")
+        CategoryPill(if (advanced) "收起高级设置" else "更多 · 解码、增强与弹幕样式", advanced, { advanced = !advanced })
+        if (advanced) {
+          Text("播放兼容（过曝切色彩防过曝，绿屏/黑屏切兼容软解）", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
           RowWrap(
-            items = LANDSCAPE_DANMAKU_FONT_OPTIONS,
-            selected = appState.landscapeDanmakuFontScale,
-            equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.03f },
-            onSelect = { appState.updateLandscapeDanmakuFontScale(it) },
+            items = VideoRenderMode.entries.map { it.label to it.name },
+            selected = appState.videoRenderMode.name,
+            onSelect = { name ->
+              val mode = VideoRenderMode.entries.firstOrNull { it.name == name } ?: VideoRenderMode.Auto
+              val prevSoft = appState.videoRenderMode == VideoRenderMode.SoftwareSafe
+              val nextSoft = mode == VideoRenderMode.SoftwareSafe
+              appState.updateVideoRenderMode(mode)
+              hardwareHevcFailed = false
+              hevcFallbackActive = false
+              softwareFallbackActive = false
+              if (prevSoft != nextSoft) {
+                manualReloadUrl()
+              }
+            },
           )
-        }
 
+          Text("画质增强 (默认关·保60fps)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+          RowWrap(
+            items = VideoSharpenMode.entries.map { it.label to it.name },
+            selected = sessionSharpen.name,
+            onSelect = { name ->
+              val mode = VideoSharpenMode.entries.firstOrNull { it.name == name } ?: VideoSharpenMode.Off
+              selectSharpen(mode)
+            },
+          )
+
+          if (s.platform == Platform.Douyu && !douyuLoggedIn) {
+            CategoryPill(
+              label = "斗鱼扫码登录解锁 8M/10M 原画",
+              selected = true,
+              onClick = {
+                showSettings = false
+                onOpenDouyuLogin()
+              },
+            )
+          } else if (s.platform == Platform.Bilibili && !bilibiliLoggedIn) {
+            CategoryPill(
+              label = "B站扫码登录解锁原画/4K",
+              selected = true,
+              onClick = {
+                showSettings = false
+                onOpenBilibiliLogin()
+              },
+            )
+          }
+
+          Text("弹幕字体大小", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+          RowWrap(
+            items = MOBILE_DANMAKU_FONT_OPTIONS,
+            selected = appState.danmakuFontScale,
+            equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.01f },
+            onSelect = { appState.updateDanmakuFontScale(it) },
+          )
+
+          Text("弹幕透明度", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+          RowWrap(
+            items = MOBILE_DANMAKU_OPACITY_OPTIONS,
+            selected = appState.danmakuOpacity,
+            equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.03f },
+            onSelect = { appState.updateDanmakuOpacity(it) },
+          )
+
+          Text("弹幕显示区域", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+          RowWrap(
+            items = MOBILE_DANMAKU_AREA_OPTIONS,
+            selected = appState.danmakuAreaFraction,
+            equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.03f },
+            onSelect = { appState.updateDanmakuAreaFraction(it) },
+          )
+
+          if (isLandscapeLayout) {
+            Text("横屏弹幕字体", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+            RowWrap(
+              items = LANDSCAPE_DANMAKU_FONT_OPTIONS,
+              selected = appState.landscapeDanmakuFontScale,
+              equalsPredicate = { a, b -> kotlin.math.abs(a - b) < 0.03f },
+              onSelect = { appState.updateLandscapeDanmakuFontScale(it) },
+            )
+          }
+        }
         Spacer(modifier = Modifier.height(10.dp))
       }
     }
@@ -1571,36 +1578,7 @@ fun PlayerScreen(
               ),
           ) {
             if (url != null && !streamerWentOffline) {
-              StreamPlayer(
-                url = url!!,
-                fullscreen = fullscreen,
-                liveMode = true,
-                scaleMode = if (verticalFullBleed) VideoScaleMode.CropZoom else videoScaleMode,
-                sharpenMode = appState.videoSharpenMode,
-                renderMode = appState.videoRenderMode,
-                forceSoftwareDecode = softwareFallbackActive,
-                reloadNonce = reloadNonce,
-                codecResetGeneration = codecResetGeneration,
-                proactiveRenewIntervalMs = proactiveRenewIntervalMs,
-                refreshStreamUrl = seamlessRefreshStreamUrl,
-                onFirstFrame = ::onFirstFrame,
-                onBufferingChanged = { buffering ->
-                  isBuffering = buffering
-                  if (!buffering) autoHealHint = null
-                },
-                onVideoAspectRatioChanged = {
-                  videoAspectRatio = it
-                  if (it != null && it > 0f) videoReady = true
-                },
-                onPlaybackStatsChanged = { playbackStatsState.value = it },
-                onSharpenAutoDowngraded = { mode -> appState.updateVideoSharpenMode(mode) },
-                onSharpenAutoDisabled = { appState.updateVideoSharpenMode(VideoSharpenMode.Off) },
-                onHardwareVideoDecoderFailed = ::handleHardwareVideoDecoderFailed,
-                onStallDetected = { reason -> triggerStreamAutoHeal(reason = reason) },
-                onHealthyPlayback = ::onPlaybackHealthy,
-                onError = ::handlePlayerError,
-                modifier = Modifier.fillMaxSize(),
-              )
+              renderStream(url!!, fullscreen, if (verticalFullBleed) VideoScaleMode.CropZoom else videoScaleMode)
             } else {
               Box(
                 modifier = Modifier
@@ -1647,14 +1625,14 @@ fun PlayerScreen(
               }
             }
 
-            if (appState.preferences.diagnostics && url != null) PlaybackDiagnostics(playbackStatsState, autoHealAttempt)
-            if (autoHealHint != null && url != null) {
+            if (appState.preferences.diagnostics && url != null) PlaybackDiagnostics(playbackStatsState, autoHealAttempt, firstFrameMs, lastIssue)
+            if ((autoHealHint != null || !videoReady || isBuffering) && url != null) {
               Box(
                 modifier = Modifier
                   .align(Alignment.Center)
                   .padding(16.dp),
               ) {
-                CenteredLoadingIndicator(label = autoHealHint!!)
+                CenteredLoadingIndicator(label = autoHealHint ?: if (videoReady) "正在缓冲…" else "正在加载画面…")
               }
             }
 

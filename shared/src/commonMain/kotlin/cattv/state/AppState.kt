@@ -73,7 +73,7 @@ class AppState(
   var recentlyWatched by mutableStateOf(if (preferences.rememberViewing) subscriptionStore.loadRecentlyWatched().take(20) else emptyList())
     private set
   var homeFilter by mutableStateOf("all")
-  var visibleFollowKeys: Set<String> = emptySet()
+  var visibleFollowKeys: (() -> Set<String>)? = null
   private val searchCache = linkedMapOf<Pair<Platform, String>, Pair<TimeMark, List<Streamer>>>()
 
   fun cachedSearch(platform: Platform, query: String): List<Streamer>? {
@@ -90,9 +90,17 @@ class AppState(
 
   fun updatePreferences(value: ViewingPreferences) {
     if (value == preferences) return
+    val wasRemembering = preferences.rememberViewing
     preferences = value
     subscriptionStore.saveViewingPreferences(value)
-    if (!value.rememberViewing) clearRecentlyWatched()
+    if (wasRemembering && !value.rememberViewing) clearRecentlyWatched()
+  }
+
+  fun removeRecentlyWatched(room: Streamer) {
+    val key = streamerKey(room)
+    recentlyWatched = recentlyWatched.filterNot { streamerKey(it) == key }
+    subscriptionStore.saveRecentlyWatched(recentlyWatched)
+    if (recentlyWatched.isEmpty() && homeFilter == "recent") homeFilter = "all"
   }
 
   fun clearRecentlyWatched() {
@@ -172,7 +180,7 @@ class AppState(
     danmakuAreaFraction = subscriptionStore.loadDanmakuAreaFraction()
 
     subscriptionStore.loadSimpleModeByPlatform().forEach { entry ->
-      simpleModeByPlatform[entry.platform] = entry.enabled
+      simpleModeByPlatform[entry.platform] = entry.enabled && subscribedPartitions.any { it.platform == entry.platform }
     }
   }
 
@@ -319,7 +327,7 @@ class AppState(
 
   fun saveCatalogSnapshot(cacheKey: String, snapshot: PlatformCatalogSnapshot) {
     catalogSnapshots.remove(cacheKey)
-    if (snapshot.rooms.isEmpty()) return
+    if (snapshot.rooms.isEmpty() || snapshot.rooms.size > CATALOG_ROOM_BUDGET) return
     val iterator = catalogSnapshots.entries.iterator()
     while (iterator.hasNext()) {
       val entry = iterator.next()
@@ -421,6 +429,10 @@ class AppState(
   fun toggleSimpleModeForSelectedPlatform() {
     val p = selectedPlatform
     val next = !(simpleModeByPlatform[p] ?: false)
+    setSimpleMode(p, next)
+  }
+
+  private fun setSimpleMode(p: Platform, next: Boolean) {
     simpleModeByPlatform[p] = next
     val entries = simpleModeByPlatform.entries.map { (platform, enabled) -> SimpleModeEntry(platform = platform, enabled = enabled) }
     subscriptionStore.saveSimpleModeByPlatform(entries)
@@ -450,7 +462,7 @@ class AppState(
     var failure: Throwable? = null
     try {
       val pinned = pinnedKeySet
-      val visible = visibleFollowKeys
+      val visible = visibleFollowKeys?.invoke().orEmpty()
       val buckets = List(6) { ArrayList<Streamer>() }
       for (room in followedStreamers) {
         val key = streamerKey(room)
@@ -570,6 +582,11 @@ class AppState(
     val index = subscribedPartitions.indexOfFirst { partitionKey(it) == key }
     if (index >= 0) {
       subscribedPartitions.removeAt(index)
+      p.platform?.let { platform ->
+        if (isSimpleMode(platform) && subscribedPartitions.none { it.platform == platform }) {
+          setSimpleMode(platform, false)
+        }
+      }
     } else {
       subscribedPartitions.add(p)
     }

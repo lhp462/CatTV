@@ -555,7 +555,7 @@ actual fun StreamPlayer(
   val useTextureViewLatest by rememberUpdatedState(useTextureView)
   val activeStreamIsHdrLatest by rememberUpdatedState(activeStreamIsHdr)
   val refreshUrlLatest by rememberUpdatedState(refreshStreamUrl)
-  val onFirstFrameUpdated by rememberUpdatedState(onFirstFrame)
+  val activeFrameCallback = remember { mutableStateOf<(() -> Unit)?>(null) }
   val onBufferingUpdated by rememberUpdatedState(onBufferingChanged)
   val onAspectUpdated by rememberUpdatedState(onVideoAspectRatioChanged)
   val onStatsUpdated by rememberUpdatedState(onPlaybackStatsChanged)
@@ -579,7 +579,8 @@ actual fun StreamPlayer(
 
   // Only recreate ExoPlayer when codecResetGeneration changes, OR when switching between SurfaceDirect / ColorSafe / SoftwareSafe / GPU enhance.
   // Toggling between `去色带` <-> `标准锐化` <-> `FSR超分` updates shader uniforms on the very next frame with zero reconnect!
-  val playerInstance = remember(context, codecResetGeneration, sharpenPipelineActive, colorSafeRenderActive, softwareDecodeActive) {
+  val liveFlv = liveMode && isLiveHttpFlvUrl(url)
+  val playerInstance = remember(context, codecResetGeneration, sharpenPipelineActive, colorSafeRenderActive, softwareDecodeActive, liveFlv) {
     val targetBufferBytes = when (memoryTier) {
       DeviceMemoryTier.Low -> 12 * 1024 * 1024
       DeviceMemoryTier.Standard -> 24 * 1024 * 1024
@@ -598,7 +599,7 @@ actual fun StreamPlayer(
         /* maxBufferMs = */ maxBufferMs,
         // Keep initial playback threshold inside the 1.00x adaptive-speed deadband (0.8s..5.5s) so live
         // streams start at native 1.00x without immediately tripping 0.97x Sonic audio resampling.
-        /* bufferForPlaybackMs = */ 1_500,
+        /* bufferForPlaybackMs = */ if (liveFlv) 1_200 else 1_500,
         /* bufferForPlaybackAfterRebufferMs = */ 2_000,
       )
       .setTargetBufferBytes(targetBufferBytes)
@@ -679,6 +680,7 @@ actual fun StreamPlayer(
     byteCounter.reset()
     statsHolder.containerDeclaredFps = 0
     statsHolder.stats = StreamPlaybackStats(
+      sharpenMode = effectiveSharpenModeLatest,
       colorSafeActive = colorSafeRenderActive,
       softwareDecodeActive = softwareDecodeActive,
     )
@@ -750,6 +752,7 @@ actual fun StreamPlayer(
       }
     }
 
+    activeFrameCallback.value = onFirstFrame
     player.setMediaSource(mediaSource)
     player.playWhenReady = true
     player.prepare()
@@ -758,7 +761,7 @@ actual fun StreamPlayer(
   // Smooth Micro-Speed Live Buffer Control for HTTP-FLV / progressive live streams:
   // (HLS streams already use ExoPlayer's LiveConfiguration DefaultLivePlaybackSpeedControl; avoiding double control prevents oscillation!)
   // Keeps speed strictly 1.00x during healthy 0.8s-5.5s buffer (with a 4.5s startup grace window after STATE_READY
-  // so 1.5s bufferForPlaybackMs never triggers immediate 0.97x Sonic audio resampling or breaks 60Hz frame pacing).
+  // so the initial playback buffer never triggers immediate 0.97x Sonic audio resampling or breaks 60Hz frame pacing).
   LaunchedEffect(player, url, liveMode, reloadNonce) {
     // Always reset speed to 1.0f on channel switch / reload across ALL stream types so prior 0.97x/1.04x never sticks.
     runCatching {
@@ -856,12 +859,17 @@ actual fun StreamPlayer(
       histWrite = (histWrite + 1) % histBytes.size
       if (histCount < histBytes.size) histCount += 1
 
-      var statsChanged = false
-      var nextStats = statsHolder.stats
+      var nextStats = statsHolder.stats.copy(
+        bufferedMs = player.totalBufferedDuration.coerceAtLeast(0L),
+        sharpenMode = effectiveSharpenModeLatest,
+        recentDroppedFrames = 0,
+      )
+      var statsChanged = nextStats != statsHolder.stats
 
-      if (dtMs >= 1_500L && dBytes > 0L) {
+      if (dtMs >= 1_500L) {
         val measuredKbps = ((dBytes * 8L) / dtMs).toInt().coerceIn(0, 200_000)
-        if (kotlin.math.abs(nextStats.bitrateKbps - measuredKbps) >= 60 || nextStats.bitrateKbps == 0) {
+        if (nextStats.bitrateKbps != measuredKbps && (measuredKbps == 0 || nextStats.bitrateKbps == 0 ||
+          kotlin.math.abs(nextStats.bitrateKbps - measuredKbps) >= 60)) {
           nextStats = nextStats.copy(bitrateKbps = measuredKbps)
           statsChanged = true
         }
@@ -904,8 +912,8 @@ actual fun StreamPlayer(
           val renderedFrames = counters?.renderedOutputBufferCount ?: -1
           val droppedFrames = counters?.droppedBufferCount ?: -1
           nextStats = nextStats.copy(
-            bufferedMs = player.totalBufferedDuration.coerceAtLeast(0L),
             droppedFrames = droppedFrames.coerceAtLeast(0),
+            recentDroppedFrames = if (lastDroppedFrames < 0) 0 else (droppedFrames - lastDroppedFrames).coerceAtLeast(0),
           )
           statsChanged = statsChanged || nextStats != statsHolder.stats
 
@@ -1109,7 +1117,13 @@ actual fun StreamPlayer(
         }
 
         val isNetworkError = error.errorCode in 2000..2999
-        if (isNetworkError) {
+        // Relay HTTP failures are already counted against the actual URL it opened.
+        val flvFailure = generateSequence(error.cause) { it.cause }.filterIsInstance<FlvOpenHttpException>().firstOrNull()
+        if (liveModeLatest && flvFailure?.status == 403) {
+          onStallUpdated("stream_url_rejected")
+          return
+        }
+        if (isNetworkError && flvFailure == null) {
           CdnHealthTracker.recordFailure(activeUrl, isStallTimeout = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT)
         }
 
@@ -1215,7 +1229,7 @@ actual fun StreamPlayer(
       }
 
       override fun onRenderedFirstFrame() {
-        onFirstFrameUpdated()
+        activeFrameCallback.value?.invoke()
         onBufferingUpdated(false)
         syncKeepScreenOn()
         AppLog.i(

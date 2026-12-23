@@ -132,7 +132,7 @@ fun SimpleModePlatformScreen(
 
   PlatformCatalogView(
     appState = appState,
-    platformTitle = "${platform.title} · 常用分区",
+    platformTitle = "${platform.title} · 我的分区",
     primaryCategories = primaryOptions,
     selectedPrimaryKey = selectedPartition.id,
     onSelectPrimary = { key ->

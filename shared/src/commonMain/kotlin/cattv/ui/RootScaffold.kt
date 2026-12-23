@@ -432,13 +432,6 @@ private fun MobileRootLayout(
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
               }
             },
-            actions = {
-              SimpleModeToggleIcon(
-                enabled = simpleModeEnabled,
-                selected = appState.simpleModeForSelectedPlatform,
-                onClick = appState::toggleSimpleModeForSelectedPlatform,
-              )
-            },
             colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
               containerColor = Color.Transparent,
               scrolledContainerColor = Color.Transparent,
@@ -482,7 +475,11 @@ private fun MobileRootLayout(
             else -> false
           }
           HubTopBar(
-            title = if (appState.currentScreen == Screen.Home) "关注列表" else appState.selectedPlatform.title,
+            title = when {
+              appState.currentScreen != Screen.Home -> appState.selectedPlatform.title
+              appState.homeFilter == "recent" || (appState.followedStreamers.isEmpty() && appState.recentlyWatched.isNotEmpty()) -> "最近观看"
+              else -> "我的关注"
+            },
             onSearchClick = appState::openSearch,
             onSyncClick = appState::openSync,
             onSettingsClick = appState::openSettings,
@@ -504,6 +501,7 @@ private fun MobileRootLayout(
     },
     bottomBar = {
       if (
+        appState.currentScreen != Screen.Search &&
         appState.currentScreen != Screen.Sync &&
         appState.currentScreen != Screen.Settings &&
         !(appState.currentScreen == Screen.Player && appState.playerFullscreen)
@@ -778,7 +776,7 @@ private fun SimpleModeToggleIcon(
   ) {
     Icon(
       imageVector = Icons.Default.Apps,
-      contentDescription = "简易模式",
+      contentDescription = if (selected) "全部分区" else "我的分区",
       tint = tint,
     )
   }

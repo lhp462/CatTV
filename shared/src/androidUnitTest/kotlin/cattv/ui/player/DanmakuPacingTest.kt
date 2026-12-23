@@ -4,6 +4,14 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class DanmakuPacingTest {
+  @Test fun nativeDisplayCadenceIsNotOverload() {
+    for (hz in listOf(24, 30, 50, 60)) {
+      val pacing = DanmakuPacing(false, hz.toFloat())
+      repeat(181) { pacing.shouldDraw((it + 1L) * 1_000_000_000L / hz) }
+      assertEquals(24, pacing.limit(24), "$hz Hz")
+    }
+  }
+
   @Test fun smoothModeLimitsDrawsOn60Hz() {
     val pacing = DanmakuPacing(true)
     assertEquals(30, (1..60).count { pacing.shouldDraw(it * 16_666_667L) })

@@ -49,6 +49,7 @@ class CatalogFeedController(
   private val entries = mutableStateListOf<Streamer>().apply { addAll(initialSnapshot?.rooms.orEmpty()) }
   private val ids = entries.mapTo(HashSet()) { it.roomId }
   val rooms: List<Streamer> get() = entries.toList()
+  val canAppend get() = failure == null || failure == FeedFailure.Refresh
   var failure by mutableStateOf<FeedFailure?>(null)
     private set
   var loading: Boolean by mutableStateOf(initialSnapshot == null)
@@ -231,7 +232,7 @@ fun CatalogLoadMoreBinder(
 ) {
   LazyGridLoadMoreEffect(
     gridState = controller.gridState,
-    enabled = enabledExtra && controller.failure == null && !controller.refreshing && !controller.loading && !controller.loadingMore && controller.hasMore,
+    enabled = enabledExtra && controller.canAppend && !controller.refreshing && !controller.loading && !controller.loadingMore && controller.hasMore,
     itemCount = controller.rooms.size,
     onLoadMore = onLoadMore,
   )

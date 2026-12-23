@@ -24,8 +24,8 @@ android {
     applicationId = "com.cattv.tv"
     minSdk = 26
     targetSdk = 36
-    versionCode = 10
-    versionName = "1.5.0"
+    versionCode = 11
+    versionName = "1.6.0"
 
     resourceConfigurations += listOf("zh", "zh-rCN")
 
@@ -89,7 +89,8 @@ dependencies {
   implementation("androidx.core:core-ktx:1.13.1")
   implementation(compose.runtime)
 
-  debugImplementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+  implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+  implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
   debugImplementation(compose.material3)
   debugImplementation(compose.ui)
   debugImplementation(compose.foundation)

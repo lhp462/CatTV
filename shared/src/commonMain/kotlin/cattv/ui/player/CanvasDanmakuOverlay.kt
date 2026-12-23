@@ -304,8 +304,8 @@ fun CanvasDanmakuOverlay(
   val canvasSize = remember { CanvasSizeHolder() }
   var frameTick by remember { mutableIntStateOf(0) }
 
-  LaunchedEffect(engineState, density, isLowSpec) {
-    val pacing = DanmakuPacing(isLowSpec)
+  LaunchedEffect(engineState, density, isLowSpec, deviceProfile.refreshHz) {
+    val pacing = DanmakuPacing(isLowSpec, deviceProfile.refreshHz)
     var pendingRaw: DanmakuMessage? = null
     var pendingMeasured: PendingMeasuredDanmaku? = null
     var lastFrameNanos = 0L

@@ -17,12 +17,8 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.dp
-import cattv.repo.CatTvRepository
-import cattv.repo.fake.FakeCatTvRepository
-import cattv.state.InMemorySubscriptionStore
+import cattv.state.AppState
 import cattv.state.Screen
-import cattv.state.SubscriptionStore
-import androidx.compose.foundation.background
 import cattv.theme.CatTvTheme
 import cattv.ui.RootScaffold
 import cattv.ui.components.CatTvBackground
@@ -31,22 +27,7 @@ import cattv.ui.system.LocalDeviceProfile
 import cattv.ui.system.rememberHardwareDeviceCapabilities
 
 @Composable
-fun App(
-  repo: CatTvRepository = FakeCatTvRepository(),
-  subscriptionStore: SubscriptionStore = InMemorySubscriptionStore,
-) {
-  val ready by androidx.compose.runtime.produceState<cattv.state.AppState?>(null, repo, subscriptionStore) {
-    value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-      cattv.state.AppState(repo, subscriptionStore)
-    }
-  }
-  val appState = ready
-  if (appState == null) {
-    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize().background(cattv.theme.CatTvColors.NightBgPrimary), contentAlignment = androidx.compose.ui.Alignment.Center) {
-      androidx.compose.material3.Text("CatTV", color = cattv.theme.CatTvColors.HubAccent, style = MaterialTheme.typography.headlineLarge)
-    }
-    return
-  }
+fun App(appState: AppState) {
   val hwCaps = rememberHardwareDeviceCapabilities()
   var dpadDetected by remember { mutableStateOf(hwCaps.isSystemTv) }
 
@@ -81,6 +62,8 @@ fun App(
         hasTouchscreen = hwCaps.hasTouchscreen,
         hasCamera = hwCaps.hasCamera,
         isLowSpecDevice = hwCaps.isLowSpecDevice,
+        refreshHz = hwCaps.refreshHz,
+        is32BitProcess = hwCaps.is32BitProcess,
         isLargeLandscape = isLargeLandscape,
         dpadDetected = dpadDetected,
         mode = appState.uiFormFactorMode,

@@ -43,6 +43,7 @@ class CatalogFeedControllerTest {
     val token = f.msToken
     f.loadPage(false, "a", "b") { _, _, _ -> error("timeout") }!!.join()
     assertEquals(FeedFailure.Append, f.failure)
+    assertFalse(f.canAppend)
     assertTrue(f.hasMore)
     assertEquals(2, f.page)
     assertEquals(20, f.offset)
@@ -70,6 +71,10 @@ class CatalogFeedControllerTest {
     assertEquals(before!!.rooms, f.rooms)
     assertEquals(20, f.offset)
     assertEquals(before.msToken, f.msToken)
+    assertTrue(f.canAppend)
+    f.loadPage(false, "a", "b") { p, _, _ -> page(p) }!!.join()
+    assertEquals(page(1).items + page(2).items, f.rooms)
+    assertNull(f.failure)
   }
 
   @Test fun emptyResponseClearsObsoleteSnapshot() = runBlocking {
@@ -90,6 +95,13 @@ class CatalogFeedControllerTest {
     assertEquals(page(1).items, f.rooms)
     assertFalse(f.hasMore)
     assertEquals("new", app.getCatalogSnapshot("test")!!.primaryKey)
+  }
+
+  @Test fun oversizedFeedDoesNotEvictOtherPlatforms() = runBlocking {
+    feed().loadPage(true, "a", "b") { _, _, _ -> page(1) }!!.join()
+    feed(key = "huge").loadPage(true, "a", "b") { _, _, _ -> page(1, 1600) }!!.join()
+    assertNotNull(app.getCatalogSnapshot("test"))
+    assertNull(app.getCatalogSnapshot("huge"))
   }
 
   @Test fun cacheEvictsWholeLeastRecentlyUsedFeeds() = runBlocking {

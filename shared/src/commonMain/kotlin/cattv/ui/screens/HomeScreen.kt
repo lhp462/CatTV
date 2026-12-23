@@ -76,7 +76,6 @@ import cattv.model.Streamer
 import cattv.state.AppState
 import cattv.theme.catTv
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.runtime.snapshotFlow
 import cattv.ui.components.rememberRoomFocus
 import cattv.ui.components.CategoryPill
 import cattv.ui.components.CatTvDialogCard
@@ -144,9 +143,9 @@ fun HomeScreen(
   )
   val firstCardFocusRequester = remember { FocusRequester() }
   val hasPinnedRow = pinnedStreamers.isNotEmpty() || (!isTv && selectedFilter == "all")
-  val hasLiveHeader = liveGridItems.isNotEmpty() && (offlineGridItems.isNotEmpty() || isTv)
+  val hasLiveHeader = !feed.showingRecent && liveGridItems.isNotEmpty() && (offlineGridItems.isNotEmpty() || isTv)
   val firstVisibleIndex by remember(gridState, isTv) {
-    derivedStateOf { if (isTv) gridState.firstVisibleItemIndex else 0 }
+    derivedStateOf { if (isTv && appState.lastFocusedStreamerKey != null) gridState.firstVisibleItemIndex else 0 }
   }
   val fallbackCardKey = remember(firstVisibleIndex, pinnedStreamers, liveGridItems, offlineGridItems, hasPinnedRow, hasLiveHeader) {
     val pinnedEnd = if (hasPinnedRow) 1 else 0
@@ -170,7 +169,6 @@ fun HomeScreen(
 
   DisposableEffect(Unit) {
     onDispose {
-      appState.visibleFollowKeys = emptySet()
       appState.updateCatalogScrollPosition(
         cacheKey = "home",
         firstVisibleIndex = gridState.firstVisibleItemIndex,
@@ -201,9 +199,17 @@ fun HomeScreen(
   val roomFocus = rememberRoomFocus(appState, gridState, targetIndex, true, firstCardFocusRequester) {
     if (targetPin >= 0) pinnedState.scrollToItem(targetPin)
   }
-  LaunchedEffect(gridState) {
-    snapshotFlow { gridState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet() }
-      .collect { appState.visibleFollowKeys = it }
+  DisposableEffect(appState, gridState, pinnedState) {
+    appState.visibleFollowKeys = {
+      buildSet {
+        for (item in gridState.layoutInfo.visibleItemsInfo) {
+          if (item.key == "__pinned_row__") {
+            for (pin in pinnedState.layoutInfo.visibleItemsInfo) (pin.key as? String)?.let { add(it) }
+          } else (item.key as? String)?.let { add(it) }
+        }
+      }
+    }
+    onDispose { appState.visibleFollowKeys = null }
   }
   fun filterBy(value: String) {
     appState.homeFilter = value
@@ -288,18 +294,14 @@ fun HomeScreen(
     HomeStreamerCard(
       streamer = streamer,
       followed = appState.isFollowed(streamer),
+      historical = feed.showingRecent && !appState.isFollowed(streamer),
       onClick = {
         if (draggingKey == null) {
-          val liveOrdered = if (feed.showingRecent) liveGridItems else if (streamer.isLive) {
-            allLiveStreamers
-          } else {
-            listOf(streamer) + allLiveStreamers
-          }
-          appState.openPlayer(streamer, playlist = liveOrdered)
+          appState.openPlayer(streamer, playlist = feed.playlist)
         }
       },
       onToggleFollow = { appState.toggleFollow(streamer) },
-      onMenuAction = if (isTv) ({ quickActionTarget = streamer }) else null,
+      onMenuAction = if (isTv || feed.showingRecent) ({ quickActionTarget = streamer }) else null,
       modifier = Modifier
         .then(
           when {
@@ -404,8 +406,10 @@ fun HomeScreen(
     ) {
       if (isTv) {
         ScreenHeader(
-          title = "我的关注",
-          subtitle = if (allLiveStreamers.isNotEmpty()) {
+          title = if (feed.showingRecent) "最近观看" else "我的关注",
+          subtitle = if (feed.showingRecent) {
+            "本机保存 ${recent.size} 个房间 · 进入时检查开播状态"
+          } else if (allLiveStreamers.isNotEmpty()) {
             "${allLiveStreamers.size} 位正在直播 · 共 ${items.size} 位关注"
           } else {
             "共 ${items.size} 位关注 · 暂无主播开播"
@@ -413,16 +417,22 @@ fun HomeScreen(
           brandColor = MaterialTheme.colorScheme.primary,
           modifier = Modifier.padding(bottom = 6.dp),
           trailing = {
-            HeaderAction(
-              label = "置顶管理",
-              icon = Icons.Default.PushPin,
-              onClick = { showPinnedPicker = true },
-            )
-            HeaderAction(
-              label = if (refreshing) "刷新中…" else "刷新状态",
-              icon = Icons.Default.Refresh,
-              onClick = ::triggerRefresh,
-            )
+            if (feed.showingRecent) {
+              liveGridItems.firstOrNull()?.let { last ->
+                HeaderAction("继续观看", Icons.Default.PlayArrow, onClick = { appState.openPlayer(last, playlist = feed.playlist) })
+              }
+            } else {
+              HeaderAction(
+                label = "置顶管理",
+                icon = Icons.Default.PushPin,
+                onClick = { showPinnedPicker = true },
+              )
+              HeaderAction(
+                label = if (refreshing) "刷新中…" else "刷新状态",
+                icon = Icons.Default.Refresh,
+                onClick = ::triggerRefresh,
+              )
+            }
           },
         )
         if (showHint && !feed.showingRecent) KeyHint(
@@ -432,7 +442,7 @@ fun HomeScreen(
       }
 
       // Keep recent rooms available even before the first follow.
-      if (recent.isNotEmpty() || availablePlatforms.size > 1 || snapshot.size >= 4 || selectedFilter != "all") {
+      if (snapshot.isNotEmpty() && (recent.isNotEmpty() || availablePlatforms.size > 1 || snapshot.size >= 4 || selectedFilter != "all")) {
         LazyRow(
           horizontalArrangement = Arrangement.spacedBy(if (isTv) 10.dp else 8.dp),
           contentPadding = if (isTv) {
@@ -508,7 +518,7 @@ fun HomeScreen(
                   avatarUrl = streamer.avatarUrl,
                   isLive = streamer.isLive,
                   isTv = isTv,
-                  onClick = { appState.openPlayer(streamer, playlist = allLiveStreamers) },
+                  onClick = { appState.openPlayer(streamer, playlist = feed.playlist) },
                   onMenuAction = if (isTv) ({ quickActionTarget = streamer }) else null,
                   modifier = when {
                     isRestorePinned -> roomFocus.modifier
@@ -544,12 +554,12 @@ fun HomeScreen(
         }
 
         if (liveGridItems.isNotEmpty()) {
-          if (offlineGridItems.isNotEmpty() || isTv) {
+          if (hasLiveHeader) {
             item(key = "__header_live__", span = { GridItemSpan(maxLineSpan) }) {
               SectionGroupHeader(
-                title = if (feed.showingRecent) "最近观看" else "正在直播",
+                title = "正在直播",
                 count = liveGridItems.size,
-                isLiveSection = !feed.showingRecent,
+                isLiveSection = true,
               )
             }
           }
@@ -591,7 +601,7 @@ fun HomeScreen(
     }
   }
 
-  if (isTv) {
+  if (isTv || feed.showingRecent) {
     Box(modifier = modifier.fillMaxSize()) {
       gridContent()
     }
@@ -623,7 +633,8 @@ fun HomeScreen(
         streamer = target,
         followed = appState.isFollowed(target),
         onDismiss = { quickActionTarget = null },
-        onWatch = { quickActionTarget = null; appState.openPlayer(target, playlist = liveGridItems) },
+        onWatch = { quickActionTarget = null; appState.openPlayer(target, playlist = feed.playlist) },
+        onRemoveHistory = { appState.removeRecentlyWatched(target); quickActionTarget = null },
         onToggleFollow = { appState.toggleFollow(target); quickActionTarget = null },
       )
     } else StreamerQuickActionDialog(
@@ -632,7 +643,7 @@ fun HomeScreen(
       onDismiss = { quickActionTarget = null },
       onWatch = {
         quickActionTarget = null
-        appState.openPlayer(target, playlist = allLiveStreamers)
+        appState.openPlayer(target, playlist = feed.playlist)
       },
       onTogglePin = {
         appState.togglePinnedFollowedStreamer(target)

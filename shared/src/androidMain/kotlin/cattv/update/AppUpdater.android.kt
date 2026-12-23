@@ -213,6 +213,16 @@ private class AndroidAppUpdateController(
     return if (sanitized.endsWith(".apk", ignoreCase = true)) sanitized else "$sanitized.apk"
   }
 
+  override val lastCheckLabel: String?
+    get() = prefs.getLong(KEY_LAST_CHECK_AT_MS, 0L).takeIf { it > 0 }?.let {
+      java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(it))
+    }
+
+  private fun clearReleaseCache() {
+    prefs.edit().remove(KEY_ETAG).remove(KEY_CACHED_RELEASE_BODY)
+      .remove(KEY_CACHED_RELEASE_SHA256).remove(KEY_LAST_CHECK_AT_MS).apply()
+  }
+
   override suspend fun fetchLatestRelease(forceRefresh: Boolean): AppReleaseInfo? = withContext(Dispatchers.IO) {
     val now = System.currentTimeMillis()
     val cachedBody = prefs.getString(KEY_CACHED_RELEASE_BODY, null)?.takeIf { it.isNotBlank() }
@@ -263,11 +273,11 @@ private class AndroidAppUpdateController(
           AppLog.i(TAG, "release unchanged (304 Not Modified) tag=${cachedInfo.tagName}")
           return@executeWithTrustedRedirects cachedInfo
         }
-        prefs.edit().remove(KEY_ETAG).remove(KEY_CACHED_RELEASE_BODY).remove(KEY_CACHED_RELEASE_SHA256).apply()
+        clearReleaseCache()
         throw IOException("缓存的更新信息已失效，请重新检查")
       }
       if (response.code == 404) {
-        prefs.edit().putLong(KEY_LAST_CHECK_AT_MS, now).apply()
+        clearReleaseCache()
         AppLog.i(TAG, "no published GitHub release found (404)")
         return@executeWithTrustedRedirects null
       }
@@ -280,6 +290,10 @@ private class AndroidAppUpdateController(
       val text = response.body?.string().orEmpty()
       if (text.isBlank()) throw IOException("GitHub 返回空响应")
       val info = parseReleaseInfo(text, cachedSha256Override = null, allowNetworkShaFetch = true)
+      if (info == null) {
+        clearReleaseCache()
+        throw IOException("发布页暂无可用的 APK 安装包，请稍后再试")
+      }
 
       val editor = prefs.edit()
         .putLong(KEY_LAST_CHECK_AT_MS, now)
@@ -290,19 +304,14 @@ private class AndroidAppUpdateController(
       } else {
         editor.remove(KEY_ETAG)
       }
-      if (info?.expectedSha256 != null) {
+      if (info.expectedSha256 != null) {
         editor.putString(KEY_CACHED_RELEASE_SHA256, info.expectedSha256)
       } else {
         editor.remove(KEY_CACHED_RELEASE_SHA256)
       }
       editor.apply()
 
-      if (info != null) {
-        AppLog.i(
-          TAG,
-          "latest release=${info.tagName} current=$currentVersionName apk=${info.apkName} hasSha256=${info.expectedSha256 != null}",
-        )
-      }
+      AppLog.i(TAG, "latest release=${info.tagName} current=$currentVersionName apk=${info.apkName} hasSha256=${info.expectedSha256 != null}")
       info
     }
   }

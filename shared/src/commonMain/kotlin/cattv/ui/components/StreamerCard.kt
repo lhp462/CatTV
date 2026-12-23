@@ -160,6 +160,7 @@ fun StreamerCard(
   onToggleFollow: (() -> Unit)? = null,
   onMenuAction: (() -> Unit)? = null,
   showPlatformBadge: Boolean = false,
+  historical: Boolean = false,
   style: StreamerCardStyle = StreamerCardStyle.Grid,
 ) {
   val isTv = LocalIsTv
@@ -201,8 +202,8 @@ fun StreamerCard(
         width = if (isTv) 2.5.dp else 2.dp,
         focusedScale = if (isTv) 1.05f else 1.0f,
         clipContent = true,
-        // The lightweight ring draws focus independently, without re-composing the card.
-        onFocusedChanged = if (device.lightweight) null else ({ isFocused = it }),
+        staticRing = device.staticCardFocus,
+        onFocusedChanged = if (device.staticCardFocus || device.lightweight) null else ({ isFocused = it }),
       )
       .tvMenuKeySupport(onMenuAction)
       .border(BorderStroke(1.dp, borderColor), shape)
@@ -218,122 +219,120 @@ fun StreamerCard(
         },
       ),
   ) {
-    Column {
-      Box(
-        modifier = Modifier
-          .fillMaxWidth()
-          .aspectRatio(16f / 9f)
-          .background(p.surface),
-      ) {
-        // Fallback initial sits behind the cover so broken/slow image loads never leave a blank card.
-        Text(
-          text = streamer.name.take(1),
-          modifier = Modifier.align(Alignment.Center),
-          color = p.textTertiary,
-          style = MaterialTheme.typography.headlineSmall,
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .aspectRatio(16f / 9f)
+        .background(p.surface),
+    ) {
+      // Fallback initial sits behind the cover so broken/slow image loads never leave a blank card.
+      Text(
+        text = streamer.name.take(1),
+        modifier = Modifier.align(Alignment.Center),
+        color = p.textTertiary,
+        style = MaterialTheme.typography.headlineSmall,
+      )
+      if (cover != null) {
+        NetworkImage(
+          url = cover,
+          liveCover = !offline && !streamer.coverUrl.isNullOrBlank(),
+          contentDescription = streamer.title,
+          modifier = Modifier.matchParentSize(),
         )
-        if (cover != null) {
-          NetworkImage(
-            url = cover,
-            liveCover = !offline && !streamer.coverUrl.isNullOrBlank(),
-            contentDescription = streamer.title,
-            modifier = Modifier.matchParentSize(),
-          )
-          if (offline) {
-            Box(modifier = Modifier.matchParentSize().background(OFFLINE_COVER_OVERLAY))
-          }
-        }
-
-        Row(
-          modifier = Modifier
-            .align(Alignment.TopStart)
-            .padding(8.dp),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          if (streamer.isLive) {
-            LiveBadge()
-          } else {
-            GlassTag(text = "未开播")
-          }
-          if (showPlatformBadge || style == StreamerCardStyle.Search) {
-            PlatformTag(platform = streamer.platform)
-          }
-        }
-
-        if (formattedViewer != null && streamer.isLive) {
-          ViewerTag(
-            text = formattedViewer,
-            modifier = Modifier
-              .align(Alignment.BottomEnd)
-              .padding(8.dp),
-          )
+        if (offline) {
+          Box(modifier = Modifier.matchParentSize().background(OFFLINE_COVER_OVERLAY))
         }
       }
 
-      Column(
+      Row(
         modifier = Modifier
-          .fillMaxWidth()
-          .background(cardColor)
-          .padding(
-            start = if (isTv) 14.dp else 11.dp,
-            end = if (isTv) 14.dp else 11.dp,
-            top = if (isTv) 11.dp else 9.dp,
-            bottom = if (isTv) 12.dp else 10.dp,
-          ),
-        verticalArrangement = Arrangement.spacedBy(if (isTv) 7.dp else 5.dp),
+          .align(Alignment.TopStart)
+          .padding(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
       ) {
+        if (streamer.isLive) {
+          LiveBadge()
+        } else {
+          GlassTag(text = if (historical) "上次观看" else "未开播")
+        }
+        if (showPlatformBadge || style == StreamerCardStyle.Search) {
+          PlatformTag(platform = streamer.platform)
+        }
+      }
+
+      if (formattedViewer != null && streamer.isLive) {
+        ViewerTag(
+          text = formattedViewer,
+          modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(8.dp),
+        )
+      }
+    }
+
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .background(cardColor)
+        .padding(
+          start = if (isTv) 14.dp else 11.dp,
+          end = if (isTv) 14.dp else 11.dp,
+          top = if (isTv) 11.dp else 9.dp,
+          bottom = if (isTv) 12.dp else 10.dp,
+        ),
+      verticalArrangement = Arrangement.spacedBy(if (isTv) 7.dp else 5.dp),
+    ) {
+      Text(
+        text = streamer.title.ifBlank { "${streamer.name} 的直播间" },
+        style = (if (isTv) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelLarge)
+          .copy(fontWeight = FontWeight.SemiBold),
+        color = if (offline && !isFocused) p.textSecondary else p.textPrimary,
+        modifier = if (isFocused && device.preferences.animations && !device.lightweight) {
+          Modifier.basicMarquee(iterations = 1, initialDelayMillis = 850)
+        } else Modifier,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Box(
+          modifier = Modifier
+            .size(if (isTv) 22.dp else 18.dp)
+            .background(p.surfaceMuted, CircleShape),
+          contentAlignment = Alignment.Center,
+        ) {
+          if (avatar != null && !device.lightweight) {
+            NetworkImage(
+              url = avatar,
+              contentDescription = null,
+              modifier = Modifier.matchParentSize(),
+              circleCrop = true,
+            )
+          } else {
+            Text(streamer.name.take(1), color = p.textSecondary, style = MaterialTheme.typography.labelSmall)
+          }
+        }
+
         Text(
-          text = streamer.title.ifBlank { "${streamer.name} 的直播间" },
-          style = (if (isTv) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelLarge)
-            .copy(fontWeight = FontWeight.SemiBold),
-          color = if (offline && !isFocused) p.textSecondary else p.textPrimary,
-          modifier = if (isFocused && device.preferences.animations && !device.lightweight) {
-            Modifier.basicMarquee(iterations = 1, initialDelayMillis = 850)
-          } else Modifier,
+          text = streamer.name,
+          style = if (isTv) MaterialTheme.typography.labelLarge else MaterialTheme.typography.labelMedium,
+          color = p.textSecondary,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
         )
 
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Box(
-            modifier = Modifier
-              .size(if (isTv) 22.dp else 18.dp)
-              .background(p.surfaceMuted, CircleShape),
-            contentAlignment = Alignment.Center,
-          ) {
-            if (avatar != null && !device.lightweight) {
-              NetworkImage(
-                url = avatar,
-                contentDescription = null,
-                modifier = Modifier.matchParentSize(),
-                circleCrop = true,
-              )
-            } else {
-              Text(streamer.name.take(1), color = p.textSecondary, style = MaterialTheme.typography.labelSmall)
-            }
-          }
-
-          Text(
-            text = streamer.name,
-            style = if (isTv) MaterialTheme.typography.labelLarge else MaterialTheme.typography.labelMedium,
-            color = p.textSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+        if (followed) {
+          Icon(
+            imageVector = Icons.Default.Favorite,
+            contentDescription = "已关注",
+            tint = p.accent,
+            modifier = Modifier.size(if (isTv) 15.dp else 13.dp),
           )
-
-          if (followed) {
-            Icon(
-              imageVector = Icons.Default.Favorite,
-              contentDescription = "已关注",
-              tint = p.accent,
-              modifier = Modifier.size(if (isTv) 15.dp else 13.dp),
-            )
-          }
         }
       }
     }

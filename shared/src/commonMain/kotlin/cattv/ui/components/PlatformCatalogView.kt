@@ -1,5 +1,12 @@
 package cattv.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -70,6 +77,27 @@ data class CatalogPillOption(
   val label: String,
 )
 
+internal fun catalogFocusBounds(size: IntSize): Rect {
+  val margin = size.height * 0.25f
+  return Rect(0f, -margin, size.width.toFloat(), size.height + margin)
+}
+
+// Keep part of both adjacent rows composed. Otherwise upward D-pad search can
+// find only the last cell of the previous row and jump across columns.
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun Modifier.keepAdjacentRowsVisible(): Modifier {
+  val requester = remember { BringIntoViewRequester() }
+  var size by remember { mutableStateOf(IntSize.Zero) }
+  var focused by remember { mutableStateOf(false) }
+  if (focused) {
+    LaunchedEffect(requester, size) {
+      if (size != IntSize.Zero) requester.bringIntoView(catalogFocusBounds(size))
+    }
+  }
+  return bringIntoViewRequester(requester).onSizeChanged { size = it }.onFocusChanged { focused = it.isFocused }
+}
+
 @Composable
 fun PlatformCatalogView(
   appState: AppState,
@@ -119,7 +147,9 @@ fun PlatformCatalogView(
   val roomFocus = rememberRoomFocus(appState, gridState, restoreIndex,
     !loading && !appState.platformSwitchLoading, firstRoomFocusRequester)
   var gridFocused by remember { mutableStateOf(false) }
-  val compact = isTv && appState.preferences.compactHeader && gridFocused && pastTop
+  // A stable viewport avoids remeasuring the grid when the first row leaves the screen.
+  val fixedHeader = cattv.ui.system.LocalDeviceProfile.current.fixedCatalogHeader
+  val compact = isTv && appState.preferences.compactHeader && !fixedHeader && gridFocused && pastTop
 
   if (showSecondaryPickerDialog && secondaryCategories.isNotEmpty()) {
     TvCategoryPickerDialog(
@@ -164,7 +194,7 @@ fun PlatformCatalogView(
         .padding(
           start = if (isTv) 30.dp else 14.dp,
           end = if (isTv) 30.dp else 14.dp,
-          top = if (isTv) 26.dp else 6.dp,
+          top = if (fixedHeader) 10.dp else if (isTv) 26.dp else 6.dp,
         ),
     ) {
       if (compact) {
@@ -179,7 +209,7 @@ fun PlatformCatalogView(
         // 10-foot header: brand bar + platform title + current partition breadcrumb, actions grouped on the right.
         ScreenHeader(
           title = platformTitle,
-          subtitle = currentPartition?.name?.let { "正在浏览 · $it" },
+          subtitle = if (fixedHeader) null else currentPartition?.name?.let { "正在浏览 · $it" },
           brandColor = platformBrandColor(appState.selectedPlatform),
           trailing = {
             if (showAuthAction) {
@@ -192,7 +222,7 @@ fun PlatformCatalogView(
             }
             if (hasSubscribedForPlatform) {
               HeaderAction(
-                label = if (appState.simpleModeForSelectedPlatform) "全部分区" else "常用分区",
+                label = if (appState.simpleModeForSelectedPlatform) "全部分区" else "我的分区",
                 icon = Icons.Default.Dashboard,
                 emphasized = appState.simpleModeForSelectedPlatform,
                 onClick = appState::toggleSimpleModeForSelectedPlatform,
@@ -214,7 +244,7 @@ fun PlatformCatalogView(
             )
           },
         )
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(if (fixedHeader) 4.dp else 16.dp))
       }
 
       // Row 1: Primary Categories (Cate1) — text tabs on TV for a clear top-level hierarchy
@@ -322,7 +352,7 @@ fun PlatformCatalogView(
           if (currentPartition != null) {
             val subscribed = appState.isPartitionSubscribed(currentPartition)
             TextButton(onClick = { appState.togglePartition(currentPartition) }) {
-              Text(text = if (subscribed) "已订阅" else "订阅")
+              Text(text = if (subscribed) "已收藏" else "收藏分区")
             }
           }
         }
@@ -355,19 +385,19 @@ fun PlatformCatalogView(
         }
       }
 
-      Spacer(modifier = Modifier.height(if (isTv) 12.dp else 8.dp))
+      Spacer(modifier = Modifier.height(if (fixedHeader) 4.dp else if (isTv) 12.dp else 8.dp))
 
       if (failure == FeedFailure.Refresh) {
         CategoryPill("刷新失败 · 保留上次内容，点击重试", false, onRefresh, compact = true)
       }
       LazyVerticalGrid(
-        modifier = Modifier.fillMaxSize().onFocusChanged { gridFocused = it.hasFocus },
+        modifier = Modifier.fillMaxSize().then(if (fixedHeader) Modifier else Modifier.onFocusChanged { gridFocused = it.hasFocus }),
         state = gridState,
         columns = appState.preferences.grid(isTv),
         contentPadding = PaddingValues(
           start = if (isTv) 6.dp else 0.dp,
           end = if (isTv) 6.dp else 0.dp,
-          top = if (isTv) 8.dp else 0.dp,
+          top = if (isTv) 14.dp else 0.dp,
           bottom = if (isTv) 32.dp else 12.dp,
         ),
         verticalArrangement = Arrangement.spacedBy(if (isTv) 22.dp else 10.dp),
@@ -423,7 +453,7 @@ fun PlatformCatalogView(
                 )
               },
               onMenuAction = if (isTv) ({ quickFollowTarget = streamer }) else null,
-              modifier = focusMod,
+              modifier = if (isTv) focusMod.keepAdjacentRowsVisible() else focusMod,
             )
           }
 
@@ -477,6 +507,7 @@ fun CatalogStreamerQuickFollowDialog(
   onDismiss: () -> Unit,
   onWatch: () -> Unit,
   onToggleFollow: () -> Unit,
+  onRemoveHistory: (() -> Unit)? = null,
 ) {
   val firstFocusRequester = remember { FocusRequester() }
   var dialogHasFocus by remember { mutableStateOf(false) }
@@ -551,6 +582,12 @@ fun CatalogStreamerQuickFollowDialog(
             danger = followed,
             onClick = onToggleFollow,
           )
+          if (onRemoveHistory != null) {
+            CatTvMenuItem(
+              label = "从最近观看移除", icon = Icons.Default.MoreHoriz,
+              danger = true, onClick = onRemoveHistory,
+            )
+          }
         }
         KeyHint(text = "按返回键关闭", modifier = Modifier.align(Alignment.CenterHorizontally))
       }

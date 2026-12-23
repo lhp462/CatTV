@@ -94,6 +94,7 @@ fun SyncScreen(
   var discoverBusy by remember { mutableStateOf(false) }
   var discoverError by remember { mutableStateOf<String?>(null) }
 
+  var showManual by remember { mutableStateOf(false) }
   var manualTarget by remember { mutableStateOf("") }
   var manualPin by remember { mutableStateOf("") }
   var importBusy by remember { mutableStateOf(false) }
@@ -150,7 +151,7 @@ fun SyncScreen(
         suspendRunCatching {
           val payload = LanSyncClient.fetchPayload(confirm.baseUrl, confirm.token)
           val result = applyIncrementalLanSyncImport(appState, payload)
-          "导入成功：新增关注 ${result.addedFollowedStreamers}，新增订阅分区 ${result.addedSubscribedPartitions}，新增屏蔽词 ${result.addedDanmuBlockKeywords}" +
+          "导入成功：新增关注 ${result.addedFollowedStreamers}，新增收藏分区 ${result.addedSubscribedPartitions}，新增屏蔽词 ${result.addedDanmuBlockKeywords}" +
             (if (result.skippedPartitions > 0) "（${result.skippedPartitions} 个分区未匹配已跳过）" else "")
         }.onSuccess {
           pendingConfirm = null
@@ -567,48 +568,50 @@ fun SyncScreen(
         border = BorderStroke(1.dp, p.hairline),
       ) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-          Text("手动输入地址导入", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = p.textPrimary)
+          CategoryPill(if (showManual) "收起手动导入" else "手动输入 IP 或完整地址", showManual, {
+            showManual = !showManual
+          })
+          if (showManual) {
+            OutlinedTextField(
+              value = manualTarget,
+              onValueChange = { manualTarget = it },
+              modifier = Modifier
+                .fillMaxWidth()
+                .tvFocusRing(RoundedCornerShape(12.dp), focusedScale = 1.0f, matchChildFocus = true),
+              shape = RoundedCornerShape(12.dp),
+              singleLine = true,
+              label = { Text("共享端局域网 IP 或完整地址（如 192.168.1.8:38999）") },
+            )
 
-          OutlinedTextField(
-            value = manualTarget,
-            onValueChange = { manualTarget = it },
-            modifier = Modifier
-              .fillMaxWidth()
-              .tvFocusRing(RoundedCornerShape(12.dp), focusedScale = 1.0f, matchChildFocus = true),
-            shape = RoundedCornerShape(12.dp),
-            singleLine = true,
-            label = { Text("共享端局域网 IP 或完整地址（如 192.168.1.8:38999）") },
-          )
+            OutlinedTextField(
+              value = manualPin,
+              onValueChange = { manualPin = it.trim().take(16) },
+              modifier = Modifier
+                .fillMaxWidth()
+                .tvFocusRing(RoundedCornerShape(12.dp), focusedScale = 1.0f, matchChildFocus = true),
+              shape = RoundedCornerShape(12.dp),
+              singleLine = true,
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+              label = { Text("6 位配对码（若上方地址已含 token 参数可留空）") },
+            )
 
-          OutlinedTextField(
-            value = manualPin,
-            onValueChange = { manualPin = it.trim().take(16) },
-            modifier = Modifier
-              .fillMaxWidth()
-              .tvFocusRing(RoundedCornerShape(12.dp), focusedScale = 1.0f, matchChildFocus = true),
-            shape = RoundedCornerShape(12.dp),
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            label = { Text("6 位配对码（若上方地址已含 token 参数可留空）") },
-          )
-
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+              CategoryPill(
+                label = if (importBusy) "正在连接…" else "预览并导入",
+                selected = manualTarget.trim().isNotEmpty(),
+                onClick = {
+                  if (manualTarget.trim().isNotEmpty() && !importBusy) {
+                    previewImport(target = manualTarget, tokenInput = manualPin)
+                  }
+                },
+              )
+            }
+          }
           if (importError != null) {
             Text(importError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
           }
           if (importResult != null) {
             Text(importResult!!, color = p.accent, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
-          }
-
-          Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            CategoryPill(
-              label = if (importBusy) "正在连接…" else "预览并导入",
-              selected = manualTarget.trim().isNotEmpty(),
-              onClick = {
-                if (manualTarget.trim().isNotEmpty() && !importBusy) {
-                  previewImport(target = manualTarget, tokenInput = manualPin)
-                }
-              },
-            )
           }
         }
       }

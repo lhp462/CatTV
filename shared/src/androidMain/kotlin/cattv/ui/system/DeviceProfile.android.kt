@@ -176,7 +176,8 @@ actual fun rememberPlayerSystemController(): PlayerSystemController {
 actual fun rememberHardwareDeviceCapabilities(): HardwareDeviceCapabilities {
   val context = LocalContext.current
   val configuration = LocalConfiguration.current
-  return remember(context, configuration.uiMode, configuration.navigation) {
+  val refreshHz = androidx.compose.ui.platform.LocalView.current.display?.refreshRate ?: 60f
+  return remember(context, configuration.uiMode, configuration.navigation, refreshHz) {
     val pm = context.packageManager
     val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
     val isTelevisionMode =
@@ -193,6 +194,8 @@ actual fun rememberHardwareDeviceCapabilities(): HardwareDeviceCapabilities {
       hasTouchscreen = hasTouch,
       hasCamera = hasCamera,
       isLowSpecDevice = isLowSpec,
+      refreshHz = refreshHz,
+      is32BitProcess = !android.os.Process.is64Bit(),
     )
   }
 }

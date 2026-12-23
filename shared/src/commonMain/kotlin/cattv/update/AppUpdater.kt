@@ -79,6 +79,7 @@ sealed interface AppUpdateState {
 interface AppUpdateController {
   val currentVersionName: String
   val packageId: String
+  val lastCheckLabel: String? get() = null
   suspend fun fetchLatestRelease(forceRefresh: Boolean = false): AppReleaseInfo?
   suspend fun downloadApk(
     release: AppReleaseInfo,
@@ -104,6 +105,9 @@ class AppUpdateSession(
 ) {
   val currentVersionName: String get() = controller.currentVersionName
   val packageId: String get() = controller.packageId
+
+  var lastCheckLabel by mutableStateOf<String?>(null)
+    private set
 
   var state: AppUpdateState by mutableStateOf(AppUpdateState.Idle)
     private set
@@ -189,8 +193,14 @@ class AppUpdateSession(
   private suspend fun performCheck(manual: Boolean, attemptId: Long) {
     val result = suspendRunCatching { controller.fetchLatestRelease(forceRefresh = manual) }
     if (checkAttemptId != attemptId || state is AppUpdateState.Downloading) return
+    lastCheckLabel = controller.lastCheckLabel
     result.onSuccess { release ->
-      if (release != null && isRemoteVersionNewer(currentVersionName, release.versionName)) {
+      if (manual || release == null) startupBannerRelease = null
+      if (release == null) {
+        state = if (manual) AppUpdateState.Error("暂未找到公开发布的版本，请稍后再试") else AppUpdateState.Idle
+        return@onSuccess
+      }
+      if (isRemoteVersionNewer(currentVersionName, release.versionName)) {
         val cached = suspendRunCatching { controller.findCachedApk(release) }.getOrNull()
         if (checkAttemptId != attemptId || state is AppUpdateState.Downloading) return
         state = if (cached != null) {
@@ -204,7 +214,7 @@ class AppUpdateSession(
       } else {
         state = AppUpdateState.UpToDate(
           currentVersion = currentVersionName,
-          latestTag = release?.tagName,
+          latestTag = release.tagName,
         )
       }
     }.onFailure { err ->
@@ -235,7 +245,7 @@ class AppUpdateSession(
         val cached = suspendRunCatching { controller.findCachedApk(release) }.getOrNull()
         if (downloadAttemptId != attemptId) return@launch
         if (cached != null) {
-          launchInstall(release, cached, expectedDownloadAttemptId = attemptId)
+          state = AppUpdateState.ReadyToInstall(release, cached, message = "下载完成，可稍后安装")
           return@launch
         }
 
@@ -249,7 +259,7 @@ class AppUpdateSession(
           }
         }
         if (downloadAttemptId != attemptId) return@launch
-        launchInstall(release, apkPath, expectedDownloadAttemptId = attemptId)
+        state = AppUpdateState.ReadyToInstall(release, apkPath, message = "下载完成，可稍后安装")
       } catch (ce: CancellationException) {
         if (downloadAttemptId == attemptId && state is AppUpdateState.Downloading) {
           state = AppUpdateState.UpdateAvailable(release = release)
@@ -275,12 +285,24 @@ class AppUpdateSession(
     state = AppUpdateState.UpdateAvailable(release = current.release)
   }
 
+  // Downloads survive navigation, but only a visible update card may launch system UI.
+  fun cancelPendingInstall() {
+    installJob?.cancel()
+    installJob = null
+  }
+
   fun installReady() {
     if (installJob?.isActive == true) return
     val ready = state as? AppUpdateState.ReadyToInstall ?: return
     installJob = scope.launch {
       try {
-        launchInstall(ready.release, ready.apkPath)
+        val path = suspendRunCatching { controller.findCachedApk(ready.release) }.getOrNull()
+        if (state != ready) return@launch
+        if (path != ready.apkPath) {
+          state = AppUpdateState.Error("安装包已失效，请重新下载", ready.release)
+          return@launch
+        }
+        launchInstall(ready.release, path)
       } finally {
         if (installJob === coroutineContext[Job]) {
           installJob = null
@@ -292,16 +314,10 @@ class AppUpdateSession(
   private suspend fun launchInstall(
     release: AppReleaseInfo,
     apkPath: String,
-    expectedDownloadAttemptId: Long? = null,
   ) {
-    val result = controller.installApk(apkPath)
-    if (expectedDownloadAttemptId != null && downloadAttemptId != expectedDownloadAttemptId) return
-    val stillMatchingState = when (val current = state) {
-      is AppUpdateState.ReadyToInstall -> current.release == release && current.apkPath == apkPath
-      is AppUpdateState.Downloading -> current.release == release
-      else -> false
-    }
-    if (!stillMatchingState) return
+    val result = suspendRunCatching { controller.installApk(apkPath) }.getOrDefault(InstallLaunchResult.Failed)
+    val current = state as? AppUpdateState.ReadyToInstall ?: return
+    if (current.release != release || current.apkPath != apkPath) return
     when (result) {
       InstallLaunchResult.Launched -> {
         state = AppUpdateState.ReadyToInstall(
@@ -316,7 +332,7 @@ class AppUpdateSession(
           release = release,
           apkPath = apkPath,
           needsInstallPermission = true,
-          message = "已打开「允许安装未知应用」设置，授权后返回点击「立即安装」",
+          message = "已打开「允许安装未知应用」设置，授权后返回点击「检查权限并安装」",
         )
       }
       InstallLaunchResult.Failed -> {
@@ -446,6 +462,5 @@ fun cleanReleaseNotesForDisplay(rawNotes: String): String {
       }
     }
     .filter { it.isNotBlank() }
-    .take(16)
-    .joinToString("\n")
+    .joinToString("\n").ifBlank { "优化体验与问题修复。" }
 }

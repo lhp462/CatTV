@@ -1,7 +1,8 @@
 package cattv.ui.player
 
 /** Evaluate frame pressure over complete windows, with hysteresis to prevent oscillation. */
-internal class DanmakuPacing(private val lightweight: Boolean) {
+internal class DanmakuPacing(private val lightweight: Boolean, refreshHz: Float = 60f) {
+  private val lateThresholdNs = maxOf(24_000_000L, (1_450_000_000.0 / (refreshHz.takeIf { it in 20f..240f } ?: 60f)).toLong())
   private var previous = 0L
   private var lastDraw = 0L
   private var samples = 0
@@ -18,7 +19,7 @@ internal class DanmakuPacing(private val lightweight: Boolean) {
 
   fun shouldDraw(now: Long): Boolean {
     if (previous != 0L) {
-      if (now - previous > 24_000_000L) late++
+      if (now - previous > lateThresholdNs) late++
       if (++samples >= 90) {
         pressure = when {
           late >= 20 -> (pressure + 1).coerceAtMost(3)

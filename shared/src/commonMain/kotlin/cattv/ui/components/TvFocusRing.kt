@@ -74,6 +74,7 @@ fun Modifier.tvFocusRing(
   drawRing: Boolean = true,
   ringGap: Dp = 3.dp,
   clipContent: Boolean = false,
+  staticRing: Boolean = false,
   onFocusedChanged: ((Boolean) -> Unit)? = null,
 ): Modifier {
   if (!enabled) return if (clipContent) this.clip(shape) else this
@@ -84,7 +85,7 @@ fun Modifier.tvFocusRing(
   val isTv = profile.isTv
   var focused by remember { mutableStateOf(false) }
   val lite = profile.lightweight
-  if (lite && drawRing && !matchChildFocus && onFocusedChanged == null) {
+  if ((lite || staticRing) && drawRing && !matchChildFocus && onFocusedChanged == null) {
     // Focusable already scrolls its bounds into view. A static ring needs no extra
     // scroll request, scale layer, animation clock or recomposition per key event.
     val color = MaterialTheme.catTv.focus

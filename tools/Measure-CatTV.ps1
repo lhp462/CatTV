@@ -4,9 +4,12 @@ param(
   [Parameter(Mandatory)][ValidateSet('Startup','Browse','Channel','Observe')][string]$Scenario,
   [string]$Serial,
   [ValidateRange(1,100)][int]$Repeat = 5,
-  [ValidateRange(1,7200)][int]$Seconds = 30
+  [ValidateRange(1,7200)][int]$Seconds = 30,
+  [ValidateRange(0,5000)][int]$BrowseDelayMs = 120,
+  [switch]$LongPress
 )
 $ErrorActionPreference = 'Stop'
+if ($LongPress -and $Scenario -ne 'Browse') { throw '-LongPress applies only to Browse.' }
 $package = 'com.cattv.tv'
 $deviceArgs = if ($Serial) { @('-s', $Serial) } else { @() }
 function Invoke-CatTvAdb {
@@ -39,13 +42,29 @@ if ($Scenario -eq 'Startup') {
   if ($Scenario -eq 'Observe') {
     Start-Sleep -Seconds $Seconds
   } else {
-    foreach ($key in $(if ($Scenario -eq 'Channel') { 'KEYCODE_CHANNEL_DOWN' } else { 'KEYCODE_DPAD_DOWN'; 'KEYCODE_DPAD_UP' })) {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $previous = $null
+    $events = foreach ($key in $(if ($Scenario -eq 'Channel') { 'KEYCODE_CHANNEL_DOWN' } else { 'KEYCODE_DPAD_DOWN'; 'KEYCODE_DPAD_UP' })) {
       for ($i = 0; $i -lt $Repeat; $i++) {
         Assert-CatTvForeground
-        Invoke-CatTvAdb shell input keyevent $key | Out-Null
-        if ($Scenario -eq 'Channel') { Start-Sleep -Seconds 6 } else { Start-Sleep -Milliseconds 120 }
+        $sent = $clock.ElapsedMilliseconds
+        if ($LongPress) {
+          Invoke-CatTvAdb shell input keyevent --longpress $key | Out-Null
+        } else {
+          Invoke-CatTvAdb shell input keyevent $key | Out-Null
+        }
+        [PSCustomObject]@{
+          key = $key
+          longPress = $LongPress.IsPresent
+          sentMs = $sent
+          intervalMs = if ($null -ne $previous) { $sent - $previous } else { $null }
+          commandMs = $clock.ElapsedMilliseconds - $sent
+        }
+        $previous = $sent
+        if ($Scenario -eq 'Channel') { Start-Sleep -Seconds 6 } else { Start-Sleep -Milliseconds $BrowseDelayMs }
       }
     }
+    $events | Export-Csv (Join-Path $folder 'keys.csv') -NoTypeInformation
   }
   Assert-CatTvForeground
 }

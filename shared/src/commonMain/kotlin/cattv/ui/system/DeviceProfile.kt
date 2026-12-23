@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.unit.Dp
+import cattv.state.PerformanceMode
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -20,11 +21,19 @@ data class DeviceProfile(
   val hasTouchscreen: Boolean = true,
   val hasCamera: Boolean = true,
   val isLowSpecDevice: Boolean = false,
+  val refreshHz: Float = 60f,
+  val is32BitProcess: Boolean = false,
   val isLargeLandscape: Boolean = false,
   val dpadDetected: Boolean = false,
   val mode: UiFormFactorMode = UiFormFactorMode.Auto,
 ) {
   val lightweight: Boolean get() = preferences.lightweight(isLowSpecDevice)
+  // Keep video quality and avatars independent from focus animation cost on 32-bit boxes and 50 Hz TVs.
+  val staticCardFocus: Boolean
+    get() = isTv && (lightweight || !preferences.animations ||
+      (preferences.performance == PerformanceMode.Auto && (is32BitProcess || refreshHz in 1f..50.5f)))
+  val fixedCatalogHeader: Boolean
+    get() = isTv && preferences.compactHeader && preferences.performance != PerformanceMode.Quality
   val isTv: Boolean
     get() = when (mode) {
       UiFormFactorMode.Tv -> true
@@ -50,6 +59,8 @@ data class HardwareDeviceCapabilities(
   val hasTouchscreen: Boolean,
   val hasCamera: Boolean,
   val isLowSpecDevice: Boolean = false,
+  val refreshHz: Float = 60f,
+  val is32BitProcess: Boolean = false,
 )
 
 @Immutable

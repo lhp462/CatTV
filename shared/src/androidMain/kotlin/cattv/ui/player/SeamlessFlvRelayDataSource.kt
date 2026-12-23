@@ -40,6 +40,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 
+internal class FlvOpenHttpException(val status: Int) : IOException("HTTP $status opening live stream")
+
 internal fun isLiveHttpFlvUrl(url: String): Boolean {
   val path = url.substringBefore('?').substringBefore('#').lowercase()
   return path.endsWith(".flv") || path.endsWith(".xs")
@@ -1107,7 +1109,7 @@ internal class SeamlessFlvRelayDataSource(
       val code = resp.code
       resp.close()
       CdnHealthTracker.recordFailure(targetUrl, isStallTimeout = false)
-      throw IOException("HTTP $code opening live stream")
+      throw FlvOpenHttpException(code)
     }
     val body = resp.body ?: run {
       resp.close()

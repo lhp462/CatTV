@@ -19,6 +19,7 @@ internal class HomeFeed(
   val visibleLive = ArrayList<Streamer>()
   val visibleOffline = ArrayList<Streamer>()
   val gridByKey = HashMap<String, Streamer>()
+  val playlist by lazy { pinned.filter { it.isLive } + visibleLive }
   val sorted by lazy { live + offline }
 
   init {
@@ -41,7 +42,7 @@ internal class HomeFeed(
     pinned = pins.mapNotNull { pinnedRooms[it] }.sortedByDescending { it.isLive }
     if (showingRecent) {
       val followed = rooms.associateBy(key)
-      for (room in recent) visibleLive += followed[key(room)] ?: room
+      for (room in recent) visibleLive += followed[key(room)] ?: room.copy(isLive = false, viewerText = "")
     }
   }
 }

@@ -96,7 +96,7 @@ fun SearchScreen(
       else appState.updateCatalogScrollPosition(scrollKey, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset)
     }
   }
-  var loading by remember(platform, query.trim()) { mutableStateOf(cache == null && query.isNotBlank()) }
+  var loading by remember(platform, query.trim()) { mutableStateOf(platform != Platform.Douyin && cache == null && query.isNotBlank()) }
   var error by remember(appState.selectedPlatform) { mutableStateOf<String?>(null) }
   var directJumping by remember { mutableStateOf(false) }
   var quickFollowTarget by remember { mutableStateOf<Streamer?>(null) }
@@ -109,7 +109,7 @@ fun SearchScreen(
   val placeholder = when (platform) {
     Platform.Huya -> "搜索虎牙主播或输入纯数字房间号…"
     Platform.Bilibili -> "搜索哔哩哔哩直播间或输入房间号…"
-    Platform.Douyin -> "输入抖音房间号（webRid）…"
+    Platform.Douyin -> "输入数字房间号，确认进入…"
     Platform.Custom -> "自定义分区暂不支持搜索"
     else -> "搜索斗鱼主播或输入纯数字房间号…"
   }
@@ -152,7 +152,7 @@ fun SearchScreen(
       return@LaunchedEffect
     }
     error = null
-    if (!supported || trimmedQuery.isEmpty()) {
+    if (!supported || trimmedQuery.isEmpty() || platform == Platform.Douyin) {
       results = emptyList()
       loading = false
       return@LaunchedEffect
@@ -215,6 +215,18 @@ fun SearchScreen(
   }
 
   val platforms = remember { Platform.entries.filter { it != Platform.Custom } }
+  var confirmClear by remember { mutableStateOf(false) }
+  if (confirmClear) {
+    androidx.compose.material3.AlertDialog(
+      onDismissRequest = { confirmClear = false },
+      title = { Text("清空本机搜索记录？") },
+      dismissButton = { CategoryPill("取消", false, { confirmClear = false }) },
+      confirmButton = { CategoryPill("确认清空", true, {
+        appState.clearSearchHistory()
+        confirmClear = false
+      }) },
+    )
+  }
   val historyItems = appState.searchHistory.toList()
 
   Column(
@@ -273,7 +285,9 @@ fun SearchScreen(
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(
           onSearch = {
-            if (trimmedQuery.isNotEmpty()) {
+            if (platform == Platform.Douyin) {
+              if (isPureRoomDigits) jumpDirectlyToRoomId(trimmedQuery)
+            } else if (trimmedQuery.isNotEmpty()) {
               appState.addSearchHistory(trimmedQuery)
             }
             focusManager.clearFocus(force = false)
@@ -368,10 +382,10 @@ fun SearchScreen(
             CategoryPill(
               label = "清空历史",
               selected = false,
-              onClick = appState::clearSearchHistory,
+              onClick = { confirmClear = true },
             )
           } else {
-            TextButton(onClick = appState::clearSearchHistory) {
+            TextButton(onClick = { confirmClear = true }) {
               Text("清空历史")
             }
           }
@@ -432,7 +446,7 @@ fun SearchScreen(
           contentAlignment = Alignment.Center,
         ) {
           Text(
-            text = "没有找到相关直播间",
+            text = if (platform == Platform.Douyin) "请输入 1 至 19 位数字房间号，再按确认进入" else "没有找到相关直播间",
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
           )
